@@ -1,14 +1,23 @@
-"""Results of a near-duplicate check, and the reference vectors it can compare against."""
+"""Near-duplicate removal: e-means blocking, then an FP32 cosine check inside clusters.
+
+The blocking, probing and analysis code is ``EMeansDedupTransformer``'s from emeans-langchain
+0.1.1, moved here unchanged apart from taking its settings as arguments.
+"""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
-from emeans_core._vectors import as_matrix
+from emeans_core import _backend
+from emeans_core._dedup_core import KEPT, decode_ref, leader_dedup
+from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize
+
+_MAX_RESPLIT_ROUNDS = 4
 
 
 @dataclass
@@ -59,3 +68,370 @@ class DedupReport:
     num_clusters: int
     backend: str
     info: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ExternalMatches:
+    """Rows already found to duplicate content outside the batch, such as a vector store's hits.
+
+    ``dedup`` drops these rows first, with the given scores and ids, and does not compare them
+    with the batch. Build it with ``match_external``.
+    """
+
+    matched: np.ndarray
+    """``(n,)`` booleans: whether row ``i`` duplicates external content."""
+    scores: np.ndarray
+    """``(n,)`` FP32 cosine similarity to the matched entry (0 where unmatched)."""
+    ids: Sequence[str | None]
+    """Id of the matched entry per row (``None`` where unmatched)."""
+
+
+def match_external(
+    x: np.ndarray,
+    candidates: Sequence[Any],
+    candidate_ids: Sequence[Sequence[str]],
+    threshold: float,
+) -> ExternalMatches:
+    """Compare each row with its own external candidates, by FP32 cosine similarity.
+
+    Row ``i`` matches when its best similarity to ``candidates[i]`` (an ``(m_i, d)`` matrix, possibly
+    empty: typically the vectors a vector store returned for that row) is at least ``threshold``,
+    up to FP32 rounding (``threshold - 1e-6``, as in ``dedup``). Ties go to the earlier candidate.
+
+    Args:
+        x: ``(n, d)`` FP32 rows (raw: they are normalised here).
+        candidates: One matrix of candidate vectors per row.
+        candidate_ids: One id per candidate vector, per row.
+        threshold: Cosine similarity at or above which a row duplicates a candidate.
+    """
+    raw = np.asarray(x, dtype=np.float32)
+    if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
+        msg = f"match_external: {len(raw)} rows but {len(candidates)} candidate sets and {len(candidate_ids)} id sets"
+        raise ValueError(msg)
+    n = len(raw)
+    matched = np.zeros(n, dtype=bool)
+    sims = np.zeros(n, dtype=np.float32)
+    ids: list[str | None] = [None] * n
+    unit = l2_normalize(raw)
+    for i, found in enumerate(candidates):
+        vecs = np.asarray(found, dtype=np.float32)
+        if vecs.size == 0:
+            continue
+        if len(candidate_ids[i]) != len(vecs):
+            msg = f"match_external: row {i} has {len(vecs)} candidate vectors but {len(candidate_ids[i])} ids"
+            raise ValueError(msg)
+        if vecs.ndim != 2 or vecs.shape[1] != unit.shape[1]:
+            dim = vecs.shape[1] if vecs.ndim == 2 else vecs.shape
+            msg = f"reference store vectors have dimension {dim} but documents have {unit.shape[1]}"
+            raise ValueError(msg)
+        s = l2_normalize(vecs) @ unit[i]
+        a = int(s.argmax())
+        if s[a] >= threshold - 1e-6:
+            matched[i] = True
+            sims[i] = min(1.0, float(s[a]))
+            ids[i] = candidate_ids[i][a]
+    return ExternalMatches(matched, sims, ids)
+
+
+@dataclass(frozen=True)
+class _Settings:
+    threshold: float
+    keep: str
+    num_clusters: int | None
+    max_cluster_size: int
+    neighbor_clusters: int
+    reference: ReferenceVectors | None
+    normalize: bool
+    device: str
+    precision: str
+    nepochs: float | None
+    init: str
+    seed: int
+    deterministic: bool
+    gpu_threshold: float
+    block_size: int
+
+
+def dedup(
+    x: Any,
+    *,
+    threshold: float = 0.92,
+    keep: Literal["first", "longest"] = "first",
+    lengths: Sequence[int] | np.ndarray | None = None,
+    num_clusters: int | None = None,
+    max_cluster_size: int = 4096,
+    neighbor_clusters: int = 2,
+    reference: ReferenceVectors | None = None,
+    external: ExternalMatches | None = None,
+    normalize: bool = True,
+    device: Literal["auto", "cpu", "cuda"] = "auto",
+    precision: Literal["fp32", "bf16", "fp16"] = "fp32",
+    nepochs: float | None = None,
+    init: Literal["auto", "k-means++", "sample"] = "auto",
+    seed: int = 1234,
+    deterministic: bool = False,
+    gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
+    block_size: int = 1024,
+) -> DedupReport:
+    """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
+
+    Rows are visited in keep order. A row is dropped when its FP32 cosine similarity to an
+    earlier *kept* row (or to a ``reference`` vector) is at least ``threshold``, so every drop is
+    a real pair above the threshold and there are no chains. e-means splits the rows into
+    clusters (blocking); each row is compared within its own cluster and the
+    ``neighbor_clusters`` nearest others. Blocking can only miss drops, never invent one.
+    Batches of at most ``max_cluster_size`` rows (with ``num_clusters=None``) skip clustering and
+    are compared exactly.
+
+    Args:
+        x: ``(n, d)`` array-like of embeddings.
+        threshold: Cosine similarity at or above which two rows are duplicates.
+        keep: Which row of a duplicate group survives: the first, or the longest (needs ``lengths``).
+        lengths: Text length of each row, for ``keep="longest"``.
+        num_clusters: Blocking clusters; ``None`` uses ``round(sqrt(n))``, and no clustering at all
+            when ``n <= max_cluster_size``.
+        max_cluster_size: Clusters larger than this are split again with e-means (up to 4 rounds).
+        neighbor_clusters: Extra nearest clusters searched for each row (0: own cluster only).
+        reference: Already-indexed vectors to check against (incremental ingestion).
+        external: Rows already matched outside the batch (see ``match_external``); dropped first.
+        normalize: L2-normalise before clustering. Duplicate scores always use normalised FP32 copies.
+        device: Where e-means trains: ``"cpu"``, ``"cuda"`` (any torch GPU, ROCm included) or ``"auto"``.
+        precision: Training precision on a GPU (CPU is always FP32). Duplicate decisions are always FP32.
+        nepochs: e-means passes over the data; ``None``: 20 when ``n * k <= 1e7``, else 5.
+        init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
+            (k-means++ when ``n * k <= 1e7``).
+        seed: e-means seed.
+        deterministic: On a GPU, request PyTorch deterministic algorithms while training.
+        gpu_threshold: With ``device="auto"``, use a GPU only when ``n * k`` reaches this value.
+        block_size: Rows compared per matrix product; bounds peak memory, not results.
+    """
+    if not -1.0 <= threshold <= 1.0:
+        msg = f"threshold must be in [-1, 1], got {threshold}"
+        raise ValueError(msg)
+    for name, value in (("max_cluster_size", max_cluster_size), ("block_size", block_size)):
+        if value < 1:
+            msg = f"{name} must be >= 1, got {value}"
+            raise ValueError(msg)
+    if num_clusters is not None and num_clusters < 1:
+        msg = f"num_clusters must be >= 1 or None, got {num_clusters}"
+        raise ValueError(msg)
+    if neighbor_clusters < 0:
+        msg = f"neighbor_clusters must be >= 0, got {neighbor_clusters}"
+        raise ValueError(msg)
+    if keep not in ("first", "longest"):
+        msg = f"keep must be 'first' or 'longest', got {keep!r}"
+        raise ValueError(msg)
+    if reference is not None and not isinstance(reference, ReferenceVectors):
+        msg = f"reference must be ReferenceVectors or None, got {type(reference).__name__}"
+        raise ValueError(msg)
+    _backend.check_device(device)
+    _backend.check_precision(precision)
+    if init not in _backend.INITS:
+        msg = f"init must be one of {_backend.INITS}, got {init!r}"
+        raise ValueError(msg)
+
+    raw = x if isinstance(x, np.ndarray) else np.asarray(x, dtype=np.float32)
+    if raw.ndim != 2:
+        msg = f"vectors must be a 2-D matrix, got shape {raw.shape}"
+        raise ValueError(msg)
+    if len(raw) == 0:
+        return DedupReport([], [], [], 0, "none")
+    raw = np.ascontiguousarray(raw, dtype=np.float32)
+    bad = np.concatenate(
+        [c0 + np.flatnonzero(~np.isfinite(raw[c0 : c0 + _CHUNK]).all(axis=1)) for c0 in range(0, len(raw), _CHUNK)]
+    )
+    if bad.size:
+        msg = f"embeddings contain NaN or infinite values at row(s) {bad[:10].tolist()}"
+        raise ValueError(msg)
+    n = len(raw)
+    if lengths is not None and len(lengths) != n:
+        msg = f"lengths has {len(lengths)} entries for {n} rows"
+        raise ValueError(msg)
+    store_match = None
+    if external is not None:
+        matched = np.asarray(external.matched, dtype=bool)
+        if matched.shape != (n,) or len(external.scores) != n or len(external.ids) != n:
+            msg = f"external matches must have one entry per row ({n})"
+            raise ValueError(msg)
+        store_match = (matched, np.asarray(external.scores, dtype=np.float32), list(external.ids))
+    settings = _Settings(
+        threshold=threshold,
+        keep=keep,
+        num_clusters=num_clusters,
+        max_cluster_size=max_cluster_size,
+        neighbor_clusters=neighbor_clusters,
+        reference=reference,
+        normalize=normalize,
+        device=device,
+        precision=precision,
+        nepochs=nepochs,
+        init=init,
+        seed=seed,
+        deterministic=deterministic,
+        gpu_threshold=gpu_threshold,
+        block_size=block_size,
+    )
+    return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
+
+
+# ---------------------------------------------------------------------------- blocking
+
+
+def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutput:
+    return _backend.fit(
+        data,
+        k,
+        spherical=s.normalize,
+        seed=seed,
+        device=s.device,
+        precision=s.precision,
+        nepochs=s.nepochs,
+        deterministic=s.deterministic,
+        gpu_threshold=s.gpu_threshold,
+        init=s.init,
+    )
+
+
+def _block(
+    s: _Settings, unit: np.ndarray, raw: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, dict[str, Any]]:
+    """Return own-cluster labels, unit centroids, clustering-space centroids, backend name and info."""
+    n, _d = unit.shape
+    if s.num_clusters is None and n <= s.max_cluster_size:
+        mean = unit.mean(axis=0, keepdims=True)
+        return np.zeros(n, dtype=np.int64), mean, mean, "none", {"exact": True}
+    data = unit if s.normalize else raw
+    k = s.num_clusters if s.num_clusters is not None else max(1, round(math.sqrt(n)))
+    k = clamp_k(k, n, what="dedup")
+    if k == 1:
+        labels = np.zeros(n, dtype=np.int64)
+        centroids = data.mean(axis=0, keepdims=True)
+        backend = "none"
+        info: dict[str, Any] = {}
+    else:
+        result = _fit(s, data, k, s.seed)
+        labels, centroids, backend, info = result.labels.copy(), result.centroids, result.backend, dict(result.info)
+    centroids_list = [centroids]
+    total = len(centroids)
+    frozen: set[int] = set()
+    splits = 0
+    for round_ in range(_MAX_RESPLIT_ROUNDS):
+        sizes = np.bincount(labels, minlength=total)
+        big = [c for c in np.flatnonzero(sizes > s.max_cluster_size) if int(c) not in frozen]
+        if not big:
+            break
+        for c in big:
+            rows = np.flatnonzero(labels == c)
+            sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
+            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c))
+            sub_sizes = np.bincount(sub.labels, minlength=sub_k)
+            if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
+                frozen.add(int(c))
+                continue
+            splits += 1
+            if backend == "none":  # num_clusters=1 but the batch was too large: clustering did run
+                backend, info = sub.backend, {**dict(sub.info), **info}
+            # sub-cluster 0 keeps id c; the others get new ids
+            new_ids = np.concatenate([[c], np.arange(total, total + sub_k - 1)])
+            labels[rows] = new_ids[sub.labels]
+            centroids_list.append(sub.centroids[1:])
+            all_c = np.concatenate(centroids_list)
+            all_c[c] = sub.centroids[0]
+            centroids_list = [all_c]
+            total += sub_k - 1
+    info["resplits"] = splits
+    space = np.ascontiguousarray(np.concatenate(centroids_list), dtype=np.float32)
+    norms = np.linalg.norm(space, axis=1, keepdims=True)
+    centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    return labels, centroids, space, backend, info
+
+
+def _probes(s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str) -> np.ndarray:
+    k = len(centroids)
+    m = min(s.neighbor_clusters, k - 1)
+    if m <= 0:
+        return labels[:, None]
+    near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu" if backend == "gpu" else "cpu")
+    probes = np.empty((len(unit), m + 1), dtype=np.int64)
+    probes[:, 0] = labels
+    # The nearest clusters other than the row's own, nearest first; padded with the own cluster.
+    other = near != labels[:, None]
+    first = np.argsort(~other, axis=1, kind="stable")[:, :m]
+    picked = np.take_along_axis(near, first, axis=1)
+    probes[:, 1:] = np.where(np.arange(m)[None, :] < other.sum(axis=1)[:, None], picked, labels[:, None])
+    return probes
+
+
+# ---------------------------------------------------------------------------- core
+
+
+def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
+    if s.keep == "longest":
+        if lengths is None:
+            msg = 'keep="longest" needs the text lengths'
+            raise ValueError(msg)
+        return np.lexsort((np.arange(n), -np.asarray(lengths)))
+    return np.arange(n)
+
+
+def _analyse(
+    s: _Settings,
+    lengths: np.ndarray | None,
+    raw: np.ndarray,
+    store_match: tuple[np.ndarray, np.ndarray, list[str | None]] | None,
+) -> DedupReport:
+    n = len(raw)
+    unit = l2_normalize(raw)
+    if s.normalize:
+        raw = unit  # the raw copy is no longer needed: free it early on large batches
+    labels, centroids, space, backend, info = _block(s, unit, raw)
+    probes = _probes(s, unit, labels, centroids, backend)
+    order = _keep_order(s, lengths, n)
+    ref_x = ref_labels = None
+    ref_ids: Sequence[str] = []
+    if isinstance(s.reference, ReferenceVectors):
+        ref_raw = s.reference.matrix()
+        if len(ref_raw):
+            if ref_raw.shape[1] != unit.shape[1]:
+                msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {unit.shape[1]}"
+                raise ValueError(msg)
+            ref_x = l2_normalize(ref_raw)
+            if s.normalize:
+                ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
+            else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
+                ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
+            ref_ids = list(s.reference.ids)
+    drops: list[DuplicateDrop] = []
+    absorber = np.full(n, KEPT, dtype=np.int64)
+    score = np.zeros(n, dtype=np.float32)
+    if store_match is not None:
+        matched, sims, ids = store_match
+        for i in np.flatnonzero(matched):
+            drops.append(DuplicateDrop(int(i), float(sims[i]), reference_id=ids[i]))
+        order = order[~matched[order]]
+        absorber[matched] = -2  # placeholder: handled through store_match
+    sub_absorber, sub_score = leader_dedup(
+        unit,
+        order,
+        probes,
+        s.threshold,
+        ref_x=ref_x,
+        ref_labels=ref_labels,
+        block=s.block_size,
+        device="gpu" if backend == "gpu" else "cpu",
+    )
+    visited = np.zeros(n, dtype=bool)
+    visited[order] = True
+    absorber[visited] = sub_absorber[visited]
+    score[visited] = sub_score[visited]
+    for i in np.flatnonzero(visited & (absorber != KEPT)):
+        code = int(absorber[i])
+        if code >= 0:
+            drops.append(DuplicateDrop(int(i), float(score[i]), kept_index=code))
+        else:
+            drops.append(DuplicateDrop(int(i), float(score[i]), reference_id=str(ref_ids[decode_ref(code)])))
+    drops.sort(key=lambda drop: drop.index)
+    dropped = {drop.index for drop in drops}
+    kept = [i for i in range(n) if i not in dropped]
+    info["neighbor_clusters"] = int(probes.shape[1] - 1)
+    return DedupReport(kept, drops, labels.tolist(), len(centroids), backend, info)

@@ -277,7 +277,7 @@ def fit(
     k: int,
     *,
     spherical: bool,
-    seed: int,
+    seed: int = 1234,
     device: str = "auto",
     precision: str = "fp32",
     nepochs: float | None = None,

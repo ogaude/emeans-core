@@ -1,0 +1,49 @@
+"""Public helpers over the backend: nearest centroids with the public device names, and backend facts."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+import numpy as np
+
+from emeans_core import _backend
+
+
+def nearest_centroids(
+    x: np.ndarray,
+    centroids: np.ndarray,
+    m: int = 1,
+    *,
+    metric: Literal["ip", "l2"] = "ip",
+    device: Literal["cpu", "cuda"] = "cpu",
+) -> np.ndarray:
+    """Return the ``m`` nearest centroids of every row as an ``(n, m)`` int64 array, nearest first.
+
+    FP32 throughout. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
+    ``metric="l2"``: smallest Euclidean distance. ``device="cuda"`` runs ``"ip"`` on the GPU
+    through torch; ``"l2"`` always runs on the CPU (faiss).
+    """
+    if device not in ("cpu", "cuda"):
+        msg = f"device must be 'cpu' or 'cuda', got {device!r}"
+        raise ValueError(msg)
+    if metric not in ("ip", "l2"):
+        msg = f"metric must be 'ip' or 'l2', got {metric!r}"
+        raise ValueError(msg)
+    return _backend.nearest_centroids(x, centroids, m, backend="gpu" if device == "cuda" else "cpu", metric=metric)
+
+
+def backend_info(*, include_gpu: bool = True) -> dict[str, Any]:
+    """Facts about the clustering backends, without running anything.
+
+    ``include_gpu=True`` asks torch whether it sees a GPU, which imports torch when it is
+    installed; with ``False``, ``gpu_available`` is ``None``.
+    """
+    low, high = _backend.EMEANS_ROCM_SUPPORTED
+    return {
+        "cpu_engine": f"faiss-cpu {_backend._dist_version('faiss-cpu') or '?'} NumpyEmeans",
+        "gpu_available": _backend.gpu_available() if include_gpu else None,
+        "gpu_engine": _backend.gpu_engine_source(),
+        "emeans_rocm_usable": _backend.emeans_rocm_usable(),
+        "emeans_rocm_supported": f">={'.'.join(map(str, low))},<{'.'.join(map(str, high))}",
+        "gpu_threshold": _backend.DEFAULT_GPU_THRESHOLD,
+    }
