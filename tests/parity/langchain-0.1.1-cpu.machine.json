@@ -1,0 +1,29 @@
+{
+ "arch": "x86_64",
+ "cpu_features": [
+  "AVX",
+  "AVX2",
+  "BMI",
+  "BMI2",
+  "CX16",
+  "F16C",
+  "FMA3",
+  "GFNI",
+  "LAHF",
+  "LZCNT",
+  "MMX",
+  "MOVBE",
+  "POPCNT",
+  "SSE",
+  "SSE2",
+  "SSE3",
+  "SSE41",
+  "SSE42",
+  "SSSE3",
+  "VAES",
+  "VPCLMULQDQ",
+  "X86_V2",
+  "X86_V3"
+ ],
+ "faiss": "OPTIMIZE DD AVX2 "
+}

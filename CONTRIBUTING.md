@@ -15,9 +15,21 @@ uv run mypy
 Tests marked `gpu` skip themselves when torch sees no GPU. CI runs the CPU suite on Python 3.11
 to 3.14.
 
-`tests/test_parity.py` checks that the engine still gives, bit for bit, the CPU outputs recorded
-from emeans-langchain 0.1.1 (`tests/parity/`). With numpy or faiss-cpu versions other than the
-recorded ones it skips itself only if results differ. A deliberate change of results needs a new baseline and a CHANGELOG entry.
+`tests/test_parity.py` checks that the engine still gives, bit for bit, the CPU outputs of
+emeans-langchain 0.1.1. Those outputs depend on the numpy and faiss-cpu versions and on the CPU, so
+the stored baseline (`tests/parity/`) is strict only under its versions on a machine with the same
+fingerprint (`*.machine.json`), and a difference elsewhere skips the test. To compare strictly on any
+machine, record a baseline from emeans-langchain 0.1.1 in a separate environment and point the test
+at it:
+
+```bash
+uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install "emeans-langchain==0.1.1"
+/tmp/lc-0.1.1/bin/python tests/parity/baseline.py record /tmp/lc-0.1.1.npz
+EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz uv run pytest tests/test_parity.py
+```
+
+CI runs that comparison on every push. A deliberate change of results needs a new baseline and a
+CHANGELOG entry.
 
 ## GPU tests and benchmarks
 

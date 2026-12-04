@@ -8,6 +8,10 @@ normalised matrices, and the documents (text, order, metadata) returned by every
 Low-level functions come from ``emeans_core`` when it is installed, else from emeans-langchain's
 private modules. Components always come from emeans-langchain's public API.
 
+Results depend on the machine as well as on the numpy and faiss-cpu versions: BLAS and faiss pick
+kernels for the CPU they run on, and rounding follows. ``record`` therefore also writes the machine's
+fingerprint (see :func:`machine`) next to the baseline, as ``<name>.machine.json``.
+
 Usage::
 
     python tests/parity/baseline.py record tests/parity/langchain-0.1.1-cpu.npz
@@ -20,6 +24,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import platform
 import sys
 from collections.abc import Callable, Iterator
 from importlib import metadata
@@ -418,6 +423,23 @@ def _versions() -> dict[str, str | None]:
     return found
 
 
+def machine() -> dict[str, object]:
+    """What decides which CPU kernels numpy and faiss use here: the CPU features numpy detects,
+    and the faiss build that was loaded."""
+    import faiss
+    from numpy._core._multiarray_umath import __cpu_features__  # type: ignore[attr-defined]
+
+    return {
+        "arch": platform.machine(),
+        "cpu_features": sorted(name for name, on in __cpu_features__.items() if on),
+        "faiss": faiss.get_compile_options(),
+    }
+
+
+def machine_path(baseline: str) -> str:
+    return baseline.removesuffix(".npz") + ".machine.json"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("action", choices=("record", "check"))
@@ -427,6 +449,9 @@ def main(argv: list[str] | None = None) -> int:
     versions = _versions()
     if args.action == "record":
         np.savez_compressed(args.path, __versions__=np.array(json.dumps(versions, sort_keys=True)), **results)
+        with open(machine_path(args.path), "w", encoding="utf-8") as fh:
+            json.dump(machine(), fh, indent=1, sort_keys=True)
+            fh.write("\n")
         print(f"recorded {len(results)} cases from {source} into {args.path}")
         print(json.dumps(versions, sort_keys=True))
         return 0

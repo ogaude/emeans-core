@@ -26,8 +26,9 @@ Planned as 0.1.0, the first release.
   source commit through `collect_env(project=..., project_file=...)`.
 - `[rocm]` extra (emeans-rocm, no torch).
 - Tests moved with the code (fuzzing against the reference loop, exact ties, reduced-precision
-  emulation, piles with a memory bound, GPU tests), a parity test against outputs recorded from
-  emeans-langchain 0.1.1, and a check of every Python example of the README.
+  emulation, piles with a memory bound, GPU tests), a parity test against outputs of emeans-langchain
+  0.1.1 (a stored baseline, and in CI a baseline recorded on the runner), and a check of every
+  Python example of the README.
 - Benchmarks (dedup on synthetic vectors, backend, seeding defaults) with the results
   emeans-langchain recorded on the same code, plus two CPU-only runs of the backend workload made
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
