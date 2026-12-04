@@ -16,8 +16,8 @@ Tests marked `gpu` skip themselves when torch sees no GPU. CI runs the CPU suite
 to 3.14.
 
 `tests/test_parity.py` checks that the engine still gives, bit for bit, the CPU outputs recorded
-from emeans-langchain 0.1.1 (`tests/parity/`). It skips itself when numpy or faiss-cpu differ from
-the recorded versions. A deliberate change of results needs a new baseline and a CHANGELOG entry.
+from emeans-langchain 0.1.1 (`tests/parity/`). With numpy or faiss-cpu versions other than the
+recorded ones it skips itself only if results differ. A deliberate change of results needs a new baseline and a CHANGELOG entry.
 
 ## GPU tests and benchmarks
 
