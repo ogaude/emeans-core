@@ -193,8 +193,26 @@ def _vector_cases(vectors: Any) -> Iterator[tuple[str, Any]]:
     yield "as_matrix/float64", vectors.as_matrix(list(x[:50].astype(np.float64)))
 
 
-def _dedup_cases() -> Iterator[tuple[str, Any]]:
+def _langchain_dedup() -> tuple[Callable[..., Any], Any]:
     from emeans_langchain import EMeansDedupTransformer, ReferenceVectors
+
+    def run(data: np.ndarray, lengths: np.ndarray | None, **params: Any) -> Any:
+        return EMeansDedupTransformer(device="cpu", **params).find_duplicates_vectors(data, lengths=lengths)
+
+    return run, ReferenceVectors
+
+
+def _core_dedup() -> tuple[Callable[..., Any], Any]:
+    from emeans_core import ReferenceVectors, dedup  # type: ignore[import-not-found]
+
+    def run(data: np.ndarray, lengths: np.ndarray | None, **params: Any) -> Any:
+        return dedup(data, lengths=lengths, device="cpu", **params)
+
+    return run, ReferenceVectors
+
+
+def _dedup_cases(engine: Callable[[], tuple[Callable[..., Any], Any]] = _langchain_dedup) -> Iterator[tuple[str, Any]]:
+    run, ReferenceVectors = engine()
 
     x = with_duplicates(1600, 32, 0)
     lengths = np.random.default_rng(5).integers(10, 500, size=len(x))
@@ -247,8 +265,7 @@ def _dedup_cases() -> Iterator[tuple[str, Any]]:
         ("pile-exact", pile, {"threshold": 0.99, "max_cluster_size": 8192}, None),
     ]
     for name, data, params, lens in cases:
-        t = EMeansDedupTransformer(device="cpu", **params)
-        yield f"dedup/{name}", _json(_report(t.find_duplicates_vectors(data, lengths=lens)))
+        yield f"dedup/{name}", _json(_report(run(data, lens, **params)))
 
 
 def _document_cases() -> Iterator[tuple[str, Any]]:
@@ -291,6 +308,58 @@ def _document_cases() -> Iterator[tuple[str, Any]]:
     t = EMeansDedupTransformer(embeddings=emb, device="cpu")
     yield "docs/dedup-default-async", _json(_docs(asyncio.run(t.atransform_documents(docs()))))
 
+    # A VectorStore reference: stored texts are near or exact copies of some batch rows, plus noise.
+    from langchain_core.vectorstores import VectorStore
+
+    class FixedStore(VectorStore):
+        """Deterministic exact top-k by cosine; documents keep the ids given (``None`` allowed)."""
+
+        def __init__(self, docs: list[Any], vectors: np.ndarray) -> None:
+            self.docs = docs
+            self.unit = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+
+        def similarity_search_by_vector(self, embedding: list[float], k: int = 4, **kwargs: Any) -> list[Any]:
+            q = np.asarray(embedding, dtype=np.float64)
+            order = np.lexsort((np.arange(len(self.docs)), -(self.unit @ (q / np.linalg.norm(q)))))
+            return [self.docs[i] for i in order[:k]]
+
+        def similarity_search(self, query: str, k: int = 4, **kwargs: Any) -> list[Any]:
+            raise NotImplementedError
+
+        def add_texts(self, texts: Any, metadatas: Any = None, **kwargs: Any) -> list[str]:
+            raise NotImplementedError
+
+        @classmethod
+        def from_texts(cls, texts: Any, embedding: Any, metadatas: Any = None, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    rng = np.random.default_rng(11)
+    picks = rng.choice(len(x), size=60, replace=False)
+    stored = np.concatenate(
+        [x[picks[:30]], x[picks[30:]] + 0.05 * rng.standard_normal((30, x.shape[1])), rng.standard_normal((40, 16))]
+    ).astype(np.float32)
+    store_texts = [f"stored-{i}" for i in range(len(stored))]
+    store_emb = KeyedEmbeddings({**emb.table, **{t: v.tolist() for t, v in zip(store_texts, stored)}}, 16)
+    # Absorber ids: the document id (i % 3 == 1), else its source (i % 3 == 0), else a content hash.
+    store = FixedStore(
+        [
+            Document(
+                page_content=t,
+                metadata={"source": f"src-{i}"} if i % 3 == 0 else {},
+                id=f"store-{i}" if i % 3 == 1 else None,
+            )
+            for i, t in enumerate(store_texts)
+        ],
+        stored,
+    )
+    for k_ref in (1, 4):
+        t = EMeansDedupTransformer(
+            embeddings=store_emb, device="cpu", num_clusters=10, reference=store, reference_k=k_ref, mode="report"
+        )
+        yield f"docs/dedup-store-k{k_ref}", _json(_docs(t.transform_documents(docs())))
+    t = EMeansDedupTransformer(embeddings=store_emb, device="cpu", reference=store, threshold=0.95)
+    yield "docs/dedup-store-async", _json(_docs(asyncio.run(t.atransform_documents(docs()))))
+
     y = blobs(6, 15, 16, 0.1, 8)
     ydocs, yemb = make(y, 8)
     for params in (
@@ -313,10 +382,20 @@ def _document_cases() -> Iterator[tuple[str, Any]]:
     yield "docs/diversity-async", _json(_docs(asyncio.run(c.acompress_documents(ydocs(), "query two"))))
 
 
-def run_all() -> tuple[dict[str, np.ndarray], str]:
+def run_all(*, core_only: bool = False) -> tuple[dict[str, np.ndarray], str]:
+    """Run every case. ``core_only``: only the engine-level cases, with dedup through ``emeans_core.dedup``
+    (no emeans-langchain needed)."""
     backend, vectors, source = _low_level()
     out: dict[str, np.ndarray] = {}
-    for gen in (_fit_cases(backend, vectors), _vector_cases(vectors), _dedup_cases(), _document_cases()):
+    if core_only:
+        gens: tuple[Iterator[tuple[str, Any]], ...] = (
+            _fit_cases(backend, vectors),
+            _vector_cases(vectors),
+            _dedup_cases(_core_dedup),
+        )
+    else:
+        gens = (_fit_cases(backend, vectors), _vector_cases(vectors), _dedup_cases(), _document_cases())
+    for gen in gens:
         for key, value in gen:
             if key in out:
                 raise RuntimeError(f"duplicate case key {key}")
