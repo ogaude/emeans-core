@@ -12,7 +12,7 @@ Planned as 0.1.0, the first release.
 ### Added
 
 - The e-means clustering backend and the near-duplicate check of emeans-langchain 0.1.1, moved
-  here unchanged so that every emeans integration shares one copy: CPU (faiss-cpu `NumpyEmeans`)
+  here with unchanged results so that every emeans integration shares one copy: CPU (faiss-cpu `NumpyEmeans`)
   and GPU (emeans-rocm or stock faiss e-means through torch) backends with the same defaults
   (`init="auto"`, `nepochs=None`, `device="auto"` threshold, single-threaded small CPU fits), the
   two-pass leader-rule duplicate check with e-means blocking and neighbouring-cluster probes, the
@@ -20,13 +20,14 @@ Planned as 0.1.0, the first release.
 - Public API: `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`, `fit`, `FitOutput`, `prepare`, `nearest_centroids`, `l2_normalize`,
   `as_matrix`, `clamp_k`, `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`,
-  `reset_backend_cache`, `DEFAULT_GPU_THRESHOLD`.
+  `reset_backend_cache`, `DEFAULT_GPU_THRESHOLD`, `__version__`. Backend messages go to the
+  `emeans_core` logger.
 - `python -m emeans_core.env`: sanitised platform manifest; integrations add their own version and
   source commit through `collect_env(project=..., project_file=...)`.
 - `[rocm]` extra (emeans-rocm, no torch).
 - Tests moved with the code (fuzzing against the reference loop, exact ties, reduced-precision
   emulation, piles with a memory bound, GPU tests), a parity test against outputs recorded from
-  emeans-langchain 0.1.1, and a check of every README example.
+  emeans-langchain 0.1.1, and a check of every Python example of the README.
 - Benchmarks (dedup on synthetic vectors, backend, seeding defaults) with the results
   emeans-langchain recorded on the same code.
 

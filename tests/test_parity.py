@@ -26,6 +26,8 @@ def _load() -> tuple[dict[str, str], dict[str, np.ndarray]]:
 
 @pytest.fixture(scope="module")
 def engine_results() -> dict[str, np.ndarray]:
+    if not BASELINE.exists():
+        pytest.skip("parity baseline not present (sdist)")
     sys.path.insert(0, str(PARITY))
     try:
         import baseline
@@ -37,8 +39,6 @@ def engine_results() -> dict[str, np.ndarray]:
 
 
 def test_engine_outputs_match_langchain_0_1_1(engine_results: dict[str, np.ndarray]) -> None:
-    if not BASELINE.exists():
-        pytest.skip("parity baseline not present (sdist)")
     versions, expected = _load()
     engine_keys = {k for k in expected if not k.startswith("docs/")}
     assert engine_keys == set(engine_results)

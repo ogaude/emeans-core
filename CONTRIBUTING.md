@@ -26,7 +26,7 @@ On a machine with a ROCm (or CUDA) build of torch:
 ```bash
 uv sync --group bench --inexact
 uv pip install "emeans-rocm>=0.2.5,<0.3"         # AMD; skip for NVIDIA (stock faiss e-means)
-uv run --no-sync pytest -m gpu -ra                # GPU tests (tolerance-based, not bit-exact)
+uv run --no-sync pytest -m gpu -ra                # GPU tests (fits by tolerance, duplicate decisions exact)
 uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
     --precisions fp32,bf16,fp16 dedup-synth backend
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
@@ -35,8 +35,9 @@ uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line per run with the
 sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
 before the run you quote, so that the manifest's commit contains it, and close memory-hungry
-programs first: in the recorded runs, the 1M-row dedup runs peaked at 3.4 to 13.6 GiB of RAM
-(d=384 to 1024).
+programs first: in the recorded runs, the blocked 1M-row dedup runs peaked at 3.4 to 8.4 GiB of
+RAM on the CPU and 4.9 to 13.6 GiB of host RAM with a GPU (d=384 to 1024; the exact-rule runs
+recorded no memory).
 
 Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.
 

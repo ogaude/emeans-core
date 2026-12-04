@@ -21,7 +21,7 @@ def nearest_centroids(
 
     FP32 throughout. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
     ``metric="l2"``: smallest Euclidean distance. ``device="cuda"`` runs ``"ip"`` on the GPU
-    through torch; ``"l2"`` always runs on the CPU (faiss).
+    through torch (``RuntimeError`` when torch sees no GPU); ``"l2"`` always runs on the CPU (faiss).
     """
     if device not in ("cpu", "cuda"):
         msg = f"device must be 'cpu' or 'cuda', got {device!r}"
@@ -29,6 +29,9 @@ def nearest_centroids(
     if metric not in ("ip", "l2"):
         msg = f"metric must be 'ip' or 'l2', got {metric!r}"
         raise ValueError(msg)
+    if device == "cuda" and metric == "ip" and not _backend.gpu_available():
+        msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
+        raise RuntimeError(msg)
     return _backend.nearest_centroids(x, centroids, m, backend="gpu" if device == "cuda" else "cpu", metric=metric)
 
 

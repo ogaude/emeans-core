@@ -11,8 +11,9 @@ integrations add the framework layer: documents, embedding models, vector stores
 Use emeans-core directly when you already have embedding matrices, or to build another
 integration.
 
-Status: alpha (0.1.0). The code is emeans-langchain 0.1.1's engine, moved here unchanged and
-exposed as a small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
+Status: alpha (0.1.0). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
+results (only the logger name, some messages and the argument interface differ) and exposed as a
+small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
 gives bit-identical results through it on the CPU.
 
 ## Install
@@ -26,7 +27,7 @@ k-means. A GPU is optional, and needs a GPU build of torch that you install firs
 
 ```bash
 # AMD GPU (ROCm): install a ROCm build of torch, then the emeans-rocm port.
-# Example for an RX 9000 card (gfx1200) on ROCm 10.1; see the emeans-rocm README for other targets.
+# Example for an RX 9060-series card (gfx1200) on ROCm 10.1; see the emeans-rocm README for other targets.
 pip install --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1200]==2.14.0+rocm10.1.0"
 pip install "emeans-core[rocm]"
 
@@ -126,8 +127,8 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 
 ## API
 
-Everything public is in `emeans_core.__all__`; modules whose name starts with an underscore are
-private.
+Everything public is in `emeans_core.__all__` (the names below and `__version__`); modules whose
+name starts with an underscore are private.
 
 | Name | What it is |
 |---|---|
@@ -137,11 +138,11 @@ private.
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule |
 | `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto")`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, info |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion with clear errors, row-chunked L2 normalisation |
-| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row |
+| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: inner products on the GPU) |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
-| `EmbeddingCache(maxsize, namespace)` | Thread-safe LRU cache of embeddings keyed by text |
+| `EmbeddingCache(maxsize=10_000, namespace="")` | Thread-safe LRU cache of embeddings keyed by text |
 | `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the emeans-rocm range, the GPU threshold |
-| `collect_env(alias, *, include_gpu=True, project=None, project_file=None, extra_packages=())` | Sanitised platform manifest (also `python -m emeans_core.env`) |
+| `collect_env(alias=None, *, include_gpu=True, project=None, project_file=None, extra_packages=())` | Sanitised platform manifest (also `python -m emeans_core.env`) |
 | `warn_once`, `reset_backend_cache`, `DEFAULT_GPU_THRESHOLD` | For integrations: one-time warnings on the `emeans_core` logger, test isolation, the default threshold |
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
@@ -157,22 +158,26 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 - **Blocking.** With `num_clusters=None`, inputs of at most `max_cluster_size` rows are compared
   exactly. Larger inputs are split into `round(sqrt(n))` e-means clusters (clusters larger than
   `max_cluster_size` are split again, up to 4 rounds), and each row is compared with the rows of
-  its own cluster and of the `neighbor_clusters` clusters whose centroids are nearest. Blocking can
-  only miss a drop, never invent one; a missed duplicate is kept and can then absorb later rows.
+  its own cluster and of the `neighbor_clusters` clusters whose centroids are nearest. Blocking
+  never produces a drop without a real pair above the threshold, but it can miss drops, and a
+  missed duplicate that is kept can then absorb rows that the exact rule would have kept.
   The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
   in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
 - **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
-  earlier in keep order, references first, so the fast path gives exactly the result of a
-  row-by-row reference loop (tested by fuzzing, exact ties included).
-- **Memory.** Similarities are computed in blocks of `block_size` rows against tiles of earlier
-  rows, never as an `n × n` matrix. Piles of identical or near-identical rows are resolved against
-  kept rows only, which keeps them close to linear.
+  earlier in keep order, references first, so the fast path gives the result of a row-by-row
+  reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on
+  vectors whose similarities are exact, ties included).
+- **Memory.** Similarities are computed in blocks of `block_size` rows (at least 4096 on a GPU)
+  against tiles of earlier rows, never as an `n × n` matrix. Piles of identical or near-identical
+  rows are resolved against kept rows only, which keeps their memory bounded (tested; their run
+  time is not benchmarked).
 - **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
   exact path, without clustering, stays on the CPU); the leader rule and input normalisation
   always run on the CPU. If the host process has enabled reduced-precision matrix
   products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32` or
-  `torch.set_float32_matmul_precision`), candidates near the threshold are confirmed in FP32 on the
-  CPU, so decisions stay exact.
+  `torch.set_float32_matmul_precision`), GPU candidates are kept down to `threshold - 0.02` and all
+  recomputed in FP32 on the CPU, so decisions stay exact as long as the reduced-precision error
+  stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10). Scores
   always use L2-normalised FP32 copies, so all-zero rows raise `ValueError` ("no direction to
   compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean
@@ -188,9 +193,13 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 | Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
-  1e6); smaller inputs are faster on the CPU (backend section of
+  1e6). In a warm process the recorded GPU fits were slower than the CPU only at `n × k = 1e3`
+  and faster from about 1e4 up, but the first GPU fit in a process pays a start-up cost (torch
+  import, GPU initialisation) that the threshold is meant to pay back, so retrieval-sized inputs
+  stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
-  `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible. If a
+  `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
+  e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. If a
   GPU fit fails under `"auto"`, the CPU runs it instead, with a warning. The active backend is
   logged once on the `emeans_core` logger.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
@@ -200,10 +209,12 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
   compares these defaults with plain e-means.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
-  start-up dominates small fits.
+  start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
+  threads table of BENCHMARKS.md.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
-  (process-wide while it runs). GPU results are compared with tolerances, not bit for bit, and are
-  not expected to match CPU results exactly.
+  (process-wide while it runs). GPU fits are not expected to match CPU fits bit for bit: tests
+  compare them by partition agreement (ARI). GPU duplicate decisions are tested for exact
+  equality with the reference loop.
 
 ## Benchmarks
 
@@ -221,8 +232,9 @@ Please include the sanitised platform manifest:
 python -m emeans_core.env --alias my-machine
 ```
 
-It contains no hostname, username, home directory or environment variable outside a short
-allowlist (thread counts, visible devices, HIP/ROCm settings).
+It replaces the hostname, username and home directory in every field, identifies the host only by
+the alias you give (`--alias` or `EMEANS_HOST_ALIAS`), and reads environment variables from a short
+allowlist only (thread counts, visible devices, the ROCm GFX override, PyTorch allocator settings).
 
 ## License
 

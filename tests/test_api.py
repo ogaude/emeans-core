@@ -197,3 +197,12 @@ def test_match_external_rejects_mismatches() -> None:
         match_external(x, [x, x], [["a"], ["b", "c"]], 0.9)
     with pytest.raises(ValueError, match="dimension"):
         match_external(x, [_rows(1, 4), _rows(1)], [["a"], ["b"]], 0.9)
+
+
+def test_nearest_centroids_cuda_without_gpu_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emeans_core import _backend
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
+    x = prepare(_rows(), True)
+    with pytest.raises(RuntimeError, match="no GPU is visible"):
+        nearest_centroids(x, x[:3], device="cuda")
