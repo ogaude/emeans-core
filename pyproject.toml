@@ -1,0 +1,103 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "emeans-core"
+version = "0.1.0.dev0"
+description = "Framework-free e-means clustering backend and near-duplicate removal shared by the emeans-* integrations (CPU, optional ROCm/CUDA GPU)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [{ name = "Olivier Gaude", email = "ogaude.code@proton.me" }]
+keywords = [
+    "e-means",
+    "k-means",
+    "clustering",
+    "deduplication",
+    "near-duplicates",
+    "embeddings",
+    "rag",
+    "faiss",
+    "rocm",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+# faiss-cpu ships e-means' CPU engine (faiss.contrib.e_means.NumpyEmeans); 1.16.0 imports numpy._core (numpy 2).
+# torch and emeans-rocm are detected at runtime, never imported at package import.
+dependencies = [
+    "numpy>=2.0,<3",
+    "faiss-cpu>=1.16.0,<2",
+]
+
+[project.optional-dependencies]
+# AMD GPUs: the emeans-rocm port. It does not install torch: install a ROCm build of torch first (see README).
+rocm = ["emeans-rocm>=0.2.5,<0.3"]
+
+[project.urls]
+Source = "https://github.com/ogaude/emeans-core"
+Issues = "https://github.com/ogaude/emeans-core/issues"
+Changelog = "https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md"
+Benchmarks = "https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md"
+
+[dependency-groups]
+test = [
+    "pytest>=8",
+    "scikit-learn>=1.5",
+]
+lint = ["ruff>=0.8", "mypy>=1.13"]
+bench = [
+    "scikit-learn>=1.5",
+    "scipy>=1.11",
+]
+dev = [{ include-group = "test" }, { include-group = "lint" }]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/emeans_core"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "CHANGELOG.md"]
+# The parity baseline needs emeans-langchain to run; it stays in the repository only.
+exclude = ["tests/parity"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: needs a GPU visible to torch (skipped otherwise)",
+]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "N", "S", "PT"]
+ignore = ["S101", "S311"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "N", "PT011", "PT018", "RUF059", "B905"]
+"benchmarks/**" = ["S", "N"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["faiss.*", "torch.*", "emeans_rocm.*", "sklearn.*"]
+ignore_missing_imports = true

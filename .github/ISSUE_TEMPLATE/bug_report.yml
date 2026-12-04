@@ -1,0 +1,29 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got (full traceback if any).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      render: python
+    validations:
+      required: false
+  - type: textarea
+    id: env
+    attributes:
+      label: Platform manifest
+      description: >
+        Output of `python -m emeans_core.env --alias <any-name>`. It is sanitised: no
+        hostname, username, home directory, or environment variables outside a short allowlist.
+        Read it before pasting all the same.
+      render: json
+    validations:
+      required: true
