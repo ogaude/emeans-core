@@ -195,10 +195,11 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 | Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
-  1e6). In a warm process the recorded GPU fits were slower than the CPU only at `n × k = 1e3`
-  and faster from about 1e4 up, but the first GPU fit in a process pays a start-up cost (torch
-  import, GPU initialisation) that the threshold is meant to pay back, so retrieval-sized inputs
-  stay on the CPU (backend section of
+  1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
+  only at `n × k = 1e3`; against a process without torch the CPU was also faster at 1.1e4 for
+  d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
+  cost (torch import, GPU initialisation, about 1.6 s here) that the threshold is meant to pay
+  back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
   e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. If a
@@ -213,6 +214,10 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
+- **Import faiss before torch** if your application uses both: when torch was imported first, CPU
+  fits of 500 to 5,000 rows ran 1.1 to 2.8x slower in the BENCHMARKS.md backend table (torch and faiss each load
+  their own OpenMP runtime). `import faiss` before `import torch` avoided it. emeans-core itself
+  imports torch only for a GPU fit or a GPU check.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
   (process-wide while it runs). GPU fits are not expected to match CPU fits bit for bit: tests
   compare them by partition agreement (ARI). GPU duplicate decisions are tested for exact

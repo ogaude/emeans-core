@@ -29,6 +29,8 @@ Planned as 0.1.0, the first release.
   emulation, piles with a memory bound, GPU tests), a parity test against outputs recorded from
   emeans-langchain 0.1.1, and a check of every Python example of the README.
 - Benchmarks (dedup on synthetic vectors, backend, seeding defaults) with the results
-  emeans-langchain recorded on the same code.
+  emeans-langchain recorded on the same code, plus two CPU-only runs of the backend workload made
+  with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
+  (torch imported first, which slows them) in separate columns.
 
 [Unreleased]: https://github.com/ogaude/emeans-core/commits/main
