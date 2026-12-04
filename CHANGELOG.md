@@ -7,7 +7,9 @@ the minor version.
 
 ## [Unreleased]
 
-Planned as 0.1.0, the first release.
+## [0.1.0] - 2026-12-04
+
+First release.
 
 ### Added
 
@@ -34,4 +36,5 @@ Planned as 0.1.0, the first release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/commits/main
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ogaude/emeans-core/releases/tag/v0.1.0
