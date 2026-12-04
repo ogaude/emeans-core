@@ -128,7 +128,7 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 ## API
 
 The public API is `emeans_core.__all__` (the names below and `__version__`), plus the
-`emeans_core.env` module (`main`, `sanitize`, `git_sha`, used by integrations for their own
+`emeans_core.env` module (`import emeans_core.env`; `main`, `sanitize`, `git_sha`, used by integrations for their own
 manifest command) and `emeans_core.cache`. Modules whose name starts with an underscore are
 private.
 
@@ -215,9 +215,12 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
 - **Import faiss before torch** if your application uses both: when torch was imported first, CPU
-  fits of 500 to 5,000 rows ran 1.1 to 2.8x slower in the BENCHMARKS.md backend table (torch and faiss each load
-  their own OpenMP runtime). `import faiss` before `import torch` avoided it. emeans-core itself
-  imports torch only for a GPU fit or a GPU check.
+  fits of 500 to 5,000 rows ran 1.11 to 2.82x slower in the BENCHMARKS.md backend table (torch and
+  faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
+  check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
+  GPU: with `device="cuda"`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
+  installed), and in `backend_info()` and `collect_env()` unless `include_gpu=False`. With
+  `device="cpu"` it does not.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
   (process-wide while it runs). GPU fits are not expected to match CPU fits bit for bit: tests
   compare them by partition agreement (ARI). GPU duplicate decisions are tested for exact

@@ -53,7 +53,8 @@ come from the runs at emeans-langchain commits `6aa2086` (dedup and backend) and
 workloads measure (`_backend.py`, `_dedup_core.py`, `_vectors.py`, and the dedup path of
 `dedup.py`) changed only in docstrings, and emeans-core 0.1.0 holds that same code. Earlier runs
 of emeans-langchain, made on older code, are not included. Since the move, two CPU-only runs of
-the backend workload were made with emeans-core itself (their manifests name its commit).
+the backend workload were made with emeans-core itself (their manifests name its commit); the
+backend tables show the later one.
 """
 
 
@@ -269,17 +270,24 @@ def _run_key(record: dict[str, Any]) -> str:
     return str(record.get("manifest", {}).get("run_started_utc") or "")
 
 
-def _torch_first_note(mid: list[float], large: list[float]) -> list[str]:
+def _utc(run: str) -> str:
+    return run[:16].replace("T", " ") + " UTC"
+
+
+def _torch_first_note(mid: list[float], large: list[float], cpu_runs: set[str]) -> list[str]:
     text = (
         "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process that did "
         "not import torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
         "imported torch (for the platform manifest) before faiss. Torch and faiss each load their own "
         "OpenMP runtime."
     )
+    if cpu_runs:
+        text += " The CPU-only columns show the run started " + " and ".join(_utc(r) for r in sorted(cpu_runs)) + "."
     if mid and large:
         spread = max(max(large), 1 / min(large)) - 1
+        low, high = math.floor(100 * min(mid)) / 100, math.ceil(100 * max(mid)) / 100
         text += (
-            f" In this table, CPU fits of 500 to 5,000 rows were {min(mid):.1f} to {max(mid):.1f}x slower "
+            f" In this table, CPU fits of 500 to 5,000 rows were {low:.2f} to {high:.2f}x slower "
             f"in the GPU run, and from 10,000 rows on the two were within {math.ceil(100 * spread)}% either way."
         )
     text += (
@@ -323,6 +331,7 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
     small: list[float] = []
     mid: list[float] = []
     large: list[float] = []
+    cpu_runs: set[str] = set()
     for d, n, k in shapes:
         alone = _latest(fits_cpu, d=d, n=n, device="cpu")
         gpu = _latest(fits_gpu, d=d, n=n, device="cuda")
@@ -333,17 +342,24 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
         if cpu and gpu and cpu.get("status") == gpu.get("status") == "ok":
             ratio = f"{cpu['timing']['end_to_end_ms']['median'] / gpu['timing']['end_to_end_ms']['median']:.2f}x"
         out.append(f"| {d} | {n:,} | {k} | {n * k:.1e} | {_ms(alone)} | {_ms(cpu)} | {_ms(gpu)} | {ratio} |")
+        if alone is not None:
+            cpu_runs.add(_run_key(alone))
         if alone and cpu and alone.get("status") == cpu.get("status") == "ok":
             slowdown = cpu["timing"]["end_to_end_ms"]["median"] / alone["timing"]["end_to_end_ms"]["median"]
             (mid if 500 <= n <= 5000 else large if n >= 10000 else small).append(slowdown)
-    out[note_at:note_at] = [*_torch_first_note(mid, large), ""]
+    for group in (threads_cpu,):  # the threads table's CPU-only column, also the latest run
+        for record in group:
+            if _latest(group, n=record["params"]["n"], threads=record["params"]["threads"]) is record:
+                cpu_runs.add(_run_key(record))
+    out[note_at:note_at] = [*_torch_first_note(mid, large, cpu_runs), ""]
     out += ["", "First fit in a fresh process (imports, backend and GPU start-up; median of 5 processes):", ""]
-    out += ["| device | n | k | first fit | second fit |", "|---|---|---|---|---|"]
+    out += ["| device | run | n | k | first fit | second fit |", "|---|---|---|---|---|---|"]
     latest_cold = {r["params"]["device"]: r for r in cold if r.get("status") == "ok"}
     for record in latest_cold.values():
         p, q = record["params"], record["quality"]
         out.append(
-            f"| {p['device']} | {p['n']:,} | {p['k']} | {q['first_fit_ms_median']:.0f} ms | "
+            f"| {p['device']} | {'GPU run' if _run_key(record) in gpu_runs else 'CPU-only run'}, "
+            f"{_utc(_run_key(record))} | {p['n']:,} | {p['k']} | {q['first_fit_ms_median']:.0f} ms | "
             f"{q['second_fit_ms_median']:.1f} ms |"
         )
     out += ["", "CPU fits, d=384: single-threaded (the default when `n * k * d <= 2e8`) against OpenMP:", ""]

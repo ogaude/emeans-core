@@ -41,11 +41,11 @@ KMEANS_PP_MAX_WORK = 1e7
 
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
-milliseconds per call, which dominates small (retrieval-sized) problems: on a 10-core CPU, 50 to
-200 rows took 7 to 14 ms single-threaded against 23 to 82 ms with OpenMP (four runs). Up to this
-limit, single-threaded fits were faster in every run made in a process that had not imported torch;
-with torch imported first, OpenMP was up to 11% faster from 2,000 rows (BENCHMARKS.md, backend
-section)."""
+milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in the
+two runs of the BENCHMARKS.md backend section, 50 to 200 rows took 7.2 to 13.8 ms single-threaded
+against 22.6 to 75.3 ms with OpenMP. Up to this limit, single-threaded fits were faster in the
+CPU-only run shown there and in the two earlier CPU-only runs kept in ``benchmarks/results``; in
+the GPU run, whose process had imported torch first, OpenMP was up to 11% faster from 2,000 rows."""
 
 SMALL_NEPOCHS = 20.0
 """Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""
@@ -53,12 +53,13 @@ SMALL_NEPOCHS = 20.0
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when ``n * k`` reaches this value. Measured on an RX
 9060 XT against a 10-core CPU (BENCHMARKS.md, backend section), warm process, CPU and GPU fits of
-the same run: e-means training on the GPU was 2 to 3.3x slower at ``n * k = 1e3``, 1.4 to 4.9x
-faster at 1.1e4, 7 to 8x faster at 1e6 and 23 to 28x faster at 1.1e7 to 3.2e7 (the largest
-measured). That run's process had imported torch first, which slows CPU fits; in a process without
-torch (the CPU-only run in BENCHMARKS.md), CPU fits of 500 to 5,000 rows were up to 2.8x faster,
-and at 1.1e4 (d=384) the CPU took 29.5 ms against the GPU's 35.0 ms. The first GPU fit in a process
-takes about 1.6 s (torch import, HIP start-up); retrieval-sized inputs stay on the CPU."""
+the GPU run: the GPU's speed-up over the CPU was 0.31 to 0.51x at ``n * k = 1e3`` (the GPU slower),
+1.44 to 4.92x at 1.1e4, 7.09 to 7.85x at 1e6 and 22.99 to 27.96x at 1.1e7 to 3.2e7 (the largest
+measured), as in the table. That run's process had imported torch first, which slowed its CPU fits
+of 500 to 5,000 rows; in the CPU-only run shown in BENCHMARKS.md (started 2026-12-04 19:27 UTC),
+those fits were up to 2.82x faster, and at 1.1e4 (d=384) the CPU took 29.5 ms against the GPU's
+35.0 ms. The first GPU fit in a process takes about 1.6 s (torch import, HIP start-up);
+retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
 _deterministic_lock = threading.Lock()

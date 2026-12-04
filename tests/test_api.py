@@ -225,3 +225,7 @@ def test_env_module_runs_without_runpy_warning() -> None:
     assert out.returncode == 0, out.stderr
     assert "found in sys.modules" not in out.stderr
     assert emeans_core.collect_env is emeans_core.env.collect_env
+
+
+def test_dir_lists_the_public_names() -> None:
+    assert set(emeans_core.__all__) <= set(dir(emeans_core))

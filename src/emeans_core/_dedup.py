@@ -1,8 +1,8 @@
 """Near-duplicate removal: e-means blocking, then an FP32 cosine check inside clusters.
 
 The blocking, probing and analysis code is ``EMeansDedupTransformer``'s from emeans-langchain
-0.1.1, moved here unchanged apart from taking its settings as arguments (and the k-clamp
-warning now says "dedup").
+0.1.1, moved here unchanged apart from taking its settings as arguments, the k-clamp warning
+now saying "dedup", and a check that ``lengths`` has one entry per row.
 """
 
 from __future__ import annotations
@@ -182,11 +182,10 @@ def dedup(
 
     Rows are visited in keep order. A row is dropped when its FP32 cosine similarity to an
     earlier *kept* row (or to a ``reference`` vector) is at least ``threshold``, so every drop is
-    a real pair above the threshold and there are no chains. e-means splits the rows into
+    a real pair at or above the threshold and there are no chains. e-means splits the rows into
     clusters (blocking); each row is compared within its own cluster and the
-    ``neighbor_clusters`` nearest others. Every drop is a real pair above the threshold, but
-    blocking can miss drops, and a missed duplicate that stays kept can absorb rows that the exact
-    rule would keep.
+    ``neighbor_clusters`` nearest others. Blocking can miss drops, and a missed duplicate that
+    stays kept can absorb rows that the exact rule would keep.
     Batches of at most ``max_cluster_size`` rows (with ``num_clusters=None``) skip clustering and
     are compared exactly.
 

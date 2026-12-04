@@ -55,3 +55,7 @@ def __getattr__(name: str) -> Any:
         return collect_env
     msg = f"module 'emeans_core' has no attribute {name!r}"
     raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

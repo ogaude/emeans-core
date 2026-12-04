@@ -31,6 +31,6 @@ Planned as 0.1.0, the first release.
 - Benchmarks (dedup on synthetic vectors, backend, seeding defaults) with the results
   emeans-langchain recorded on the same code, plus two CPU-only runs of the backend workload made
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
-  (torch imported first, which slows them) in separate columns.
+  (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
 [Unreleased]: https://github.com/ogaude/emeans-core/commits/main
