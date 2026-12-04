@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -268,6 +269,27 @@ def _run_key(record: dict[str, Any]) -> str:
     return str(record.get("manifest", {}).get("run_started_utc") or "")
 
 
+def _torch_first_note(mid: list[float], large: list[float]) -> list[str]:
+    text = (
+        "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process without "
+        "torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
+        "imported torch (for the platform manifest) before faiss. Torch and faiss each load their own "
+        "OpenMP runtime."
+    )
+    if mid and large:
+        spread = max(max(large), 1 / min(large)) - 1
+        text += (
+            f" In this table, CPU fits of 500 to 5,000 rows were {min(mid):.1f} to {max(mid):.1f}x slower "
+            f"in the GPU run, and from 10,000 rows on the two were within {math.ceil(100 * spread)}% either way."
+        )
+    text += (
+        " A separate check reproduced the slowdown with `import torch` alone, and none with faiss "
+        "imported before torch: an application that imports torch before its first fit is in the "
+        "GPU run's situation. Each speed-up divides times from one run only."
+    )
+    return [text]
+
+
 def backend(records: list[dict[str, Any]]) -> list[str]:
     backend_records = [r for r in records if str(r.get("workload", "")).startswith("backend-")]
     gpu_runs = {
@@ -290,22 +312,17 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
         "chosen from. Up to `n * k = 1e7` the defaults seed with k-means++ and run 20 epochs, above it "
         "e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000.",
         "",
-        "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process without "
-        "torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
-        "imported torch (for the platform manifest) before faiss. Torch and faiss each load their own "
-        "OpenMP runtime; in the table, CPU fits of 500 to 5,000 rows were 1.1 to 2.8x slower with "
-        "torch imported first, and from 10,000 rows on the two were within about 20% either way. A "
-        "separate check reproduced the slowdown with `import torch` alone, and none with faiss "
-        "imported before torch: an application that imports torch before its first fit is in the "
-        "GPU run's situation. Each speed-up divides times from one run only.",
-        "",
     ]
+    note_at = len(out)
     out += (_platforms(fits_cpu + fits_gpu) or ["- no results yet"]) + [""]
     out += [
         "| d | n | k | n*k | cpu, CPU-only run | cpu, GPU run | cuda, GPU run | GPU speed-up within the GPU run |",
         "|---|---|---|---|---|---|---|---|",
     ]
     shapes = sorted({(r["params"]["d"], r["params"]["n"], r["params"]["k"]) for r in fits_cpu + fits_gpu})
+    small: list[float] = []
+    mid: list[float] = []
+    large: list[float] = []
     for d, n, k in shapes:
         alone = _latest(fits_cpu, d=d, n=n, device="cpu")
         gpu = _latest(fits_gpu, d=d, n=n, device="cuda")
@@ -316,6 +333,10 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
         if cpu and gpu and cpu.get("status") == gpu.get("status") == "ok":
             ratio = f"{cpu['timing']['end_to_end_ms']['median'] / gpu['timing']['end_to_end_ms']['median']:.2f}x"
         out.append(f"| {d} | {n:,} | {k} | {n * k:.1e} | {_ms(alone)} | {_ms(cpu)} | {_ms(gpu)} | {ratio} |")
+        if alone and cpu and alone.get("status") == cpu.get("status") == "ok":
+            slowdown = cpu["timing"]["end_to_end_ms"]["median"] / alone["timing"]["end_to_end_ms"]["median"]
+            (mid if 500 <= n <= 5000 else large if n >= 10000 else small).append(slowdown)
+    out[note_at:note_at] = [*_torch_first_note(mid, large), ""]
     out += ["", "First fit in a fresh process (imports, backend and GPU start-up; median of 5 processes):", ""]
     out += ["| device | n | k | first fit | second fit |", "|---|---|---|---|---|"]
     latest_cold = {r["params"]["device"]: r for r in cold if r.get("status") == "ok"}
