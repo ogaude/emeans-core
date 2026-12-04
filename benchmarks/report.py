@@ -1,0 +1,386 @@
+"""Generate BENCHMARKS.md from benchmarks/results/*.jsonl.
+
+Every cell of the expected grid is shown; a cell without a result says "not run". Nothing is
+estimated or extrapolated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = Path(__file__).resolve().parent / "results"
+NOT_RUN = "not run"
+
+SYNTH_SIZES = (100_000, 1_000_000)
+SYNTH_DIMS = (384, 768, 1024)
+BACKENDS = (("cpu", "fp32"), ("cuda", "fp32"), ("cuda", "bf16"), ("cuda", "fp16"))
+NEIGHBOURS = (0, 1, 2)
+
+METHODOLOGY = """\
+## Methodology
+
+- **Timing**: `time.perf_counter_ns`; warm-up runs are excluded, then at least 5 timed repeats.
+  Tables show the median, with p95 / min / stdev in the raw JSONL.
+- **GPU**: the GPU is synchronised before a timer stops. *End-to-end* includes host-to-device
+  transfer and the duplicate check (its similarity products on the GPU, the leader rule on the
+  CPU); *compute* is e-means training alone as measured by
+  the backend.
+- **Embeddings are not included**: every workload uses precomputed vectors.
+- **Memory**: peak host RSS sampled every 5 ms during the timed runs; peak VRAM from
+  `torch.cuda.max_memory_allocated` (GPU runs only).
+- **Quality**: dedup precision / recall against the injected duplicates. For reduced precisions: centroid deviation
+  (after optimal matching), ARI / NMI and inertia delta against the FP32 CPU fit of the same data.
+- **Platform**: every JSONL line carries the sanitised manifest from `collect_env()` (OS, CPU,
+  RAM, GPU, driver, ROCm/HIP, library versions, BLAS, git SHA, allowlisted environment
+  variables). Hosts are identified by an alias only.
+- Duplicate decisions are always FP32 cosine similarities, whatever precision e-means trains in.
+"""
+
+
+PROVENANCE = """\
+## Where these results come from
+
+The records in `benchmarks/results/` so far were made by emeans-langchain before its core moved
+here, and are kept unchanged (their manifests name `emeans-langchain` and its commit). They
+come from the runs at emeans-langchain commits `6aa2086` (dedup and backend) and `f06b40c`
+(seeding defaults). Between those commits and emeans-langchain 0.1.1 (`deb8517`), the code these
+workloads measure (`_backend.py`, `_dedup_core.py`, `_vectors.py`, and the dedup path of
+`dedup.py`) changed only in docstrings, and emeans-core 0.1.0 holds that same code. Earlier runs
+of emeans-langchain, made on older code, are not included. Nothing has been measured with
+emeans-core itself yet.
+"""
+
+
+def load(paths: Iterable[Path]) -> list[dict[str, Any]]:
+    records = []
+    for path in paths:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                record = json.loads(line)
+                record["_file"] = path.name
+                records.append(record)
+    # "Latest" means latest run, whichever file holds it (stable within a run).
+    records.sort(key=lambda r: str(r.get("manifest", {}).get("run_started_utc") or ""))
+    return records
+
+
+def _ms(record: dict[str, Any] | None, key: str = "end_to_end_ms") -> str:
+    if record is None:
+        return NOT_RUN
+    if record.get("status") != "ok":
+        return f"error ({record.get('error', {}).get('type', '?')})"
+    stats = (record.get("timing") or {}).get(key)
+    if not stats:
+        return "n/a"
+    median = stats["median"]
+    return f"{median / 1000:.2f} s" if median >= 1000 else f"{median:.1f} ms"
+
+
+def _pct(value: Any) -> str:
+    return "n/a" if value is None else f"{100 * value:.1f}%"
+
+
+def _platform(manifest: dict[str, Any]) -> str:
+    cpu = manifest.get("cpu", {})
+    gpu = manifest.get("gpu", {})
+    os_ = manifest.get("os", {})
+    pkgs = manifest.get("packages", {})
+    blas = (manifest.get("blas") or {}).get("blas")
+    gpu_text = (
+        f"{gpu.get('name')} ({gpu.get('vram_gib')} GiB, {gpu.get('gfx_target') or ''}, {_gpu_stack(gpu)})"
+        if gpu.get("available")
+        else "none used"
+    )
+    versions = ", ".join(
+        f"{name} {pkgs[name]}"
+        for name in ("emeans-core", "emeans-langchain", "emeans-rocm", "faiss-cpu", "numpy", "torch")
+        if name in pkgs
+    )
+    if manifest.get("emeans_core_git_sha") or "emeans-langchain" not in pkgs:
+        git = f"emeans-core git {str(manifest.get('emeans_core_git_sha') or '?')[:10]}"
+    else:  # recorded by emeans-langchain before the core moved here
+        git = f"emeans-langchain git {str(manifest.get('emeans_langchain_git_sha') or '?')[:10]}"
+    return (
+        f"**{manifest.get('host_alias')}**: {cpu.get('model')} ({cpu.get('physical_cores')} cores / "
+        f"{cpu.get('logical_cores')} threads, {cpu.get('ram_gib')} GiB RAM, governor {cpu.get('governor')}); "
+        f"GPU: {gpu_text}; {os_.get('distro')}, kernel {os_.get('kernel')}, {os_.get('virtualization')}; "
+        f"Python {manifest.get('python', {}).get('version')}; {versions}; BLAS {blas}; "
+        f"{git}"
+    )
+
+
+def _latest(records: list[dict[str, Any]], **match: Any) -> dict[str, Any] | None:
+    found = None
+    for record in records:
+        params = record.get("params", {})
+        if all(params.get(k) == v for k, v in match.items()):
+            found = record
+    return found
+
+
+def _platforms(records: list[dict[str, Any]]) -> list[str]:
+    seen: dict[str, str] = {}
+    for record in records:
+        manifest = record.get("manifest", {})
+        alias = manifest.get("host_alias", "?")
+        device = record.get("params", {}).get("device", "cpu")
+        seen[f"{alias}/{device}"] = _platform(manifest)
+    return [f"- {text}" for text in dict.fromkeys(seen.values())]
+
+
+def _gpu_stack(gpu: dict[str, Any]) -> str:
+    if gpu.get("torch_hip"):
+        system = gpu.get("rocm_version")
+        return f"torch HIP {gpu['torch_hip']}" + (f", system ROCm {system}" if system else "")
+    return f"CUDA {gpu.get('torch_cuda') or '-'}"
+
+
+def _verdict(fp32: dict[str, Any] | None, low: dict[str, Any] | None) -> str:
+    """Judge a reduced-precision run on what dedup needs: the same recall and precision as FP32 and
+    a fit of the same quality (inertia). ARI is shown but not used: synthetic unit Gaussians have no
+    cluster structure, so two equally good fits (even GPU FP32 against CPU FP32) disagree on labels."""
+    if low is None or fp32 is None or low.get("status") != "ok" or fp32.get("status") != "ok":
+        return NOT_RUN
+    q, ref = low.get("quality", {}), fp32.get("quality", {})
+    inertia = q.get("inertia_rel_delta_vs_fp32_cpu")
+    recall_drop = (ref.get("recall") or 0) - (q.get("recall") or 0)
+    precision_drop = (ref.get("precision") or 0) - (q.get("precision") or 0)
+    if inertia is None:
+        return "no precision metrics recorded"
+    detail = f"recall {_pct(q.get('recall'))} vs {_pct(ref.get('recall'))}, inertia {inertia:+.2%}"
+    if recall_drop <= 0.01 and precision_drop <= 0.001 and abs(inertia) <= 0.01:
+        return f"safe here ({detail})"
+    return f"not safe here ({detail})"
+
+
+def _neighbours(record: dict[str, Any]) -> int:
+    return int(record.get("params", {}).get("neighbor_clusters", 1))
+
+
+def dedup_synth(records: list[dict[str, Any]]) -> list[str]:
+    rows = [r for r in records if r.get("workload") == "dedup-synth" and _neighbours(r) == 1]
+    out = [
+        "## Dedup, synthetic vectors",
+        "",
+        "Unit Gaussian rows with 10% injected noisy copies (cosine to the original about 0.94-0.995), "
+        "threshold 0.92, `num_clusters=round(sqrt(n))`, `neighbor_clusters=1`, `max_cluster_size=4096`, "
+        "keep first. End-to-end time per call of `dedup` (median; records made by emeans-langchain "
+        "time `EMeansDedupTransformer.find_duplicates_vectors`, the same code).",
+        "",
+    ]
+    out += _platforms(rows) or ["- no results yet"]
+    header = "| n | d | " + " | ".join(f"{dev} {prec}" for dev, prec in BACKENDS) + " |"
+    out += ["", header, "|" + "---|" * (2 + len(BACKENDS))]
+    for n in SYNTH_SIZES:
+        for d in SYNTH_DIMS:
+            cells = [_ms(_latest(rows, n=n, d=d, device=dev, precision=p)) for dev, p in BACKENDS]
+            out.append(f"| {n:,} | {d} | " + " | ".join(cells) + " |")
+    out += ["", "Compute-only (e-means training), peak memory and quality:", ""]
+    out += [
+        "| n | d | backend | compute | peak RSS | peak VRAM | precision | recall | clusters | ARI vs fp32 CPU |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for n in SYNTH_SIZES:
+        for d in SYNTH_DIMS:
+            for dev, p in BACKENDS:
+                record = _latest(rows, n=n, d=d, device=dev, precision=p)
+                if record is None or record.get("status") != "ok":
+                    out.append(f"| {n:,} | {d} | {dev} {p} | {_ms(record)} | | | | | | |")
+                    continue
+                q, m = record.get("quality", {}), record.get("memory", {})
+                vram = m.get("peak_vram_mib")
+                ari = q.get("ari_vs_fp32_cpu")
+                vram_text = "-" if vram is None else f"{vram} MiB"
+                ari_text = "reference" if dev == "cpu" else ("n/a" if ari is None else f"{ari:.3f}")
+                out.append(
+                    f"| {n:,} | {d} | {dev} {p} | {_ms(record, 'compute_ms')} | {m.get('peak_rss_mib')} MiB | "
+                    f"{vram_text} | {_pct(q.get('precision'))} | {_pct(q.get('recall'))} | "
+                    f"{q.get('num_clusters')} | {ari_text} |"
+                )
+    out += [
+        "",
+        "Verdict per reduced precision (GPU; safe = recall within 1 point and precision within 0.1 point "
+        "of GPU FP32, inertia within 1% of the FP32 CPU fit). ARI is near 0 for every GPU run, FP32 "
+        "included: these random vectors have no cluster structure, so equally good fits label points "
+        "differently.",
+        "",
+    ]
+    out += ["| n | d | bf16 | fp16 |", "|---|---|---|---|"]
+    for n in SYNTH_SIZES:
+        for d in SYNTH_DIMS:
+            fp32 = _latest(rows, n=n, d=d, device="cuda", precision="fp32") or _latest(
+                rows, n=n, d=d, device="cpu", precision="fp32"
+            )
+            cells = [_verdict(fp32, _latest(rows, n=n, d=d, device="cuda", precision=p)) for p in ("bf16", "fp16")]
+            out.append(f"| {n:,} | {d} | " + " | ".join(cells) + " |")
+    return out
+
+
+def dedup_tradeoff(records: list[dict[str, Any]]) -> list[str]:
+    rows = [r for r in records if r.get("workload") == "dedup-synth"]
+    exact_rows = [r for r in records if r.get("workload") == "dedup-synth-exact"]
+    out = [
+        "### Recall against the exact leader rule",
+        "",
+        "Same synthetic data, GPU, FP32. *Exact* compares every row with every earlier kept row (timed "
+        "once). *Found* is the share of the exact rule's drops that blocking also makes; recall is "
+        "against the injected copies. Searching more neighbouring clusters finds more of them at a "
+        "time cost.",
+        "",
+        "| n | d | exact: time, recall | "
+        + " | ".join(f"{nb} neighbour{'s' if nb != 1 else ''}: time, recall, found" for nb in NEIGHBOURS)
+        + " |",
+        "|" + "---|" * (3 + len(NEIGHBOURS)),
+    ]
+    for n in SYNTH_SIZES:
+        for d in SYNTH_DIMS:
+            exact = _latest(exact_rows, n=n, d=d, device="cuda")
+            cells = [
+                f"{_ms(exact)}, {_pct(exact['quality']['recall'])}"
+                if exact and exact.get("status") == "ok"
+                else NOT_RUN
+            ]
+            for nb in NEIGHBOURS:
+                record = _latest([r for r in rows if _neighbours(r) == nb], n=n, d=d, device="cuda", precision="fp32")
+                with_exact = _latest(
+                    [r for r in rows if _neighbours(r) == nb and "share_of_exact_drops" in r.get("quality", {})],
+                    n=n,
+                    d=d,
+                    device="cuda",
+                    precision="fp32",
+                )
+                q = (record or {}).get("quality", {})
+                found = with_exact["quality"]["share_of_exact_drops"] if with_exact else None
+                if record is None or record.get("status") != "ok":
+                    cells.append(NOT_RUN)
+                else:
+                    cells.append(f"{_ms(record)}, {_pct(q['recall'])}, {_pct(found) if found is not None else '-'}")
+            out.append(f"| {n:,} | {d} | " + " | ".join(cells) + " |")
+    return out
+
+
+def backend(records: list[dict[str, Any]]) -> list[str]:
+    fits = [r for r in records if r.get("workload") == "backend-fit"]
+    cold = [r for r in records if r.get("workload") == "backend-cold"]
+    threads = [r for r in records if r.get("workload") == "backend-threads"]
+    out = [
+        "## Backend: CPU against GPU, first call, threads",
+        "",
+        "e-means fit alone (`_backend.fit`, fp32, spherical, `k = round(sqrt(n))`, default `init` and "
+        '`nepochs`), warm process. This is what the `device="auto"` threshold (`n * k >= 1e6`) is '
+        "chosen from. Up to `n * k = 1e7` the defaults seed with k-means++ and run 20 epochs, above it "
+        "e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000.",
+        "",
+    ]
+    out += (_platforms(fits) or ["- no results yet"]) + [""]
+    out += ["| d | n | k | n*k | cpu | cuda | GPU speed-up |", "|---|---|---|---|---|---|---|"]
+    shapes = sorted({(r["params"]["d"], r["params"]["n"], r["params"]["k"]) for r in fits})
+    for d, n, k in shapes:
+        cpu = _latest(fits, d=d, n=n, device="cpu")
+        gpu = _latest(fits, d=d, n=n, device="cuda")
+        ratio = NOT_RUN
+        if cpu and gpu and cpu.get("status") == gpu.get("status") == "ok":
+            ratio = f"{cpu['timing']['end_to_end_ms']['median'] / gpu['timing']['end_to_end_ms']['median']:.2f}x"
+        out.append(f"| {d} | {n:,} | {k} | {n * k:.1e} | {_ms(cpu)} | {_ms(gpu)} | {ratio} |")
+    out += ["", "First fit in a fresh process (imports, backend and GPU start-up; median of 5 processes):", ""]
+    out += ["| device | n | k | first fit | second fit |", "|---|---|---|---|---|"]
+    latest_cold = {r["params"]["device"]: r for r in cold if r.get("status") == "ok"}
+    for record in latest_cold.values():
+        p, q = record["params"], record["quality"]
+        out.append(
+            f"| {p['device']} | {p['n']:,} | {p['k']} | {q['first_fit_ms_median']:.0f} ms | "
+            f"{q['second_fit_ms_median']:.1f} ms |"
+        )
+    out += ["", "CPU fits, d=384: single-threaded (the default when `n * k * d <= 2e8`) against OpenMP:", ""]
+    out += ["| n | k | n*k*d | single-thread | OpenMP |", "|---|---|---|---|---|"]
+    for n in sorted({r["params"]["n"] for r in threads}):
+        one = _latest(threads, n=n, threads="single-thread (default)")
+        omp = _latest(threads, n=n, threads="openmp")
+        k = (one or omp or {}).get("params", {}).get("k", "?")
+        work = f"{n * k * 384:.1e}" if isinstance(k, int) else "?"
+        out.append(f"| {n:,} | {k} | {work} | {_ms(one)} | {_ms(omp)} |")
+    return out
+
+
+def init_quality(records: list[dict[str, Any]]) -> list[str]:
+    runs = [r for r in records if r.get("workload") == "init" and r.get("status") == "ok"]
+    out = [
+        "## Small-input defaults: seeding and epochs",
+        "",
+        'Partition quality of the small-input defaults (`init="auto"`: k-means++, `nepochs=None`: 20 '
+        "epochs, used when `n * k <= 1e7`), measured here for `n * k` up to 3.3e4. Noisy "
+        "clusters of equal size around random unit centres (d=384, per-dimension noise `spread`, "
+        "normalised), `_backend.fit` on the CPU, FP32, spherical, 30 data and fit seeds per case. "
+        "Inertia is the mean `1 - cosine` to the assigned centroid (lower is better; the change is the "
+        "mean per-seed change against the default); ARI is against the true clusters; *worse* counts "
+        "the seeds where the setting's inertia is higher than the default's.",
+        "",
+    ]
+    out += (_platforms(runs) or ["- no results yet"]) + [""]
+    out += [
+        "| n | k | spread | setting | inertia | change | ARI mean | ARI min | worse |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    cases = sorted({(r["params"]["n"], r["params"]["k"], r["params"]["spread"]) for r in runs})
+    configs = list(dict.fromkeys(r["params"]["config"] for r in runs))
+    for n, k, spread in cases:
+        for config in configs:
+            record = _latest(runs, n=n, k=k, spread=spread, config=config)
+            if record is None:
+                continue
+            q = record["quality"]
+            out.append(
+                f"| {n:,} | {k} | {spread} | {config} | {q['inertia_mean']:.4f} | "
+                f"{100 * q['inertia_rel_vs_default_mean']:+.1f}% | {q['ari_vs_truth_mean']:.3f} | "
+                f"{q['ari_vs_truth_min']:.2f} | {q['seeds_worse_than_default']}/{record['params']['seeds']} |"
+            )
+    return out
+
+
+def render(records: list[dict[str, Any]]) -> str:
+    files = sorted({r["_file"] for r in records})
+    lines = [
+        "# Benchmarks",
+        "",
+        "Generated by `python benchmarks/report.py` from "
+        + (", ".join(f"`benchmarks/results/{f}`" for f in files) if files else "no result files")
+        + ". Do not edit by hand. Cells marked *not run* have no measurement; nothing here is estimated.",
+        "",
+        PROVENANCE,
+        METHODOLOGY,
+    ]
+    for section in (dedup_synth, dedup_tradeoff, backend, init_quality):
+        lines += [*section(records), ""]
+    lines += [
+        "## Reproduce",
+        "",
+        "```bash",
+        "uv sync --group bench --inexact  # keeps a GPU torch build installed",
+        "python benchmarks/run.py --alias <your-host-alias> --device cpu all",
+        "# on a GPU machine (ROCm or CUDA torch installed):",
+        "python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend",
+        "python benchmarks/report.py",
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--results", type=Path, default=RESULTS)
+    parser.add_argument("--out", type=Path, default=ROOT / "BENCHMARKS.md")
+    args = parser.parse_args(argv)
+    records = load(sorted(args.results.glob("*.jsonl")))
+    args.out.write_text(render(records), encoding="utf-8")
+    print(f"wrote {args.out} from {len(records)} records")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
