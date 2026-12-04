@@ -127,18 +127,20 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 
 ## API
 
-Everything public is in `emeans_core.__all__` (the names below and `__version__`); modules whose
-name starts with an underscore are private.
+The public API is `emeans_core.__all__` (the names below and `__version__`), plus the
+`emeans_core.env` module (`main`, `sanitize`, `git_sha`, used by integrations for their own
+manifest command) and `emeans_core.cache`. Modules whose name starts with an underscore are
+private.
 
 | Name | What it is |
 |---|---|
 | `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
-| `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule |
+| `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
 | `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto")`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, info |
-| `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion with clear errors, row-chunked L2 normalisation |
-| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: inner products on the GPU) |
+| `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
+| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU) |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
 | `EmbeddingCache(maxsize=10_000, namespace="")` | Thread-safe LRU cache of embeddings keyed by text |
 | `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the emeans-rocm range, the GPU threshold |

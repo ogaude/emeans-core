@@ -69,7 +69,7 @@ def prepare(x: np.ndarray, normalize: bool) -> np.ndarray:
 
 
 def clamp_k(k: int, n: int, *, what: str) -> int:
-    """Clamp ``k`` to ``n`` with a warning (used everywhere except the drop-in filter)."""
+    """Clamp ``k`` to ``n``, with a one-time warning naming ``what``."""
     if k > n:
         warn_once(f"clamp:{what}", "%s: k=%d is larger than the %d documents; using k=%d", what, k, n, n)
         return n

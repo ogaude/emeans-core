@@ -36,7 +36,7 @@ Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line
 sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
 before the run you quote, so that the manifest's commit contains it, and close memory-hungry
 programs first: in the recorded runs, the blocked 1M-row dedup runs peaked at 3.4 to 8.4 GiB of
-RAM on the CPU and 4.9 to 13.6 GiB of host RAM with a GPU (d=384 to 1024; the exact-rule runs
+RAM on the CPU and, with a GPU, 4.9 to 10.0 GiB of host RAM in FP32 and up to 13.6 GiB in FP16 (d=384 to 1024; the exact-rule runs
 recorded no memory).
 
 Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.
@@ -44,5 +44,5 @@ Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured
 ## Changes
 
 Small commits with clear messages; update `CHANGELOG.md` under *Unreleased*. The integrations
-depend on `emeans_core.__all__`: a change there, or in results, is a breaking change while in 0.x
+depend on `emeans_core.__all__` and on `emeans_core.env` and `emeans_core.cache`: a change there, or in results, is a breaking change while in 0.x
 (minor version bump).

@@ -17,7 +17,9 @@ def nearest_centroids(
     metric: Literal["ip", "l2"] = "ip",
     device: Literal["cpu", "cuda"] = "cpu",
 ) -> np.ndarray:
-    """Return the ``m`` nearest centroids of every row as an ``(n, m)`` int64 array, nearest first.
+    """Return the ``m`` nearest centroids of every row as an int64 array, nearest first.
+
+    The result is ``(n, m')`` with ``m'`` = ``m`` clamped to ``[1, len(centroids)]``.
 
     FP32 throughout. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
     ``metric="l2"``: smallest Euclidean distance. ``device="cuda"`` runs ``"ip"`` on the GPU

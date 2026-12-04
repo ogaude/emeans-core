@@ -206,3 +206,22 @@ def test_nearest_centroids_cuda_without_gpu_is_a_clear_error(monkeypatch: pytest
     x = prepare(_rows(), True)
     with pytest.raises(RuntimeError, match="no GPU is visible"):
         nearest_centroids(x, x[:3], device="cuda")
+
+
+def test_match_external_rejects_non_finite_rows() -> None:
+    x = _rows(3)
+    x[1, 2] = np.nan
+    with pytest.raises(ValueError, match=r"row\(s\) \[1\]"):
+        match_external(x, [x[:1], x[:1], x[:1]], [["a"], ["a"], ["a"]], 0.9)
+
+
+def test_env_module_runs_without_runpy_warning() -> None:
+    out = subprocess.run(
+        [sys.executable, "-W", "error::RuntimeWarning", "-m", "emeans_core.env", "--alias", "t", "--no-gpu"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "found in sys.modules" not in out.stderr
+    assert emeans_core.collect_env is emeans_core.env.collect_env

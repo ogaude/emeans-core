@@ -1,7 +1,8 @@
 """Near-duplicate removal: e-means blocking, then an FP32 cosine check inside clusters.
 
 The blocking, probing and analysis code is ``EMeansDedupTransformer``'s from emeans-langchain
-0.1.1, moved here unchanged apart from taking its settings as arguments.
+0.1.1, moved here unchanged apart from taking its settings as arguments (and the k-clamp
+warning now says "dedup").
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ def match_external(
     up to FP32 rounding (``threshold - 1e-6``, as in ``dedup``). Ties go to the earlier candidate.
 
     Args:
-        x: ``(n, d)`` FP32 rows (raw: they are normalised here).
+        x: ``(n, d)`` finite rows (raw: they are normalised here); NaN or infinite values raise.
         candidates: One matrix of candidate vectors per row.
         candidate_ids: One id per candidate vector, per row.
         threshold: Cosine similarity at or above which a row duplicates a candidate.
@@ -107,6 +108,10 @@ def match_external(
     raw = np.asarray(x, dtype=np.float32)
     if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
         msg = f"match_external: {len(raw)} rows but {len(candidates)} candidate sets and {len(candidate_ids)} id sets"
+        raise ValueError(msg)
+    if raw.size and not np.isfinite(raw).all():
+        bad = np.flatnonzero(~np.isfinite(raw).all(axis=tuple(range(1, raw.ndim))))[:10].tolist()
+        msg = f"match_external: rows contain NaN or infinite values at row(s) {bad}"
         raise ValueError(msg)
     n = len(raw)
     matched = np.zeros(n, dtype=bool)
@@ -179,7 +184,9 @@ def dedup(
     earlier *kept* row (or to a ``reference`` vector) is at least ``threshold``, so every drop is
     a real pair above the threshold and there are no chains. e-means splits the rows into
     clusters (blocking); each row is compared within its own cluster and the
-    ``neighbor_clusters`` nearest others. Blocking can only miss drops, never invent one.
+    ``neighbor_clusters`` nearest others. Every drop is a real pair above the threshold, but
+    blocking can miss drops, and a missed duplicate that stays kept can absorb rows that the exact
+    rule would keep.
     Batches of at most ``max_cluster_size`` rows (with ``num_clusters=None``) skip clustering and
     are compared exactly.
 

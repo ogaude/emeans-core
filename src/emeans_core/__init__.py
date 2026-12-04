@@ -1,9 +1,12 @@
 """Framework-free e-means clustering backend and near-duplicate removal for the emeans-* integrations.
 
 Importing this package never imports faiss, torch or emeans-rocm: the clustering backend
-loads on first use. Everything public is listed in ``__all__``; modules whose name starts with
-an underscore are private and may change in any release.
+loads on first use. Everything public is listed in ``__all__``, plus the ``emeans_core.env``
+and ``emeans_core.cache`` modules; modules whose name starts with an underscore are private and
+may change in any release.
 """
+
+from typing import Any
 
 from emeans_core._backend import DEFAULT_GPU_THRESHOLD, FitOutput, fit, reset_backend_cache, warn_once
 from emeans_core._dedup import (
@@ -17,7 +20,6 @@ from emeans_core._dedup import (
 from emeans_core._info import backend_info, nearest_centroids
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
-from emeans_core.env import collect_env
 
 __version__ = "0.1.0"
 
@@ -43,3 +45,13 @@ __all__ = [
     "reset_backend_cache",
     "warn_once",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # Imported on first use, so that ``python -m emeans_core.env`` does not find the module loaded.
+    if name == "collect_env":
+        from emeans_core.env import collect_env
+
+        return collect_env
+    msg = f"module 'emeans_core' has no attribute {name!r}"
+    raise AttributeError(msg)
