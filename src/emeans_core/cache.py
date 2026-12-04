@@ -13,8 +13,8 @@ class EmbeddingCache:
 
     Pass the same instance to a component across queries so that documents retrieved
     again are not embedded (and paid for) twice. Use one cache per embedding model, or
-    give each model its own ``namespace``. For a persistent cache, wrap the embeddings in
-    LangChain's ``CacheBackedEmbeddings`` instead.
+    give each model its own ``namespace``. For a persistent cache, use your framework's own
+    persistent embedding cache (LangChain's ``CacheBackedEmbeddings``, for example) instead.
 
     Args:
         maxsize: Maximum number of cached vectors; the least recently used are evicted.

@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-logger = logging.getLogger("emeans_langchain")
+logger = logging.getLogger("emeans_core")
 
 Device = Literal["auto", "cpu", "cuda"]
 Precision = Literal["fp32", "bf16", "fp16"]
@@ -260,15 +260,15 @@ def resolve_device(device: str, n: int, k: int, gpu_threshold: float) -> str:
         chosen = "cpu"
     elif device == "cuda":
         if not gpu_available():
-            msg = "device='cuda' was requested but no GPU is visible to torch (install the [gpu] or [rocm] extra)"
+            msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
             raise RuntimeError(msg)
         chosen = "gpu"
     else:
         chosen = "gpu" if float(n) * float(k) >= gpu_threshold and gpu_available() else "cpu"
     if chosen == "cpu":
-        _log_once("active:cpu", logging.INFO, "emeans-langchain backend: CPU e-means (faiss-cpu NumpyEmeans)")
+        _log_once("active:cpu", logging.INFO, "emeans-core backend: CPU e-means (faiss-cpu NumpyEmeans)")
     else:
-        _log_once("active:gpu", logging.INFO, "emeans-langchain backend: GPU e-means (%s)", gpu_engine_source())
+        _log_once("active:gpu", logging.INFO, "emeans-core backend: GPU e-means (%s)", gpu_engine_source())
     return chosen
 
 

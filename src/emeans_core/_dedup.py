@@ -51,7 +51,7 @@ class DuplicateDrop:
 
 @dataclass
 class DedupReport:
-    """What ``EMeansDedupTransformer`` keeps and drops, with similarity scores."""
+    """What a near-duplicate check keeps and drops, with similarity scores."""
 
     kept: list[int]
     drops: list[DuplicateDrop]

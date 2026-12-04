@@ -1,6 +1,8 @@
 """Sanitised platform manifest for benchmark runs and bug reports.
 
-Run ``python -m emeans_langchain.env`` and paste the output into an issue.
+Run ``python -m emeans_core.env`` and paste the output into an issue. Integrations built on
+emeans-core (emeans-langchain, ...) call ``collect_env`` with their own package name, so that their
+version and source commit are recorded next to emeans-core's.
 
 Privacy rules: environment variables are read from an explicit allowlist only; usernames,
 home directories and the hostname are replaced in every field; the host is identified only by
@@ -23,6 +25,7 @@ import re
 import socket
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,11 +43,10 @@ ENV_ALLOWLIST: tuple[str, ...] = (
 """The only environment variables a manifest may contain."""
 
 PACKAGES: tuple[str, ...] = (
-    "emeans-langchain",
+    "emeans-core",
     "emeans-rocm",
     "faiss-cpu",
     "faiss-gpu",
-    "langchain-core",
     "numpy",
     "scikit-learn",
     "torch",
@@ -153,9 +155,9 @@ def _direct_url(dist: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _packages() -> dict[str, Any]:
+def _packages(extra: Sequence[str] = ()) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for name in PACKAGES:
+    for name in (*PACKAGES, *extra):
         try:
             out[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -187,19 +189,23 @@ def _blas() -> dict[str, Any] | None:
     }
 
 
-def _own_git_sha() -> str | None:
-    # Only a source checkout of this project counts: an installed copy may sit inside another
-    # (possibly private) repository, whose commit must not be reported.
-    root = Path(__file__).resolve().parents[2]  # <root>/src/emeans_langchain/env.py
+def git_sha(dist: str, module_file: str | os.PathLike[str]) -> str | None:
+    """Source commit of distribution ``dist``, whose module ``module_file`` sits at ``<root>/src/<package>/``.
+
+    Only a source checkout of that project counts: an installed copy may sit inside another
+    (possibly private) repository, whose commit must not be reported. Otherwise the commit an
+    installation from git recorded, if any.
+    """
+    root = Path(module_file).resolve().parents[2]
     pyproject = root / "pyproject.toml"
     if (root / ".git").exists() and pyproject.exists():
         try:
-            ours = 'name = "emeans-langchain"' in pyproject.read_text(encoding="utf-8")
+            ours = f'name = "{dist}"' in pyproject.read_text(encoding="utf-8")
         except OSError:
             ours = False
         if ours:
             return _run("git", "-C", str(root), "rev-parse", "HEAD")
-    data = _direct_url("emeans-langchain")
+    data = _direct_url(dist)
     if data and isinstance(data.get("vcs_info"), dict):
         commit = data["vcs_info"].get("commit_id")
         return str(commit) if commit else None
@@ -241,13 +247,28 @@ def sanitize(value: Any, pairs: list[tuple[str, str]] | None = None) -> Any:
     return value
 
 
-def collect_env(alias: str | None = None, *, include_gpu: bool = True) -> dict[str, Any]:
+def collect_env(
+    alias: str | None = None,
+    *,
+    include_gpu: bool = True,
+    project: str | None = None,
+    project_file: str | os.PathLike[str] | None = None,
+    extra_packages: Sequence[str] = (),
+) -> dict[str, Any]:
     """Return the sanitised platform manifest.
 
     Args:
         alias: Name that identifies the host in results (default: ``EMEANS_HOST_ALIAS`` or ``"unnamed"``).
         include_gpu: Query torch for GPU facts (imports torch when it is installed).
+        project: Distribution name of the integration calling this (e.g. ``"emeans-langchain"``):
+            its version goes into ``packages`` and its source commit into ``<project>_git_sha``
+            (dashes as underscores).
+        project_file: A module of ``project`` at ``<root>/src/<package>/``, to find its source checkout.
+        extra_packages: Further distributions whose versions are recorded (e.g. the framework).
     """
+    if (project is None) != (project_file is None):
+        msg = "project and project_file go together"
+        raise ValueError(msg)
     alias = alias or os.environ.get("EMEANS_HOST_ALIAS") or "unnamed"
     manifest: dict[str, Any] = {
         "host_alias": alias,
@@ -261,21 +282,24 @@ def collect_env(alias: str | None = None, *, include_gpu: bool = True) -> dict[s
         "cpu": _cpu(),
         "gpu": _gpu() if include_gpu else {"available": None, "reason": "not queried"},
         "python": {"version": platform.python_version(), "implementation": platform.python_implementation()},
-        "packages": _packages(),
+        "packages": _packages((*([project] if project else []), *extra_packages)),
         "blas": _blas(),
-        "emeans_langchain_git_sha": _own_git_sha(),
+        "emeans_core_git_sha": git_sha("emeans-core", __file__),
         "env": _env_allowlisted(),
     }
+    if project is not None and project_file is not None:
+        manifest[f"{project.replace('-', '_')}_git_sha"] = git_sha(project, project_file)
     cleaned: dict[str, Any] = sanitize(manifest)
     return cleaned
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m emeans_langchain.env", description=__doc__.splitlines()[0])
+def main(argv: list[str] | None = None, *, prog: str = "python -m emeans_core.env", **project: Any) -> int:
+    """Command line: print the manifest as JSON. ``project`` is passed to ``collect_env``."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__.splitlines()[0])
     parser.add_argument("--alias", help="host alias shown instead of the hostname")
     parser.add_argument("--no-gpu", action="store_true", help="do not import torch")
     args = parser.parse_args(argv)
-    json.dump(collect_env(args.alias, include_gpu=not args.no_gpu), sys.stdout, indent=2, sort_keys=True)
+    json.dump(collect_env(args.alias, include_gpu=not args.no_gpu, **project), sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     return 0
 
