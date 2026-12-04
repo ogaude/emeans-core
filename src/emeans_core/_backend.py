@@ -1,0 +1,513 @@
+"""Clustering backends: e-means on CPU (faiss-cpu's NumpyEmeans) or on a GPU (torch).
+
+Nothing here imports faiss, torch or emeans-rocm at module import time. Engines load on
+first use, once per process, under a lock.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import importlib.metadata
+import importlib.util
+import logging
+import os
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+
+logger = logging.getLogger("emeans_langchain")
+
+Device = Literal["auto", "cpu", "cuda"]
+Precision = Literal["fp32", "bf16", "fp16"]
+DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+PRECISIONS: tuple[str, ...] = ("fp32", "bf16", "fp16")
+INITS: tuple[str, ...] = ("auto", "k-means++", "sample")
+
+# Same revival setting as emeans-haystack: mass-based revival at 0.1, none for d <= 2.
+# emeans-rocm >= 0.2.6 resolves None to cost-based revival, so the value is always passed.
+_UNUSED_THRESHOLD = 0.1
+_NO_REVIVAL_MAX_D = 2
+
+# emeans-rocm releases this package is tested against; others fall back to stock faiss.
+EMEANS_ROCM_SUPPORTED = (0, 2, 5), (0, 3, 0)
+
+KMEANS_PP_MAX_WORK = 1e7
+"""With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
+
+SINGLE_THREAD_MAX_WORK = 2e8
+"""CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
+milliseconds per call, which dominates small (retrieval-sized) problems: on a 10-core CPU, 50 to
+200 rows took 7 to 14 ms single-threaded against 29 to 75 ms with OpenMP, and from 2,000 rows up to
+``n * k * d = 1.1e9`` the two were within about 10% of each other (BENCHMARKS.md, backend section)."""
+
+SMALL_NEPOCHS = 20.0
+"""Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""
+
+DEFAULT_GPU_THRESHOLD = 1e6
+"""With ``device="auto"``, a GPU is used only when ``n * k`` reaches this value. Measured on an
+RX 9060 XT against a 10-core CPU (BENCHMARKS.md, backend section): in a warm process, e-means
+training on the GPU is 2 to 3x slower at ``n * k = 1e3``, 1.4 to 5x faster at 1e4, 7 to 8x
+faster at 1e6 and 23 to 28x faster from 1e7 up. The first GPU fit in a process takes about 1.6 s
+(torch import, HIP start-up), which 1e6 pays back within a few calls; retrieval-sized inputs
+stay on the CPU."""
+
+_lock = threading.RLock()
+_deterministic_lock = threading.Lock()
+_cache: dict[str, Any] = {}
+_logged: set[str] = set()
+
+
+def unused_threshold(d: int) -> float:
+    """Revival threshold passed to every e-means constructor (0 disables revival)."""
+    return 0.0 if d <= _NO_REVIVAL_MAX_D else _UNUSED_THRESHOLD
+
+
+def _log_once(key: str, level: int, msg: str, *args: Any) -> None:
+    with _lock:
+        if key in _logged:
+            return
+        _logged.add(key)
+    logger.log(level, msg, *args)
+
+
+def warn_once(key: str, msg: str, *args: Any) -> None:
+    """Log a warning once per process for ``key``."""
+    _log_once("warn:" + key, logging.WARNING, msg, *args)
+
+
+def _dist_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in version.split("+")[0].split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _find_spec(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def faiss_module() -> Any:
+    """Import faiss once (thread-safe)."""
+    with _lock:
+        if "faiss" not in _cache:
+            try:
+                _cache["faiss"] = importlib.import_module("faiss")
+            except ImportError as error:  # pragma: no cover - faiss-cpu is a dependency
+                msg = "faiss is required for the CPU e-means backend: pip install faiss-cpu"
+                raise ImportError(msg) from error
+        return _cache["faiss"]
+
+
+def cpu_engine() -> Any:
+    """Return ``NumpyEmeans`` from faiss-cpu's ``faiss.contrib.e_means`` (no torch import)."""
+    with _lock:
+        if "cpu_engine" not in _cache:
+            faiss_module()
+            module = importlib.import_module("faiss.contrib.e_means.e_means")
+            _cache["cpu_engine"] = module.NumpyEmeans
+        return _cache["cpu_engine"]
+
+
+def emeans_rocm_usable() -> bool:
+    """Whether ``emeans_rocm`` is installed in the supported version range (checked without importing it)."""
+    if not _find_spec("emeans_rocm"):
+        return False
+    version = _dist_version("emeans-rocm")
+    if version is None:  # a source checkout on the path: used as is
+        return True
+    low, high = EMEANS_ROCM_SUPPORTED
+    ok = low <= _version_tuple(version) < high
+    if not ok:
+        warn_once(
+            "rocm-range",
+            "emeans-rocm %s is outside the supported range [%s, %s); using stock faiss e-means",
+            version,
+            ".".join(map(str, low)),
+            ".".join(map(str, high)),
+        )
+    return ok
+
+
+def gpu_engine_source() -> str:
+    """Label of the GPU e-means engine that would run (no import)."""
+    if emeans_rocm_usable():
+        return f"emeans-rocm {_dist_version('emeans-rocm') or '(source checkout)'}"
+    return f"faiss.contrib.e_means (faiss {_dist_version('faiss-cpu') or _dist_version('faiss-gpu') or '?'})"
+
+
+def _torch() -> Any:
+    with _lock:
+        if "torch" not in _cache:
+            _cache["torch"] = importlib.import_module("torch")
+        return _cache["torch"]
+
+
+def gpu_available() -> bool:
+    """Whether torch is installed and sees a GPU (CUDA or ROCm). Imports torch only when installed."""
+    with _lock:
+        if "gpu_available" in _cache:
+            return bool(_cache["gpu_available"])
+        available = False
+        if _find_spec("torch"):
+            try:
+                available = bool(_torch().cuda.is_available())
+            except Exception as error:  # a broken torch install must not break CPU users
+                warn_once("torch-broken", "torch is installed but failed to load (%s); using the CPU backend", error)
+        _cache["gpu_available"] = available
+        return available
+
+
+def gpu_engine() -> Any:
+    """Return the module providing GPU ``Emeans``/``QuantizedEmeans`` (emeans_rocm or stock faiss)."""
+    with _lock:
+        if "gpu_engine" not in _cache:
+            name = "emeans_rocm" if emeans_rocm_usable() else "faiss.contrib.e_means"
+            _cache["gpu_engine"] = importlib.import_module(name)
+        return _cache["gpu_engine"]
+
+
+def reset_backend_cache() -> None:
+    """Forget loaded engines and one-time log keys (for tests)."""
+    with _lock:
+        _cache.clear()
+        _logged.clear()
+
+
+@dataclass(frozen=True)
+class FitOutput:
+    """Result of one clustering run."""
+
+    centroids: np.ndarray
+    """FP32 centroids, shape ``(k, d)``."""
+    labels: np.ndarray
+    """Nearest-centroid ids from an FP32 assignment, shape ``(n,)``."""
+    backend: str
+    """``"cpu"`` or ``"gpu"``: the backend that ran."""
+    precision: str
+    """Precision clustering ran in (always ``"fp32"`` on CPU)."""
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
+    """Greedy k-means++ seeding (as scikit-learn: ``2 + log(k)`` candidates per step), FP32, deterministic."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    trials = 2 + int(np.log(k))
+    sq = np.einsum("ij,ij->i", x, x, dtype=np.float64)
+    centers = np.empty((k, x.shape[1]), dtype=np.float32)
+    first = int(rng.integers(n))
+    centers[0] = x[first]
+    closest = np.maximum(sq + sq[first] - 2.0 * (x @ x[first]), 0.0)
+    potential = float(closest.sum())
+    for c in range(1, k):
+        if potential <= 0.0:  # every row coincides with a centre already: any row will do
+            candidates = rng.integers(n, size=trials)
+        else:
+            cumulative = np.cumsum(closest)
+            candidates = np.minimum(np.searchsorted(cumulative, rng.random(trials) * cumulative[-1]), n - 1)
+        dist = np.maximum(sq[None, :] + sq[candidates][:, None] - 2.0 * (x[candidates] @ x.T), 0.0)
+        merged = np.minimum(closest[None, :], dist)
+        potentials = merged.sum(axis=1)
+        best = int(np.argmin(potentials))
+        centers[c] = x[candidates[best]]
+        closest, potential = merged[best], float(potentials[best])
+    return centers
+
+
+def resolve_init(init: str, n: int, k: int) -> str:
+    if init not in INITS:
+        msg = f"init must be one of {INITS}, got {init!r}"
+        raise ValueError(msg)
+    if init == "auto":
+        return "k-means++" if float(n) * float(k) <= KMEANS_PP_MAX_WORK else "sample"
+    return init
+
+
+def check_device(device: str) -> None:
+    if device not in DEVICES:
+        msg = f"device must be one of {DEVICES}, got {device!r}"
+        raise ValueError(msg)
+
+
+def check_precision(precision: str) -> None:
+    if precision not in PRECISIONS:
+        msg = f"precision must be one of {PRECISIONS}, got {precision!r}"
+        raise ValueError(msg)
+
+
+def resolve_device(device: str, n: int, k: int, gpu_threshold: float) -> str:
+    """Return ``"cpu"`` or ``"gpu"`` for a run of ``n`` rows and ``k`` clusters."""
+    check_device(device)
+    if device == "cpu":
+        chosen = "cpu"
+    elif device == "cuda":
+        if not gpu_available():
+            msg = "device='cuda' was requested but no GPU is visible to torch (install the [gpu] or [rocm] extra)"
+            raise RuntimeError(msg)
+        chosen = "gpu"
+    else:
+        chosen = "gpu" if float(n) * float(k) >= gpu_threshold and gpu_available() else "cpu"
+    if chosen == "cpu":
+        _log_once("active:cpu", logging.INFO, "emeans-langchain backend: CPU e-means (faiss-cpu NumpyEmeans)")
+    else:
+        _log_once("active:gpu", logging.INFO, "emeans-langchain backend: GPU e-means (%s)", gpu_engine_source())
+    return chosen
+
+
+def fit(
+    x: np.ndarray,
+    k: int,
+    *,
+    spherical: bool,
+    seed: int,
+    device: str = "auto",
+    precision: str = "fp32",
+    nepochs: float | None = None,
+    deterministic: bool = False,
+    gpu_threshold: float = DEFAULT_GPU_THRESHOLD,
+    init: str = "auto",
+) -> FitOutput:
+    """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
+
+    Labels always come from an FP32 assignment, whatever ``precision`` training used.
+    ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
+    otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
+    those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
+    """
+    check_precision(precision)
+    n, _d = x.shape
+    if not 1 <= k <= n:
+        msg = f"k must be in [1, n]: got k={k} for n={n}"
+        raise ValueError(msg)
+    chosen = resolve_device(device, n, k, gpu_threshold)
+    init_used = resolve_init(init, n, k)
+    small = float(n) * float(k) <= KMEANS_PP_MAX_WORK
+    if nepochs is None:
+        nepochs = SMALL_NEPOCHS if small else 5.0
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    init_centroids = kmeans_plusplus(x, k, seed) if init_used == "k-means++" else None
+    if chosen == "gpu":
+        try:
+            return _fit_gpu(
+                x,
+                k,
+                spherical=spherical,
+                seed=seed,
+                precision=precision,
+                nepochs=nepochs,
+                deterministic=deterministic,
+                init_centroids=init_centroids,
+            )
+        except Exception as error:
+            if device == "cuda":
+                raise
+            warn_once("gpu-fallback", "GPU e-means failed (%s); falling back to the CPU backend", error)
+    if precision != "fp32":
+        warn_once(
+            f"cpu-precision:{precision}", "precision %r is not available on the CPU backend; using fp32", precision
+        )
+    return _fit_cpu(x, k, spherical=spherical, seed=seed, nepochs=nepochs, init_centroids=init_centroids)
+
+
+@contextlib.contextmanager
+def cpu_threads_for(work: float) -> Iterator[None]:
+    """Run faiss single-threaded for small problems. OpenMP thread counts are per calling thread,
+    so this does not affect fits running concurrently in other threads."""
+    if work > SINGLE_THREAD_MAX_WORK:
+        yield
+        return
+    faiss = faiss_module()
+    previous = faiss.omp_get_max_threads()
+    faiss.omp_set_num_threads(1)
+    try:
+        yield
+    finally:
+        faiss.omp_set_num_threads(previous)
+
+
+def _fit_cpu(
+    x: np.ndarray, k: int, *, spherical: bool, seed: int, nepochs: float, init_centroids: np.ndarray | None
+) -> FitOutput:
+    engine = cpu_engine()
+    d = x.shape[1]
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    start = time.perf_counter_ns()
+    em = engine(
+        d,
+        k,
+        nepochs=nepochs,
+        seed=int(seed),
+        spherical=spherical,
+        capture_assignments=False,
+        unused_threshold=unused_threshold(d),
+    )
+    with cpu_threads_for(float(len(x)) * k * d):
+        centroids, _ = em.train(x, init_centroids=init_centroids)
+        train_ns = time.perf_counter_ns() - start
+        centroids = np.ascontiguousarray(centroids, dtype=np.float32)
+        _, labels = em.assign(x)
+    recipe = getattr(em, "recipe", None) or {}
+    info = {
+        "train_ns": train_ns,
+        "batch_size": recipe.get("batch_size"),
+        "nepochs": recipe.get("nepochs", nepochs),
+        "init": "k-means++" if init_centroids is not None else "sample",
+        "engine": f"faiss-cpu {_dist_version('faiss-cpu') or '?'} NumpyEmeans",
+    }
+    return FitOutput(centroids, np.asarray(labels, dtype=np.int64), "cpu", "fp32", info)
+
+
+@contextlib.contextmanager
+def _deterministic(torch: Any, enabled: bool) -> Iterator[None]:
+    """Request PyTorch deterministic algorithms while training (process-wide setting).
+
+    On CUDA builds cuBLAS also needs ``CUBLAS_WORKSPACE_CONFIG``; it is set for the duration when
+    unset (as emeans-haystack does), and not on ROCm builds. A dedicated lock serialises
+    deterministic fits without blocking the engine-loading lock that other fits use.
+    """
+    if not enabled:
+        yield
+        return
+    with _deterministic_lock:
+        previous = torch.are_deterministic_algorithms_enabled()
+        previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        set_cublas = getattr(torch.version, "hip", None) is None and "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+        if set_cublas:
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.use_deterministic_algorithms(True)
+        try:
+            yield
+        finally:
+            torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
+            if set_cublas:
+                os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+
+
+def _fit_gpu(
+    x: np.ndarray,
+    k: int,
+    *,
+    spherical: bool,
+    seed: int,
+    precision: str,
+    nepochs: float,
+    deterministic: bool,
+    init_centroids: np.ndarray | None = None,
+) -> FitOutput:
+    """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
+    (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``."""
+    torch = _torch()
+    engine = gpu_engine()
+    d = x.shape[1]
+    if precision == "fp16" and x.size and float(np.abs(x).max()) > float(np.finfo(np.float16).max):
+        warn_once("fp16-range", "embeddings exceed the fp16 range; training in fp32")
+        precision = "fp32"
+    common: dict[str, Any] = {
+        "nepochs": nepochs,
+        "seed": int(seed),
+        "spherical": spherical,
+        "capture_assignments": False,
+        "unused_threshold": unused_threshold(d),
+    }
+    if precision == "fp32":
+        em = engine.QuantizedEmeans(d, k, quantizer=None, **common)
+    else:
+        em = engine.Emeans(d, k, **common)
+    x_gpu = init_gpu = None
+    try:
+        start = time.perf_counter_ns()
+        x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to("cuda")
+        if precision == "fp16":
+            x_gpu = x_gpu.half()
+        if init_centroids is not None:  # starting centroids stay FP32 whatever the data precision
+            init_gpu = torch.from_numpy(np.ascontiguousarray(init_centroids, dtype=np.float32)).to("cuda")
+        torch.cuda.synchronize()
+        transfer_ns = time.perf_counter_ns() - start
+        with _deterministic(torch, deterministic):
+            start = time.perf_counter_ns()
+            centroids, _ = em.train(x_gpu, init_centroids=init_gpu)
+            torch.cuda.synchronize()
+            train_ns = time.perf_counter_ns() - start
+        centroids_np = np.ascontiguousarray(centroids.detach().float().cpu().numpy(), dtype=np.float32)
+        recipe = dict(getattr(em, "recipe", None) or {})
+        labels = gpu_assign(centroids_np, x, spherical=spherical)
+        used = str(recipe.get("representation", precision)).removeprefix("torch.")
+        used = {"float32": "fp32", "bfloat16": "bf16", "float16": "fp16"}.get(used, used)
+        info = {
+            "train_ns": train_ns,
+            "transfer_ns": transfer_ns,
+            "assignment_backend": recipe.get("assignment_backend"),
+            "batch_size": recipe.get("batch_size"),
+            "nepochs": recipe.get("nepochs", nepochs),
+            "init": "k-means++" if init_centroids is not None else "sample",
+            "engine": gpu_engine_source(),
+        }
+        return FitOutput(centroids_np, labels, "gpu", used, info)
+    finally:
+        del x_gpu, init_gpu, em
+        with contextlib.suppress(Exception):
+            torch.cuda.empty_cache()
+
+
+def gpu_assign(centroids: np.ndarray, x: np.ndarray, *, spherical: bool, chunk: int = 65536) -> np.ndarray:
+    """FP32 nearest-centroid labels on the GPU (reduced precision is never used for labels)."""
+    torch = _torch()
+    engine = gpu_engine()
+    k, d = centroids.shape
+    em = engine.QuantizedEmeans(d, k, spherical=spherical, quantizer=None, unused_threshold=unused_threshold(d))
+    em.centroids = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
+    out = np.empty(len(x), dtype=np.int64)
+    for begin in range(0, len(x), chunk):
+        rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)).to("cuda")
+        _, labels = em.assign(rows)
+        out[begin : begin + chunk] = labels.cpu().numpy().astype(np.int64)
+        del rows
+    return out
+
+
+def nearest_centroids(
+    x: np.ndarray,
+    centroids: np.ndarray,
+    m: int,
+    *,
+    backend: str = "cpu",
+    chunk: int = 16384,
+    metric: Literal["ip", "l2"] = "ip",
+) -> np.ndarray:
+    """Return the ``m`` nearest centroids of every row, FP32: largest inner product (unit-norm rows)
+    or, with ``metric="l2"``, smallest Euclidean distance."""
+    m = max(1, min(m, len(centroids)))
+    if backend == "gpu" and metric == "ip":
+        torch = _torch()
+        c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
+        out = np.empty((len(x), m), dtype=np.int64)
+        for begin in range(0, len(x), chunk):
+            rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)).to("cuda")
+            out[begin : begin + chunk] = torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy()
+        return out
+    faiss = faiss_module()
+    _, idx = faiss.knn(
+        np.ascontiguousarray(x, dtype=np.float32),
+        np.ascontiguousarray(centroids, dtype=np.float32),
+        m,
+        metric=faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2,
+    )
+    return np.asarray(idx, dtype=np.int64)

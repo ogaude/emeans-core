@@ -1,0 +1,284 @@
+"""Sanitised platform manifest for benchmark runs and bug reports.
+
+Run ``python -m emeans_langchain.env`` and paste the output into an issue.
+
+Privacy rules: environment variables are read from an explicit allowlist only; usernames,
+home directories and the hostname are replaced in every field; the host is identified only by
+the alias you choose (``--alias`` or ``EMEANS_HOST_ALIAS``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as _dt
+import getpass
+import importlib.metadata
+import importlib.util
+import io
+import json
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ENV_ALLOWLIST: tuple[str, ...] = (
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+)
+"""The only environment variables a manifest may contain."""
+
+PACKAGES: tuple[str, ...] = (
+    "emeans-langchain",
+    "emeans-rocm",
+    "faiss-cpu",
+    "faiss-gpu",
+    "langchain-core",
+    "numpy",
+    "scikit-learn",
+    "torch",
+    "triton",
+    "pytorch-triton-rocm",
+)
+
+
+def _read(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _run(*cmd: str) -> str | None:
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _os_release() -> str | None:
+    text = _read("/etc/os-release")
+    if not text:
+        return None
+    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    name = fields.get("PRETTY_NAME") or fields.get("NAME", "")
+    return name.strip('"') or None
+
+
+def _virtualization() -> str:
+    version = (_read("/proc/version") or "").lower()
+    if "microsoft" in version or "wsl" in version:
+        return "wsl"
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return "container"
+    cgroup = _read("/proc/1/cgroup") or ""
+    if any(word in cgroup for word in ("docker", "kubepods", "containerd", "libpod", "lxc")):
+        return "container"
+    return "bare-metal-or-vm"
+
+
+def _cpu() -> dict[str, Any]:
+    info: dict[str, Any] = {"machine": platform.machine(), "logical_cores": os.cpu_count()}
+    text = _read("/proc/cpuinfo") or ""
+    model = re.search(r"^model name\s*:\s*(.+)$", text, re.MULTILINE)
+    info["model"] = model.group(1).strip() if model else (platform.processor() or None)
+    cores = set(re.findall(r"physical id\s*:\s*(\d+)[\s\S]*?core id\s*:\s*(\d+)", text))
+    info["physical_cores"] = len(cores) or None
+    mem = re.search(r"^MemTotal:\s*(\d+) kB", _read("/proc/meminfo") or "", re.MULTILINE)
+    info["ram_gib"] = round(int(mem.group(1)) / 2**20, 1) if mem else None
+    info["governor"] = _read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    info["platform_profile"] = _read("/sys/firmware/acpi/platform_profile")
+    return info
+
+
+def _gpu() -> dict[str, Any]:
+    """GPU facts through torch when it is installed (imports torch)."""
+    gpu: dict[str, Any] = {"available": False}
+    if importlib.util.find_spec("torch") is None:
+        gpu["reason"] = "torch not installed"
+        return gpu
+    try:
+        import torch
+    except Exception as error:  # broken install
+        gpu["reason"] = f"torch import failed: {type(error).__name__}"
+        return gpu
+    gpu["torch_hip"] = getattr(torch.version, "hip", None)
+    gpu["torch_cuda"] = getattr(torch.version, "cuda", None)
+    if not torch.cuda.is_available():
+        gpu["reason"] = "torch sees no GPU"
+        return gpu
+    props = torch.cuda.get_device_properties(0)
+    gpu.update(
+        available=True,
+        count=torch.cuda.device_count(),
+        name=props.name,
+        vram_gib=round(props.total_memory / 2**30, 2),
+        gfx_target=getattr(props, "gcnArchName", None),
+    )
+    if gpu["torch_hip"]:
+        gpu["rocm_version"] = _read("/opt/rocm/.info/version")
+        gpu["amdgpu_driver"] = _read("/sys/module/amdgpu/version") or _kernel_driver()
+    else:
+        gpu["nvidia_driver"] = _run("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader")
+    return gpu
+
+
+def _kernel_driver() -> str | None:
+    return "in-kernel amdgpu" if os.path.exists("/sys/module/amdgpu") else None
+
+
+def _direct_url(dist: str) -> dict[str, Any] | None:
+    try:
+        text = importlib.metadata.distribution(dist).read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _packages() -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in PACKAGES:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    rocm = _direct_url("emeans-rocm")
+    if rocm and isinstance(rocm.get("vcs_info"), dict):
+        out["emeans-rocm_git_sha"] = rocm["vcs_info"].get("commit_id")
+    return out
+
+
+def _blas() -> dict[str, Any] | None:
+    import numpy as np
+
+    try:
+        config = np.show_config(mode="dicts")
+    except TypeError:  # numpy < 1.26
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            np.show_config()
+        return {"text": buffer.getvalue()[:2000]}
+    deps = (config or {}).get("Build Dependencies", {})
+    blas = deps.get("blas", {})
+    lapack = deps.get("lapack", {})
+    return {
+        "blas": blas.get("name"),
+        "blas_version": blas.get("version"),
+        "lapack": lapack.get("name"),
+        "openblas_config": blas.get("openblas configuration"),
+    }
+
+
+def _own_git_sha() -> str | None:
+    # Only a source checkout of this project counts: an installed copy may sit inside another
+    # (possibly private) repository, whose commit must not be reported.
+    root = Path(__file__).resolve().parents[2]  # <root>/src/emeans_langchain/env.py
+    pyproject = root / "pyproject.toml"
+    if (root / ".git").exists() and pyproject.exists():
+        try:
+            ours = 'name = "emeans-langchain"' in pyproject.read_text(encoding="utf-8")
+        except OSError:
+            ours = False
+        if ours:
+            return _run("git", "-C", str(root), "rev-parse", "HEAD")
+    data = _direct_url("emeans-langchain")
+    if data and isinstance(data.get("vcs_info"), dict):
+        commit = data["vcs_info"].get("commit_id")
+        return str(commit) if commit else None
+    return None
+
+
+def _env_allowlisted() -> dict[str, str]:
+    return {name: os.environ[name] for name in ENV_ALLOWLIST if name in os.environ}
+
+
+def _secrets_to_strip() -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    home = str(Path.home())
+    if home and home != "/":
+        pairs.append((home, "~"))
+    with contextlib.suppress(Exception):
+        user = getpass.getuser()
+        if user and len(user) > 1:
+            pairs.append((user, "<user>"))
+    with contextlib.suppress(Exception):
+        for host in {socket.gethostname(), socket.getfqdn(), platform.node()}:
+            if host and host not in ("localhost", "localhost.localdomain"):
+                pairs.append((host, "<host>"))
+    # longest first so that /home/user is replaced before user
+    return sorted(pairs, key=lambda pair: -len(pair[0]))
+
+
+def sanitize(value: Any, pairs: list[tuple[str, str]] | None = None) -> Any:
+    """Replace home directory, username and hostname in every string of ``value``."""
+    pairs = _secrets_to_strip() if pairs is None else pairs
+    if isinstance(value, str):
+        for secret, placeholder in pairs:
+            value = value.replace(secret, placeholder)
+        return value
+    if isinstance(value, dict):
+        return {sanitize(k, pairs): sanitize(v, pairs) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize(v, pairs) for v in value]
+    return value
+
+
+def collect_env(alias: str | None = None, *, include_gpu: bool = True) -> dict[str, Any]:
+    """Return the sanitised platform manifest.
+
+    Args:
+        alias: Name that identifies the host in results (default: ``EMEANS_HOST_ALIAS`` or ``"unnamed"``).
+        include_gpu: Query torch for GPU facts (imports torch when it is installed).
+    """
+    alias = alias or os.environ.get("EMEANS_HOST_ALIAS") or "unnamed"
+    manifest: dict[str, Any] = {
+        "host_alias": alias,
+        "timestamp_utc": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "os": {
+            "system": platform.system(),
+            "kernel": platform.release(),
+            "distro": _os_release(),
+            "virtualization": _virtualization(),
+        },
+        "cpu": _cpu(),
+        "gpu": _gpu() if include_gpu else {"available": None, "reason": "not queried"},
+        "python": {"version": platform.python_version(), "implementation": platform.python_implementation()},
+        "packages": _packages(),
+        "blas": _blas(),
+        "emeans_langchain_git_sha": _own_git_sha(),
+        "env": _env_allowlisted(),
+    }
+    cleaned: dict[str, Any] = sanitize(manifest)
+    return cleaned
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m emeans_langchain.env", description=__doc__.splitlines()[0])
+    parser.add_argument("--alias", help="host alias shown instead of the hostname")
+    parser.add_argument("--no-gpu", action="store_true", help="do not import torch")
+    args = parser.parse_args(argv)
+    json.dump(collect_env(args.alias, include_gpu=not args.no_gpu), sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
