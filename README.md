@@ -1,6 +1,230 @@
 # emeans-core
 
-Framework-free e-means clustering backend and near-duplicate removal, shared by the `emeans-*`
-integrations.
+The framework-free engine behind the emeans integrations: an
+[e-means](https://github.com/ogaude/e-means-rocm) clustering backend (the mini-batch k-means from
+faiss `contrib/e_means`) and a near-duplicate check built on it. It works on plain numpy
+matrices. It runs on the CPU out of the box; an AMD (ROCm) or NVIDIA GPU can be used for large
+inputs.
 
-Work in progress: not released yet.
+[emeans-langchain](https://github.com/ogaude/emeans-langchain) is built on it. The
+integrations add the framework layer: documents, embedding models, vector stores, metadata.
+Use emeans-core directly when you already have embedding matrices, or to build another
+integration.
+
+Status: alpha (0.1.0). The code is emeans-langchain 0.1.1's engine, moved here unchanged and
+exposed as a small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
+gives bit-identical results through it on the CPU.
+
+## Install
+
+```bash
+pip install emeans-core            # CPU: numpy, faiss-cpu
+```
+
+The CPU backend is e-means itself (`NumpyEmeans`, which ships with `faiss-cpu`), not a different
+k-means. A GPU is optional, and needs a GPU build of torch that you install first:
+
+```bash
+# AMD GPU (ROCm): install a ROCm build of torch, then the emeans-rocm port.
+# Example for an RX 9000 card (gfx1200) on ROCm 10.1; see the emeans-rocm README for other targets.
+pip install --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1200]==2.14.0+rocm10.1.0"
+pip install "emeans-core[rocm]"
+
+# NVIDIA GPU: install a CUDA build of torch; emeans-core then uses the stock faiss e-means GPU code.
+```
+
+`[rocm]` adds `emeans-rocm` (AMD kernels through Triton) and does not install torch. There is no
+extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a CUDA
+build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
+emeans-rocm are detected when the backend first runs; `import emeans_core` imports neither, nor
+faiss.
+
+**Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream
+faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**. GPU
+tests skip themselves when torch sees no GPU.
+
+## Examples
+
+### Near-duplicate rows of a matrix
+
+```python
+import numpy as np
+from emeans_core import dedup
+
+rng = np.random.default_rng(0)
+x = rng.standard_normal((20_000, 64)).astype(np.float32)
+x[10_000:10_050] = x[:50] + 0.05 * rng.standard_normal((50, 64)).astype(np.float32)  # near-copies
+
+report = dedup(x, threshold=0.95)
+print(len(report.kept), "kept,", len(report.drops), "dropped,", report.num_clusters, "clusters")
+drop = report.drops[0]
+print(drop.index, "duplicates", drop.kept_index, f"(cosine {drop.score:.3f})")
+```
+
+```text
+19950 kept, 50 dropped, 141 clusters
+10000 duplicates 0 (cosine 0.999)
+```
+
+`report.kept` lists the rows to keep, in input order; each `DuplicateDrop` names the kept row (or
+the reference entry) that absorbs it, with the FP32 cosine similarity. `report.cluster_ids` gives
+each row's blocking cluster.
+
+### Against vectors already indexed
+
+```python
+from emeans_core import ReferenceVectors
+
+indexed = ReferenceVectors(vectors=x[:100], ids=[f"doc-{i}" for i in range(100)])
+report = dedup(x[10_000:10_100], reference=indexed)
+print(len(report.drops), "of 100 new rows are already indexed; first:", report.drops[0].reference_id)
+```
+
+```text
+50 of 100 new rows are already indexed; first: doc-0
+```
+
+When the indexed vectors live in a vector store that can only return each row's nearest
+neighbours, compare each row with its own neighbours with `match_external`, then pass the result
+to `dedup(..., external=...)`: those rows are dropped first, with the same threshold rule.
+
+```python
+from emeans_core import match_external
+
+batch = x[10_000:10_003]
+neighbours = [x[:2], x[5:7], np.empty((0, 64))]  # what the store returned for each row
+ids = [["doc-0", "doc-1"], ["doc-5", "doc-6"], []]
+matches = match_external(batch, neighbours, ids, threshold=0.95)
+print(matches.matched.tolist(), list(matches.ids))
+report = dedup(batch, external=matches)
+print(report.kept, [(d.index, d.reference_id) for d in report.drops])
+```
+
+```text
+[True, False, False] ['doc-0', None, None]
+[1, 2] [(0, 'doc-0')]
+```
+
+### Clustering
+
+```python
+from emeans_core import fit, nearest_centroids, prepare
+
+unit = prepare(x[:2_000], normalize=True)  # unit rows; normalize=False: float32, values unchanged
+out = fit(unit, 8, spherical=True)
+print(out.centroids.shape, out.labels.shape, out.backend, out.precision, out.info["init"])
+print(nearest_centroids(unit[:3], out.centroids, 2).shape)
+```
+
+```text
+(8, 64) (2000,) cpu fp32 k-means++
+(3, 2)
+```
+
+`fit` takes data already prepared: pass `spherical=True` for unit rows (cosine geometry),
+`False` for raw Euclidean k-means. Labels always come from an FP32 assignment.
+
+## API
+
+Everything public is in `emeans_core.__all__`; modules whose name starts with an underscore are
+private.
+
+| Name | What it is |
+|---|---|
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
+| `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
+| `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule |
+| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto")`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, info |
+| `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion with clear errors, row-chunked L2 normalisation |
+| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row |
+| `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
+| `EmbeddingCache(maxsize, namespace)` | Thread-safe LRU cache of embeddings keyed by text |
+| `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the emeans-rocm range, the GPU threshold |
+| `collect_env(alias, *, include_gpu=True, project=None, project_file=None, extra_packages=())` | Sanitised platform manifest (also `python -m emeans_core.env`) |
+| `warn_once`, `reset_backend_cache`, `DEFAULT_GPU_THRESHOLD` | For integrations: one-time warnings on the `emeans_core` logger, test isolation, the default threshold |
+
+Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
+Integrations pin `emeans-core>=0.1,<0.2`.
+
+## How the duplicate check works
+
+- **Leader rule.** Rows are visited in keep order: input order with `keep="first"`, longest text
+  first with `keep="longest"` (pass `lengths`; ties keep input order). A row is dropped when its
+  FP32 cosine similarity to an earlier *kept* row, or to a reference vector, is at least
+  `threshold` (with a 1e-6 margin for FP32 rounding). Only kept rows absorb others, so there are
+  no chains, and every drop is a real pair above the threshold.
+- **Blocking.** With `num_clusters=None`, inputs of at most `max_cluster_size` rows are compared
+  exactly. Larger inputs are split into `round(sqrt(n))` e-means clusters (clusters larger than
+  `max_cluster_size` are split again, up to 4 rounds), and each row is compared with the rows of
+  its own cluster and of the `neighbor_clusters` clusters whose centroids are nearest. Blocking can
+  only miss a drop, never invent one; a missed duplicate is kept and can then absorb later rows.
+  The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
+  in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
+- **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
+  earlier in keep order, references first, so the fast path gives exactly the result of a
+  row-by-row reference loop (tested by fuzzing, exact ties included).
+- **Memory.** Similarities are computed in blocks of `block_size` rows against tiles of earlier
+  rows, never as an `n × n` matrix. Piles of identical or near-identical rows are resolved against
+  kept rows only, which keeps them close to linear.
+- **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
+  exact path, without clustering, stays on the CPU); the leader rule and input normalisation
+  always run on the CPU. If the host process has enabled reduced-precision matrix
+  products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32` or
+  `torch.set_float32_matmul_precision`), candidates near the threshold are confirmed in FP32 on the
+  CPU, so decisions stay exact.
+- **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10). Scores
+  always use L2-normalised FP32 copies, so all-zero rows raise `ValueError` ("no direction to
+  compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean
+  distances.
+
+## Backends, precision and determinism
+
+| | CPU (default) | AMD GPU, `[rocm]` | NVIDIA GPU |
+|---|---|---|---|
+| Engine | faiss-cpu `NumpyEmeans` | `emeans_rocm` (Triton) | faiss `contrib.e_means` (torch) |
+| `precision="fp32"` | yes | yes | yes (untested here) |
+| `precision="bf16"` / `"fp16"` | falls back to fp32 (one warning) | yes | yes (untested here) |
+| Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
+
+- `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
+  1e6); smaller inputs are faster on the CPU (backend section of
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
+  `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible. If a
+  GPU fit fails under `"auto"`, the CPU runs it instead, with a warning. The active backend is
+  logged once on the `emeans_core` logger.
+- `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
+  decision is an FP32 cosine similarity.
+- `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows
+  otherwise; `nepochs=None` means 20 epochs for those small problems and 5 otherwise (e-means'
+  batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
+  compares these defaults with plain e-means.
+- CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
+  start-up dominates small fits.
+- `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
+  (process-wide while it runs). GPU results are compared with tolerances, not bit for bit, and are
+  not expected to match CPU results exactly.
+
+## Benchmarks
+
+[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and
+1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
+neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
+seeding defaults, each with its platform manifest. Those results were recorded by
+emeans-langchain on the code that moved here; the file says which runs.
+
+## Bug reports
+
+Please include the sanitised platform manifest:
+
+```bash
+python -m emeans_core.env --alias my-machine
+```
+
+It contains no hostname, username, home directory or environment variable outside a short
+allowlist (thread counts, visible devices, HIP/ROCm settings).
+
+## License
+
+MIT. e-means comes from faiss (MIT, Meta Platforms) and, optionally, emeans-rocm (MIT); see
+[THIRD_PARTY_NOTICES.md](https://github.com/ogaude/emeans-core/blob/main/THIRD_PARTY_NOTICES.md).

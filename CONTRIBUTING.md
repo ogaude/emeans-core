@@ -1,0 +1,47 @@
+# Contributing
+
+## Tests on a CPU
+
+```bash
+uv sync --inexact            # Python 3.12 by default (.python-version); dev tools included
+uv run pytest                # no network, no GPU
+uv run ruff format --check src tests benchmarks && uv run ruff check src tests benchmarks
+uv run mypy
+```
+
+`--inexact` keeps a GPU torch build (and emeans-rocm) that you installed yourself: plain
+`uv sync` removes them. `uv run --no-sync` is the safe habit on a GPU machine.
+
+Tests marked `gpu` skip themselves when torch sees no GPU. CI runs the CPU suite on Python 3.11
+to 3.14.
+
+`tests/test_parity.py` checks that the engine still gives, bit for bit, the CPU outputs recorded
+from emeans-langchain 0.1.1 (`tests/parity/`). It skips itself when numpy or faiss-cpu differ from
+the recorded versions. A deliberate change of results needs a new baseline and a CHANGELOG entry.
+
+## GPU tests and benchmarks
+
+On a machine with a ROCm (or CUDA) build of torch:
+
+```bash
+uv sync --group bench --inexact
+uv pip install "emeans-rocm>=0.2.5,<0.3"         # AMD; skip for NVIDIA (stock faiss e-means)
+uv run --no-sync pytest -m gpu -ra                # GPU tests (tolerance-based, not bit-exact)
+uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
+    --precisions fp32,bf16,fp16 dedup-synth backend
+uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
+```
+
+Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line per run with the
+sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
+before the run you quote, so that the manifest's commit contains it, and close memory-hungry
+programs first: in the recorded runs, the 1M-row dedup runs peaked at 3.4 to 13.6 GiB of RAM
+(d=384 to 1024).
+
+Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.
+
+## Changes
+
+Small commits with clear messages; update `CHANGELOG.md` under *Unreleased*. The integrations
+depend on `emeans_core.__all__`: a change there, or in results, is a breaking change while in 0.x
+(minor version bump).
