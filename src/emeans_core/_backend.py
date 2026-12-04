@@ -43,8 +43,9 @@ SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems: on a 10-core CPU, 50 to
 200 rows took 7 to 14 ms single-threaded against 23 to 82 ms with OpenMP (four runs). Up to this
-limit, single-threaded fits were faster in every run made in a process without torch; with torch
-imported first, OpenMP was up to 11% faster from 2,000 rows (BENCHMARKS.md, backend section)."""
+limit, single-threaded fits were faster in every run made in a process that had not imported torch;
+with torch imported first, OpenMP was up to 11% faster from 2,000 rows (BENCHMARKS.md, backend
+section)."""
 
 SMALL_NEPOCHS = 20.0
 """Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""

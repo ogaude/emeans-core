@@ -271,8 +271,8 @@ def _run_key(record: dict[str, Any]) -> str:
 
 def _torch_first_note(mid: list[float], large: list[float]) -> list[str]:
     text = (
-        "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process without "
-        "torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
+        "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process that did "
+        "not import torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
         "imported torch (for the platform manifest) before faiss. Torch and faiss each load their own "
         "OpenMP runtime."
     )
@@ -283,8 +283,8 @@ def _torch_first_note(mid: list[float], large: list[float]) -> list[str]:
             f"in the GPU run, and from 10,000 rows on the two were within {math.ceil(100 * spread)}% either way."
         )
     text += (
-        " A separate check reproduced the slowdown with `import torch` alone, and none with faiss "
-        "imported before torch: an application that imports torch before its first fit is in the "
+        " A separate check (not recorded here) reproduced the slowdown with `import torch` alone, "
+        "and none with faiss imported before torch: an application that imports torch before its first fit is in the "
         "GPU run's situation. Each speed-up divides times from one run only."
     )
     return [text]

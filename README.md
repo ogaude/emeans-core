@@ -196,7 +196,7 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
   1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
-  only at `n × k = 1e3`; against a process without torch the CPU was also faster at 1.1e4 for
+  only at `n × k = 1e3`; against a process that had not imported torch the CPU was also faster at 1.1e4 for
   d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
   cost (torch import, GPU initialisation, about 1.6 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
