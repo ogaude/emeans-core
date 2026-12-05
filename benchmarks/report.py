@@ -55,8 +55,9 @@ workloads measure (`_backend.py`, `_dedup_core.py`, `_vectors.py`, and the dedup
 0.1.1 changes only how the GPU duplicate check reads torch's reduced-precision settings; under the
 default settings these runs used, it reads full FP32 as before, so the figures stand for 0.1.1.
 emeans-core 0.2.0 gives the same results at default settings, but its first GPU fit in a process
-now runs a small probe of the chosen GPU rung and checks the free GPU memory; that added time was
-not measured, so the GPU timings are those of 0.1.1 and have not been re-measured with 0.2.0.
+now runs a small probe of the chosen GPU rung and checks the free GPU memory: that one-time cost is
+measured in "GPU selection: first-fit cost" below. The other GPU timings are those of 0.1.1 and
+were not re-measured with 0.2.0; past the first fit, 0.2.0 adds only the memory check.
 Earlier runs of emeans-langchain, made on older code, are not included. Since the move, two
 CPU-only runs of the backend workload were made with emeans-core itself (their manifests name
 its commit); the backend tables show the later one.
