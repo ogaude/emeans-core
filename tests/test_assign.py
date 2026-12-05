@@ -145,12 +145,12 @@ def test_fp16_chunks_count_the_dimension() -> None:
 @pytest.mark.parametrize("spherical", [True, False])
 def test_real_gpu_assigner_matches_the_cpu(spherical: bool) -> None:
     x, c = _unit(20000, 64, 6), _unit(100, 64, 7)
-    gpu = make_assigner(c, spherical=spherical, backend=select_backend(device="cuda", n=10, k=2))
+    gpu = make_assigner(c, spherical=spherical, backend=select_backend(device="gpu", n=10, k=2))
     s_gpu, l_gpu = gpu.assign(x)
     s_cpu, l_cpu = make_assigner(c, spherical=spherical).assign(x)
     assert (l_gpu == l_cpu).mean() > 0.999
     np.testing.assert_allclose(s_gpu, s_cpu, atol=1e-4)
-    native = select_backend(device="cuda", n=10, k=2, rungs=[r for r in default_rungs() if r.name == "native"])
+    native = select_backend(device="gpu", n=10, k=2, rungs=[r for r in default_rungs() if r.name == "native"])
     assert (make_assigner(c, spherical=spherical, backend=native).assign(x)[1] == l_cpu).mean() > 0.999
 
 
@@ -176,9 +176,9 @@ def test_real_labels_stay_fp32_under_tf32(tf32_on: object) -> None:
     assert _backend.fp32_matmul_reduced(tf32_on)
     x, c = _unit(30000, 128, 8), _unit(256, 128, 9)
     ref = _assign._exact_cpu(x, c, 3, True)[1]
-    labels = make_assigner(c, spherical=True, backend=select_backend(device="cuda", n=10, k=2)).assign(x)[1]
+    labels = make_assigner(c, spherical=True, backend=select_backend(device="gpu", n=10, k=2)).assign(x)[1]
     assert (labels == ref[:, 0]).mean() > 0.9999
-    near = nearest_centroids(x, c, 3, device="cuda")
+    near = nearest_centroids(x, c, 3, device="gpu")
     assert (near == ref).all(axis=1).mean() > 0.9999
     fitted = _backend.gpu_assign(c, x, spherical=True)
     assert (fitted == ref[:, 0]).mean() > 0.9999
@@ -187,5 +187,5 @@ def test_real_labels_stay_fp32_under_tf32(tf32_on: object) -> None:
     np.testing.assert_allclose(scores, (x * c[scored]).sum(axis=1), atol=1e-5)  # FP32, not TF32
     out = blobs(4, 50, dim=16)
     assert len(
-        make_assigner(out[:4], spherical=True, backend=select_backend(device="cuda", n=10, k=2)).assign(out)[1]
+        make_assigner(out[:4], spherical=True, backend=select_backend(device="gpu", n=10, k=2)).assign(out)[1]
     ) == len(out)

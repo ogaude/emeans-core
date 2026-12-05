@@ -12,6 +12,7 @@ below matches the code, and that the run report lists every key.
 
 Contents:
 
+- [Device names](#device-names): `"cpu"`, `"auto"`, `"gpu"`, `"rocm"`, `"cuda"`
 - [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
   `ReferenceVectors`, `match_external`, `ExternalMatches`
 - [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `nearest_centroids`,
@@ -24,9 +25,24 @@ Contents:
   `reset_backend_cache`, `__version__`, the `emeans_core.env` module
 
 Conventions: vectors are `(n, d)` array-likes, converted to float32. Similarities are FP32 cosine
-similarities of L2-normalised copies. "GPU" means any GPU torch sees, ROCm included
-(`device="cuda"` as in torch). Errors are `ValueError` for bad arguments and `RuntimeError` for a
-GPU that was required but is not usable.
+similarities of L2-normalised copies. Errors are `ValueError` for bad arguments and
+`RuntimeError` for a GPU that was required but is not usable.
+
+## Device names
+
+Wherever a function takes `device`:
+
+| Name | Meaning |
+|---|---|
+| `"cpu"` | The CPU |
+| `"auto"` | A GPU when the work reaches `gpu_threshold` and one is usable, otherwise the CPU (`fit`, `dedup`, `select_backend`) |
+| `"gpu"` | Any GPU torch sees: AMD through ROCm or NVIDIA through CUDA |
+| `"rocm"` | An AMD GPU through ROCm; another GPU counts as no usable GPU (the error says why) |
+| `"cuda"` | In 0.2, any GPU, as in torch, whose ROCm builds also call an AMD GPU `"cuda"`. On an AMD GPU it is deprecated: it still works, with one `FutureWarning` per process. From 0.3 it means an NVIDIA GPU only |
+
+"A GPU device" below means `"gpu"`, `"rocm"` or `"cuda"`. An Intel GPU (torch's `"xpu"`) is not
+supported: it gets the CPU. NVIDIA GPUs go through upstream faiss e-means and are not tested on
+real hardware here (see the README).
 
 ## Duplicate checks
 
@@ -58,7 +74,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
 | `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
 | `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores always use normalised FP32 copies, so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
-| `device` | `"auto"` | Where clustering trains: `"cpu"`, `"cuda"` or `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) |
+| `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32; duplicate decisions are always FP32 |
 | `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
@@ -66,7 +82,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
 | `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not results (leader grouping only) |
-| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether `device="cuda"` may run the check on the CPU when no GPU is usable |
+| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
@@ -81,11 +97,11 @@ See the README's "How the duplicate check works" for recall and cost.
 `exact`, `blocking` and `num_clusters`/`cluster_size` are alternatives: give at most one of them.
 
 Where the check runs: after clustering, on the device clustering used. With `exact=True` or
-`blocking=` (no clustering), on the GPU with `device="cuda"`, a GPU `backend`, or `device="auto"`
+`blocking=` (no clustering), on the GPU with a GPU device, a GPU `backend`, or `device="auto"`
 when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `gpu_threshold`.
 An input compared exactly only because it is small (at most `max_cluster_size` rows, without
 `exact=True`), or split into a single cluster, is checked on the CPU whatever `device` and
-`backend` say, and `device="cuda"` does not raise for it (as in 0.1). A GPU check that fails once
+`backend` say, and a GPU device does not raise for it (as in 0.1). A GPU check that fails once
 started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`.
 
 Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `block_size` or
@@ -97,8 +113,9 @@ that is not `ReferenceVectors`; a matrix that is not 2-D, NaN or infinite values
 rows, in `x` or the references (naming rows or `ids`); `ids`, `lengths`, `types` or `external` of
 the wrong length; reference `types` and `ids` of different lengths; `types` without reference
 types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
-`device="cuda"` when no GPU is usable and `cpu_fallback` is not `True`, with the reason (for
-example a torch build for the other vendor, or a GPU torch reports but cannot start).
+a GPU device when no GPU of that kind is usable and `cpu_fallback` is not `True`, with the reason
+(for example a torch build for the other vendor, a GPU torch reports but cannot start, or an
+NVIDIA GPU with `device="rocm"`).
 
 An empty `x` returns an empty report.
 
@@ -126,7 +143,7 @@ What a check keeps and drops (a dataclass).
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Re-splitting rounds (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check failed, or `device="cuda"` with `cpu_fallback=True` found no usable GPU |
+| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check failed, or a GPU device with `cpu_fallback=True` found no usable GPU of that kind |
 
 ### `DuplicateDrop`
 
@@ -191,13 +208,13 @@ training used.
 | `k` | | Clusters, in `[1, n]` |
 | `spherical` | | `True`: cosine geometry on unit rows; `False`: Euclidean k-means |
 | `seed` | `1234` | e-means seed |
-| `device` | `"auto"` | `"cpu"`, `"cuda"` or `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) |
+| `device` | `"auto"` | `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a GPU device: `"gpu"`, `"rocm"`, `"cuda"` |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"` (a BF16 cast centred on the first 100,000 rows). Falls back to FP32 with a warning on the CPU, and where the GPU path cannot run it (e.g. `"bf16-centered"` with `spherical=True` without emeans-rocm, or values beyond the fp16 range) |
 | `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU only when `n * k` reaches it |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
-| `cpu_fallback` | `None` | Whether a GPU problem may send the run to the CPU instead of raising: the GPU run raising, a memory refusal, or (`device="cuda"`) no usable GPU. `None`: `True` only for `"auto"` (so `False` for `"cuda"`, and for `"cpu"` with a GPU `backend`). Under `"auto"`, a run without a usable GPU runs on the CPU whatever this is |
+| `cpu_fallback` | `None` | Whether a GPU problem may send the run to the CPU instead of raising: the GPU run raising, a memory refusal, or (a GPU device) no usable GPU of that kind, such as an NVIDIA GPU with `"rocm"`. `None`: `True` only for `"auto"` (so `False` for a GPU device, and for `"cpu"` with a GPU `backend`). Under `"auto"`, a run without a usable GPU runs on the CPU whatever this is |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
@@ -205,8 +222,8 @@ training used.
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
-`max_points_per_centroid` that is not a positive integer. `RuntimeError` for `device="cuda"`
-without a usable GPU when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
+`max_points_per_centroid` that is not a positive integer. `RuntimeError` for a GPU device
+without a usable GPU of that kind when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
 allowed raises its own error.
 
 ### `FitOutput`
@@ -255,13 +272,13 @@ nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp
 
 The `m` nearest centroids of every row, nearest first, as an int64 `(n, m')` array with `m'` =
 `m` clamped to `[1, len(centroids)]`. `metric="ip"`: largest inner product (cosine for unit
-rows); `"l2"`: smallest Euclidean distance. `device="cuda"` runs `"ip"` on the GPU; `"l2"`
+rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"cuda"`) runs `"ip"` on the GPU; `"l2"`
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
-`precision="fp16"` (`device="cuda"` and `"ip"` only) scores in float16: much faster on large
+`precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
 one; meant for blocking, where pairs are checked again in FP32. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, or `"fp16"` without
-`device="cuda"` and `"ip"`; `RuntimeError` for `device="cuda"` (with `"ip"`) when no GPU is
+a GPU device and `"ip"`; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is
 usable.
 
 ### `make_assigner`
@@ -294,13 +311,14 @@ select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)
 
 The [`Backend`](#backend) for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)`,
 `dedup(backend=...)` or `make_assigner(backend=...)`. `device="cpu"` gives the CPU; `"auto"`
-considers a GPU only when `n * k >= gpu_threshold`; `"cuda"` always does. The GPU is chosen
+considers a GPU only when `n * k >= gpu_threshold`; a GPU device (`"gpu"`, `"rocm"`, `"cuda"`)
+always does. The GPU is chosen
 through the first usable rung of `rungs` (default: `default_rungs()`), each checked once per
 process by a small cached probe fit.
 
 With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
 running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing
-(failures that mention running out of memory or a busy device are not cached). With `"cuda"`, no usable GPU or rung raises `RuntimeError`, and
+(failures that mention running out of memory or a busy device are not cached). With a GPU device, no usable GPU of that kind, or no usable rung, raises `RuntimeError`, and
 errors from a rung propagate. `warn=False` silences the selection warnings.
 
 ### `Backend`
@@ -443,8 +461,9 @@ enables TF32. `x` is copied to float32 and uploaded whole when small enough, oth
 - `pairs(rows, cols)`: `(i, j, sim)` for the cells at or above `threshold`, padding and
   self-pairs excluded (a pair appears in both orders when the blocks overlap).
 
-Raises `ValueError` for a `device` other than `"cpu"` or `"cuda"`, an `x` that is not 2-D, or
-malformed index blocks; `RuntimeError` for `device="cuda"` when no GPU is usable.
+Raises `ValueError` for a `device` other than `"cpu"` or a GPU device (`"gpu"`, `"rocm"`,
+`"cuda"`), an `x` that is not 2-D, or malformed index blocks; `RuntimeError` for a GPU device when
+no GPU of that kind is usable.
 
 ## Utilities
 

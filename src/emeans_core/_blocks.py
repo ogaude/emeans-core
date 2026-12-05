@@ -43,8 +43,8 @@ class BlockSimilarities:
     _recompute_rows = 1 << 14
 
     def __init__(self, x: np.ndarray, threshold: float, *, device: str = "cpu", verify: bool | None = None) -> None:
-        if device not in ("cpu", "cuda"):
-            msg = f"device must be 'cpu' or 'cuda', got {device!r}"
+        if device != "cpu" and device not in _backend.GPU_DEVICES:
+            msg = f"device must be 'cpu' or one of {_backend.GPU_DEVICES}, got {device!r}"
             raise ValueError(msg)
         self.x = np.ascontiguousarray(x, dtype=np.float32)
         if self.x.ndim != 2:
@@ -55,10 +55,10 @@ class BlockSimilarities:
         self.torch: Any = None
         self.whole: Any = None
         self.reduced = False
-        if device == "cuda":
-            if not _backend.gpu_usable():
-                msg = _backend.no_gpu_message()
-                raise RuntimeError(msg)
+        if device in _backend.GPU_DEVICES:
+            problem = _backend.gpu_problem(device)
+            if problem is not None:
+                raise RuntimeError(problem)
             self.torch = _backend._torch()
             self.reduced = _backend.fp32_matmul_reduced(self.torch) if verify is None else bool(verify)
             if self._fits_whole():
@@ -313,7 +313,7 @@ def components(
 
     if device == "gpu":
         try:
-            scan(BlockSimilarities(both, float(cut), device="cuda"))
+            scan(BlockSimilarities(both, float(cut), device="gpu"))
         except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
             _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
             if notes is not None:

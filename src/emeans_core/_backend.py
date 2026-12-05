@@ -23,9 +23,16 @@ import numpy as np
 
 logger = logging.getLogger("emeans_core")
 
-Device = Literal["auto", "cpu", "cuda"]
+Device = Literal["auto", "cpu", "gpu", "cuda", "rocm"]
 Precision = Literal["fp32", "bf16", "fp16", "bf16-centered"]
-DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+DEVICES: tuple[str, ...] = ("auto", "cpu", "gpu", "cuda", "rocm")
+GPU_DEVICES: tuple[str, ...] = ("gpu", "cuda", "rocm")
+"""Device names that ask for a GPU: ``"gpu"`` any GPU torch sees, ``"rocm"`` an AMD GPU, ``"cuda"``
+any GPU in 0.2 (an NVIDIA GPU from 0.3; on an AMD GPU it warns once, ``FutureWarning``)."""
+CUDA_ON_ROCM_WARNING = (
+    "device='cuda' on an AMD (ROCm) GPU is deprecated: use device='gpu' (any GPU) or device='rocm'. "
+    "From emeans-core 0.3, device='cuda' means an NVIDIA GPU."
+)
 PRECISIONS: tuple[str, ...] = ("fp32", "bf16", "fp16", "bf16-centered")
 CENTER_SAMPLE_ROWS = 100_000
 """Rows the ``"bf16-centered"`` cast is fitted on (the first ones), as emeans-dify does."""
@@ -99,6 +106,15 @@ def _log_once(key: str, level: int, msg: str, *args: Any) -> None:
             return
         _logged.add(key)
     logger.log(level, msg, *args)
+
+
+def first_time(key: str) -> bool:
+    """True the first time ``key`` is seen in this process (shares the one-time log keys)."""
+    with _lock:
+        if key in _logged:
+            return False
+        _logged.add(key)
+        return True
 
 
 def warn_once(key: str, msg: str, *args: Any) -> None:
@@ -258,8 +274,8 @@ def gpu_usable() -> bool:
         return False
 
 
-def no_gpu_message() -> str:
-    """The ``device='cuda'`` error when ``gpu_usable()`` is false, with the reason GPU selection
+def no_gpu_message(device: str = "gpu") -> str:
+    """The error for a GPU ``device`` when ``gpu_usable()`` is false, with the reason GPU selection
     found (a torch build for the other vendor, a GPU that could not start...)."""
     try:
         from emeans_core._select import detect_environment, no_gpu_detail
@@ -267,7 +283,18 @@ def no_gpu_message() -> str:
         detail = no_gpu_detail(detect_environment())
     except Exception:
         detail = "no GPU visible to PyTorch"
-    return f"device='cuda' was requested but no usable GPU: {detail}"
+    return f"device={device!r} was requested but no usable GPU: {detail}"
+
+
+def gpu_problem(device: str) -> str | None:
+    """For a GPU ``device`` (``"gpu"``, ``"cuda"``, ``"rocm"``): ``None`` when a GPU of that kind is
+    usable, otherwise the error sentence. ``"cuda"`` on an AMD GPU warns once (deprecated)."""
+    if not gpu_usable():
+        return no_gpu_message(device)
+    from emeans_core._select import detect_environment, vendor_problem
+
+    problem = vendor_problem(device, detect_environment())
+    return None if problem is None else f"device={device!r} was requested but {problem}"
 
 
 def gpu_engine(engine: str | None = None) -> Any:
@@ -438,10 +465,10 @@ def resolve_device(device: str, n: int, k: int, gpu_threshold: float) -> str:
     check_device(device)
     if device == "cpu":
         chosen = "cpu"
-    elif device == "cuda":
-        if not gpu_available():
-            msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
-            raise RuntimeError(msg)
+    elif device in GPU_DEVICES:
+        problem = gpu_problem(device)
+        if problem is not None:
+            raise RuntimeError(problem)
         chosen = "gpu"
     else:
         chosen = "gpu" if float(n) * float(k) >= gpu_threshold and gpu_available() else "cpu"
@@ -480,10 +507,12 @@ def fit(
 
     ``backend``: a ``Backend`` from ``select_backend``; ``None`` selects one here from ``device``,
     ``n``, ``k`` and ``gpu_threshold``. When it is given, ``gpu_threshold`` is ignored and ``device``
-    only sets the default of ``cpu_fallback`` (``device="cuda"`` to make GPU errors raise).
+    only sets the default of ``cpu_fallback`` (``device="gpu"`` to make GPU errors raise).
+    ``device``: ``"cpu"``, ``"auto"``, or a GPU: ``"gpu"`` (any GPU torch sees), ``"rocm"`` (an AMD
+    GPU) or ``"cuda"`` (any GPU in 0.2; deprecated on an AMD GPU, NVIDIA only from 0.3).
     ``cpu_fallback``: whether a GPU problem may send the run to the CPU instead of raising: the GPU
-    run raising, or (``device="cuda"``) no usable GPU. ``None`` means ``True`` for ``device="auto"``
-    and ``False`` for ``device="cuda"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
+    run raising, or (a GPU ``device``) no usable GPU of that kind. ``None`` means ``True`` only for
+    ``device="auto"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
     whatever ``cpu_fallback`` is. Every fallback is reported in ``info["fallback_code"]`` and
     ``info["fallback_reason"]``. ``unused_threshold``: e-means' revival threshold, ``None`` for the
     default (0.1, or 0 when ``d <= 2``), 0 turns revival off. ``max_points_per_centroid``: train on
@@ -518,8 +547,10 @@ def fit(
     if backend is None:
         from emeans_core._select import select_backend
 
-        if device == "cuda" and allow_cpu:  # a usable GPU is wanted, the CPU accepted otherwise
-            backend = select_backend(device="auto", n=n, k=k, gpu_threshold=0.0)
+        if device in GPU_DEVICES and allow_cpu:  # a usable GPU is wanted, the CPU accepted otherwise
+            from emeans_core._select import cpu_for_vendor
+
+            backend = cpu_for_vendor(device) or select_backend(device="auto", n=n, k=k, gpu_threshold=0.0)
         else:
             backend = select_backend(device=device, n=n, k=k, gpu_threshold=gpu_threshold)
     fallback: tuple[str, str] | None = None

@@ -46,7 +46,7 @@ def test_cpu_report_has_every_key() -> None:
 @pytest.mark.gpu
 def test_gpu_report_has_every_key() -> None:
     x = blobs(8, 100, dim=32, spread=0.2)
-    out = fit(x, 8, spherical=True, device="cuda")
+    out = fit(x, 8, spherical=True, device="gpu")
     assert set(out.info) == set(_backend.INFO_KEYS)
     info = out.info
     assert out.backend == "gpu"
@@ -79,10 +79,10 @@ def test_cpu_fallback_false_raises_in_auto(monkeypatch: pytest.MonkeyPatch) -> N
 @pytest.mark.usefixtures("fake_gpu")
 def test_cpu_fallback_true_allows_cuda_to_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
-    out = fit(blobs(2, 3), 2, spherical=True, device="cuda", cpu_fallback=True)
+    out = fit(blobs(2, 3), 2, spherical=True, device="gpu", cpu_fallback=True)
     assert out.info["fallback_code"] == "gpu_error"
-    with pytest.raises(RuntimeError, match="HIP error"):  # the default for "cuda" stays: raise
-        fit(blobs(2, 3), 2, spherical=True, device="cuda")
+    with pytest.raises(RuntimeError, match="HIP error"):  # the default for a GPU device stays: raise
+        fit(blobs(2, 3), 2, spherical=True, device="gpu")
 
 
 def test_missing_gpu_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,10 +93,10 @@ def test_missing_gpu_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     assert above.info["fallback_reason"].endswith("used the CPU")
     below = fit(x, 2, spherical=True, device="auto", gpu_threshold=1e9)  # never meant for a GPU
     assert below.info["fallback_code"] is None
-    cuda = fit(x, 2, spherical=True, device="cuda", cpu_fallback=True)
+    cuda = fit(x, 2, spherical=True, device="gpu", cpu_fallback=True)
     assert cuda.info["fallback_code"] == "no_gpu"
     with pytest.raises(RuntimeError, match="no GPU is visible"):
-        fit(x, 2, spherical=True, device="cuda")
+        fit(x, 2, spherical=True, device="gpu")
 
 
 def test_unused_threshold() -> None:
@@ -199,7 +199,7 @@ def test_deterministic_fits_in_threads_restore_the_torch_setting() -> None:
 
     def run() -> None:
         try:
-            fit(x, 8, spherical=True, device="cuda", deterministic=True)
+            fit(x, 8, spherical=True, device="gpu", deterministic=True)
         except BaseException as error:  # pragma: no cover - reported below
             errors.append(error)
 
@@ -286,7 +286,7 @@ def test_memory_refusal_runs_on_the_cpu_and_is_reported(monkeypatch: pytest.Monk
 
 @pytest.mark.gpu
 def test_real_memory_estimate_is_reported() -> None:
-    out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, device="cuda")
+    out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, device="gpu")
     if _backend.emeans_rocm_usable():
         assert isinstance(out.info["memory_estimate_bytes"], int) and out.info["memory_estimate_bytes"] > 0
     else:  # stock faiss has no memory_estimate
@@ -318,5 +318,5 @@ def test_fit_keeps_the_assignment_scores(spherical: bool) -> None:
 @pytest.mark.parametrize("precision", ["fp32", "bf16"])
 def test_real_gpu_fit_keeps_fp32_assignment_scores(spherical: bool, precision: str) -> None:
     x = blobs(8, 400, dim=32, spread=0.2)
-    out = fit(x, 8, spherical=spherical, device="cuda", precision=precision)
+    out = fit(x, 8, spherical=spherical, device="gpu", precision=precision)
     _check_scores(out, x, spherical, atol=1e-4)  # FP32 even when training ran in bf16

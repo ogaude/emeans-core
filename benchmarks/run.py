@@ -25,6 +25,7 @@ import inspect
 import sys
 import time
 import traceback
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -547,7 +548,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("workloads", nargs="+", choices=(*WORKLOADS, "all"))
     parser.add_argument("--alias", required=True, help="host alias recorded instead of the hostname")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    # "cuda" is the label of GPU runs (any GPU) in every recorded result, kept so runs line up; the
+    # library's deprecation of device="cuda" on AMD GPUs does not concern these runs.
+    warnings.filterwarnings("ignore", message="device='cuda' on an AMD", category=FutureWarning)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="cuda: any GPU torch sees")
     parser.add_argument("--precisions", default="fp32", help="comma list of fp32,bf16,fp16")
     parser.add_argument("--sizes", default="100000,1000000", help="dedup-synth row counts")
     parser.add_argument("--dims", default="384,768,1024", help="dedup-synth dimensions")

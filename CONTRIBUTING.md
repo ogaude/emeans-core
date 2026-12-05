@@ -45,6 +45,10 @@ uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 ```
 
+`--device cuda` means a GPU run on any GPU torch sees, AMD included: it is the label every recorded
+result carries, so the benchmarks keep it (and silence the library's warning about `"cuda"` on
+an AMD GPU).
+
 The `dedup-modes` workload times `dedup`'s exact and components modes at 20,000 and 50,000 rows;
 run it once with `--device cpu` in an environment without torch (importing torch first slows CPU
 work) and once with `--device cuda`.

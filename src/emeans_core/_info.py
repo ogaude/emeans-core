@@ -15,7 +15,7 @@ def nearest_centroids(
     m: int = 1,
     *,
     metric: Literal["ip", "l2"] = "ip",
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: Literal["cpu", "gpu", "cuda", "rocm"] = "cpu",
     precision: Literal["fp32", "fp16"] = "fp32",
 ) -> np.ndarray:
     """Return the ``m`` nearest centroids of every row as an int64 array, nearest first.
@@ -23,14 +23,16 @@ def nearest_centroids(
     The result is ``(n, m')`` with ``m'`` = ``m`` clamped to ``[1, len(centroids)]``.
 
     FP32 by default. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
-    ``metric="l2"``: smallest Euclidean distance. ``device="cuda"`` runs ``"ip"`` on the GPU
-    through torch (``RuntimeError`` when torch sees no GPU); ``"l2"`` always runs on the CPU (faiss).
-    ``precision="fp16"`` (``device="cuda"`` and ``"ip"`` only) scores in float16: much faster on
+    ``metric="l2"``: smallest Euclidean distance. A GPU ``device`` (``"gpu"``, ``"rocm"``, or
+    ``"cuda"``, deprecated on an AMD GPU) runs ``"ip"`` on the GPU through torch (``RuntimeError``
+    when no GPU of that kind is usable); ``"l2"`` always runs on the CPU (faiss).
+    ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: much faster on
     large inputs, but rows whose nearest centroids are near-ties can get them in another order or
     get another one. Meant for blocking, where the pairs are checked again in FP32.
     """
-    if device not in ("cpu", "cuda"):
-        msg = f"device must be 'cpu' or 'cuda', got {device!r}"
+    gpu = device in _backend.GPU_DEVICES
+    if device != "cpu" and not gpu:
+        msg = f"device must be 'cpu' or one of {_backend.GPU_DEVICES}, got {device!r}"
         raise ValueError(msg)
     if metric not in ("ip", "l2"):
         msg = f"metric must be 'ip' or 'l2', got {metric!r}"
@@ -38,14 +40,15 @@ def nearest_centroids(
     if precision not in ("fp32", "fp16"):
         msg = f"precision must be 'fp32' or 'fp16', got {precision!r}"
         raise ValueError(msg)
-    if precision == "fp16" and (device != "cuda" or metric != "ip"):
-        msg = "precision='fp16' needs device='cuda' and metric='ip'"
+    if precision == "fp16" and (not gpu or metric != "ip"):
+        msg = "precision='fp16' needs a GPU device and metric='ip'"
         raise ValueError(msg)
-    if device == "cuda" and metric == "ip" and not _backend.gpu_usable():
-        msg = _backend.no_gpu_message()
-        raise RuntimeError(msg)
+    if gpu and metric == "ip":
+        problem = _backend.gpu_problem(device)
+        if problem is not None:
+            raise RuntimeError(problem)
     return _backend.nearest_centroids(
-        x, centroids, m, backend="gpu" if device == "cuda" else "cpu", metric=metric, precision=precision
+        x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision
     )
 
 

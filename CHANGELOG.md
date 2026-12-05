@@ -11,13 +11,13 @@ the minor version.
 
 Additions requested by the integrations (emeans-haystack, emeans-dify, emeans-lightrag). Results at
 default settings are those of 0.1.1 (the parity test against emeans-langchain 0.1.1 still passes);
-nothing is removed.
+nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated).
 
 ### Added
 
 - `fit(cpu_fallback=...)`: whether a run that would use a GPU may run on the CPU when the GPU
   is missing, unusable or fails. The default keeps 0.1's behaviour (yes for `device="auto"`, no
-  for `device="cuda"`); `True` lets `"cuda"` fall back; `False` makes a failing GPU run under
+  for a GPU `device`); `True` lets a GPU `device` fall back; `False` makes a failing GPU run under
   `"auto"` raise (a machine without a GPU still runs `"auto"` on the CPU). `dedup` takes it too.
 - Fallbacks are reported: `info["fallback_code"]` (`"no_gpu"`, `"no_gpu_backend"`,
   `"gpu_memory"`, `"gpu_error"`) and `info["fallback_reason"]`; `DedupReport.info["check_fallback_reason"]` when the GPU duplicate
@@ -68,7 +68,7 @@ nothing is removed.
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
   scores and int64 labels.
 - GPU labels stay FP32 under a host's TF32 setting: GPU assignment, `make_assigner` and
-  `nearest_centroids(device="cuda")` rank the product's candidates again in exact FP32 when
+  `nearest_centroids(device="gpu")` rank the product's candidates again in exact FP32 when
   reduced-precision products are enabled (falling back to the CPU for rows near a tie with a
   centroid left out).
 - `l2_normalize(dtype=np.float64)` and `prepare(normalize_dtype=...)`: the norm computed in
@@ -80,11 +80,11 @@ nothing is removed.
 - Public `fp32_matmul_reduced()`: whether torch may run FP32 GPU products in reduced precision;
   it does not import torch. `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` now counts as reduced precision,
   also for emeans-core's own exact paths.
-- `dedup(exact=True)`: every pair compared whatever the size, on the GPU when `device="cuda"`, a
+- `dedup(exact=True)`: every pair compared whatever the size, on the GPU with a GPU `device`, a
   GPU `backend`, or `"auto"` with a visible GPU and `n² >= gpu_threshold` (emeans-dify's exact
   mode). `dedup(cluster_size=...)`: clusters of about that many rows. `dedup(blocking=(labels,
   centroids))`: a caller's blocking used as given. `info["check_device"]`, `info["grouping"]`,
-  `info["blocking"]`. In both modes `device="cuda"` without a visible GPU raises, as in `fit`,
+  `info["blocking"]`. In both modes a GPU `device` without a usable GPU raises, as in `fit`,
   unless `cpu_fallback=True`.
 - `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
   every pair at or above the threshold within the blocking joins one group, which keeps its
@@ -98,7 +98,7 @@ nothing is removed.
   `similarities()` and `pairs()`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
-  once, in `fallback_reason`, in the `device="cuda"` error, and in
+  once, in `fallback_reason`, in the error a GPU `device` raises, and in
   `backend_info()["gpu_problem"]` (with `gpu_device`, the GPU name).
 
 ### Changed
@@ -110,6 +110,16 @@ nothing is removed.
   time of a process without torch (fresh processes, not recorded in BENCHMARKS.md). The cost is
   faiss's own import (about 60 ms there, once) when nothing loaded it yet. An application that
   imports torch before faiss is still slowed: import faiss first.
+
+### Deprecated
+
+- `device="cuda"` on an AMD GPU. New device names: `device="gpu"` asks for any GPU torch sees and
+  `device="rocm"` for an AMD GPU only (an NVIDIA GPU then counts as no usable GPU: an error, or the
+  CPU with `cpu_fallback=True`), in `fit`, `dedup`, `select_backend`, `nearest_centroids` and
+  `BlockSimilarities`. `"cuda"` keeps torch's meaning in 0.2 (any GPU, since torch's ROCm builds
+  call an AMD GPU `"cuda"`), with one `FutureWarning` per process on an AMD GPU; from 0.3 it will
+  mean an NVIDIA GPU only. Integrations passing `"cuda"` should move to `"gpu"`. Error messages
+  now name the device asked for (`device='gpu' was requested but ...`).
 
 ## [0.1.1] - 2026-12-05
 

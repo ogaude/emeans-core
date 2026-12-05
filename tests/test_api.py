@@ -98,7 +98,7 @@ def test_nearest_centroids_public_names() -> None:
     assert np.array_equal(got[:5, 0], np.arange(5))
     assert nearest_centroids(x, c).shape == (60, 1)
     with pytest.raises(ValueError, match="device"):
-        nearest_centroids(x, c, device="gpu")  # type: ignore[arg-type]
+        nearest_centroids(x, c, device="tpu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="metric"):
         nearest_centroids(x, c, metric="cos")  # type: ignore[arg-type]
 
@@ -133,7 +133,7 @@ def test_dedup_empty_and_basic() -> None:
         ({"neighbor_clusters": -1}, "neighbor_clusters"),
         ({"keep": "last"}, "keep"),
         ({"reference": np.zeros((2, 8))}, "reference"),
-        ({"device": "gpu"}, "device"),
+        ({"device": "tpu"}, "device"),
         ({"precision": "fp8"}, "precision"),
         ({"init": "random"}, "init"),
         ({"lengths": [1, 2]}, "lengths"),
@@ -216,7 +216,7 @@ def test_nearest_centroids_cuda_without_gpu_is_a_clear_error(monkeypatch: pytest
     monkeypatch.setattr(_backend, "gpu_available", lambda: False)
     x = prepare(_rows(), True)
     with pytest.raises(RuntimeError, match="no usable GPU"):
-        nearest_centroids(x, x[:3], device="cuda")
+        nearest_centroids(x, x[:3], device="gpu")
 
 
 def test_match_external_rejects_non_finite_rows() -> None:

@@ -177,7 +177,7 @@ def test_real_block_similarities_match_the_cpu(verify: bool) -> None:
     x = _signs(500, rng, d=64)
     rows, cols = _random_blocks(len(x), rng)
     cpu = BlockSimilarities(x, 0.25).pairs(rows, cols)
-    gpu = BlockSimilarities(x, 0.25, device="cuda", verify=verify).pairs(rows, cols)
+    gpu = BlockSimilarities(x, 0.25, device="gpu", verify=verify).pairs(rows, cols)
     key = lambda t: sorted(zip(t[0].tolist(), t[1].tolist(), t[2].tolist(), strict=True))  # noqa: E731
     assert key(cpu) == key(gpu)
 
@@ -188,7 +188,7 @@ def test_real_block_similarities_correct_a_noisy_product(monkeypatch: pytest.Mon
     rng = np.random.default_rng(4)
     x = _signs(400, rng, d=64)
     rows, cols = _random_blocks(len(x), rng)
-    sims = BlockSimilarities(x, 0.25, device="cuda", verify=True)
+    sims = BlockSimilarities(x, 0.25, device="gpu", verify=True)
     exact_product = sims._product
 
     def noisy(a: object, b: object) -> object:
@@ -208,7 +208,7 @@ def test_real_gpu_checks_match_the_cpu(grouping: str) -> None:
     rng = np.random.default_rng(5)
     x = _signs(3000, rng, d=16)
     cpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, device="cpu")
-    gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, device="cuda")
+    gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, device="gpu")
     assert gpu.info["check_device"] == "gpu" and cpu.info["check_device"] == "cpu"
     assert gpu.kept == cpu.kept
     assert [(d.index, d.kept_index, d.score) for d in gpu.drops] == [
@@ -216,7 +216,7 @@ def test_real_gpu_checks_match_the_cpu(grouping: str) -> None:
     ]
     labels = (x[:, 0] > 0).astype(np.int64)
     centroids = np.stack([x[labels == c].mean(axis=0) for c in (0, 1)])
-    given_gpu = dedup(x, threshold=0.75, blocking=(labels, centroids), grouping=grouping, device="cuda")
+    given_gpu = dedup(x, threshold=0.75, blocking=(labels, centroids), grouping=grouping, device="gpu")
     given_cpu = dedup(x, threshold=0.75, blocking=(labels, centroids), grouping=grouping, device="cpu")
     assert given_gpu.kept == given_cpu.kept
 
@@ -321,7 +321,7 @@ def test_real_types_on_the_gpu(grouping: str) -> None:
     x = _signs(2000, rng, d=16)
     types = [str(t) for t in rng.integers(0, 4, size=2000)]
     cpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cpu")
-    gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cuda")
+    gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="gpu")
     assert _drops(gpu) == _drops(cpu)
 
 
@@ -338,8 +338,8 @@ def test_the_duplicate_check_follows_gpu_selection(monkeypatch: pytest.MonkeyPat
     x = blobs(4, 30)
     assert dedup(x, threshold=0.9, exact=True, gpu_threshold=0).info["check_device"] == "cpu"
     with pytest.raises(RuntimeError, match="no usable GPU: PyTorch could not initialise the GPU"):
-        dedup(x, threshold=0.9, exact=True, device="cuda")
-    fallback = dedup(x, threshold=0.9, exact=True, device="cuda", cpu_fallback=True).info
+        dedup(x, threshold=0.9, exact=True, device="gpu")
+    fallback = dedup(x, threshold=0.9, exact=True, device="gpu", cpu_fallback=True).info
     assert fallback["check_fallback_reason"] == f"no usable GPU: {reason}"
 
 
@@ -362,7 +362,7 @@ def test_a_failed_gpu_check_reports_the_cpu(monkeypatch: pytest.MonkeyPatch, gro
 
     monkeypatch.setattr(_backend, "_torch", broken)
     x = blobs(4, 30)
-    report = dedup(x, threshold=0.9, exact=True, device="cuda", grouping=grouping)
+    report = dedup(x, threshold=0.9, exact=True, device="gpu", grouping=grouping)
     assert report.info["check_device"] == "cpu"
     assert "GPU lost" in report.info["check_fallback_reason"]
     assert report.kept == dedup(x, threshold=0.9, exact=True, device="cpu", grouping=grouping).kept

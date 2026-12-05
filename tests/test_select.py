@@ -85,7 +85,7 @@ def test_mismatch_is_reported_and_explains_cuda_errors(monkeypatch: pytest.Monke
     assert choice.fallback_code == "no_gpu"
     assert choice.fallback_reason == reason + "; used the CPU"
     with pytest.raises(RuntimeError, match="not a ROCm build"):
-        select_backend(device="cuda", n=10, k=2)
+        select_backend(device="gpu", n=10, k=2)
 
 
 # ---------------------------------------------------------------- the ladder
@@ -123,7 +123,7 @@ def test_no_usable_rung(caplog: pytest.LogCaptureFixture) -> None:
     assert choice.fallback_reason == "no GPU backend usable: a: no; b: nope; used the CPU"
     assert "no GPU backend usable" in caplog.text
     with pytest.raises(RuntimeError, match="no GPU backend is usable: a: no; b: nope"):
-        select_backend(device="cuda", n=10, k=2, rungs=rungs)
+        select_backend(device="gpu", n=10, k=2, rungs=rungs)
 
 
 @pytest.mark.usefixtures("gpu_env")
@@ -132,7 +132,7 @@ def test_probe_out_of_memory_counts_as_a_failed_rung_under_auto(monkeypatch: pyt
     rungs = [_FakeRung("big", raises=_Oom("HIP out of memory")), _FakeRung("small")]
     assert select_backend(n=10, k=2, gpu_threshold=0, rungs=rungs).name == "small"
     with pytest.raises(_Oom):
-        select_backend(device="cuda", n=10, k=2, rungs=rungs)
+        select_backend(device="gpu", n=10, k=2, rungs=rungs)
 
 
 @pytest.mark.usefixtures("gpu_env")
@@ -147,7 +147,7 @@ def test_a_raising_rung_is_skipped_under_auto_only() -> None:
     broken_gate[0].applies = lambda env: 1 / 0  # type: ignore[method-assign,assignment,return-value]
     assert select_backend(n=10, k=2, gpu_threshold=0, rungs=broken_gate).name == "small"
     with pytest.raises(ImportError, match="no module named gate"):
-        select_backend(device="cuda", n=10, k=2, rungs=other)
+        select_backend(device="gpu", n=10, k=2, rungs=other)
 
 
 def test_default_ladder_on_amd_with_emeans_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,7 +327,7 @@ def test_fit_selects_through_the_default_ladder(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.gpu
 def test_real_ladder_picks_a_rung_and_reports_it() -> None:
     _select.clear_probe_cache()
-    choice = select_backend(device="cuda", n=10, k=2)
+    choice = select_backend(device="gpu", n=10, k=2)
     assert choice.kind == "gpu"
     out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, backend=choice)
     assert out.backend == "gpu"
@@ -345,7 +345,7 @@ def test_real_native_rungs_train(rung_name: str) -> None:
     applies = getattr(rungs[0], "applies", None)
     if applies is not None and not applies(env):
         pytest.skip(f"{rung_name} does not apply here")
-    choice = select_backend(device="cuda", n=10, k=2, rungs=rungs)
+    choice = select_backend(device="gpu", n=10, k=2, rungs=rungs)
     out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, backend=choice)
     assert out.info["rung"] == rung_name
     assert out.info["assignment_backend"] == "native"
