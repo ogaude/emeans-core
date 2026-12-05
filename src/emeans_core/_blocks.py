@@ -152,23 +152,13 @@ def _pad(lists: Sequence[np.ndarray], width: int) -> np.ndarray:
     return out
 
 
-def padded_groups(
-    home: Sequence[np.ndarray], visitors: Sequence[np.ndarray], d: int, max_elements: int = 1 << 22
+def _pack(
+    blocks_v: Sequence[np.ndarray], blocks_h: Sequence[np.ndarray], d: int, max_elements: int
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """(visitors, home) blocks padded with ``-1``: clusters sorted by size and packed into groups of
-    one padded shape while a block (and its gathered vectors) stays within ``max_elements``. A
-    cluster too big for one block is split into visitor chunks."""
-    blocks_h: list[np.ndarray] = []
-    blocks_v: list[np.ndarray] = []
-    for h, v in zip(home, visitors, strict=True):
-        if h.size == 0 or v.size == 0:
-            continue
-        step = max(1, min(max_elements // h.size, max_elements // (2 * d)))
-        for s0 in range(0, v.size, step):
-            blocks_h.append(h)
-            blocks_v.append(v[s0 : s0 + step])
+    """(visitors, filed) blocks padded with ``-1``, sorted by size and packed into groups of one
+    padded shape while a group (and its gathered vectors) stays within ``max_elements``."""
     sizes = [(h.size, v.size) for h, v in zip(blocks_h, blocks_v, strict=True)]
-    live = sorted(range(len(sizes)), key=lambda c: (sizes[c][1], sizes[c][0]))
+    live = sorted((c for c, (h, v) in enumerate(sizes) if h and v), key=lambda c: (sizes[c][1], sizes[c][0]))
     start = 0
     while start < len(live):
         end = start + 1
@@ -182,6 +172,27 @@ def padded_groups(
         group = live[start:end]
         start = end
         yield _pad([blocks_v[c] for c in group], vmax), _pad([blocks_h[c] for c in group], hmax)
+
+
+def _cluster_blocks(
+    refs: np.ndarray, members: np.ndarray, others: np.ndarray, d: int, max_elements: int
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """The (visitors, filed) blocks of one cluster. Visitors from other clusters (``others``) meet
+    every filed row; a chunk of the cluster's own members (sorted) meets the reference rows and
+    the members from the chunk's first one on: a pair of members is computed once, not twice."""
+    blocks_v: list[np.ndarray] = []
+    blocks_h: list[np.ndarray] = []
+    filed = np.concatenate([refs, members])
+    if filed.size == 0:
+        return blocks_v, blocks_h
+    step = max(1, min(max_elements // filed.size, max_elements // (2 * d)))
+    for s0 in range(0, others.size, step):
+        blocks_v.append(others[s0 : s0 + step])
+        blocks_h.append(filed)
+    for s0 in range(0, members.size, step):
+        blocks_v.append(members[s0 : s0 + step])
+        blocks_h.append(np.concatenate([refs, members[s0:]]))
+    return blocks_v, blocks_h
 
 
 # ---------------------------------------------------------------------------- components
@@ -223,7 +234,7 @@ def components(
     ref_x: np.ndarray | None = None,
     ref_labels: np.ndarray | None = None,
     device: str = "cpu",
-    max_elements: int = 1 << 22,
+    max_elements: int = 1 << 24,
     notes: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Connected-pairs grouping: ``(absorber, score)`` for every row of ``x``, as ``leader_dedup``
@@ -259,19 +270,27 @@ def components(
     k = int(max(filed_lab.max(initial=0), probes[order].max(initial=0))) + 1
     srt = np.argsort(filed_lab, kind="stable")
     bounds = np.searchsorted(filed_lab[srt], np.arange(k + 1))
-    home = [filed_rows[srt[bounds[c] : bounds[c + 1]]] for c in range(k)]
+    home = [np.sort(filed_rows[srt[bounds[c] : bounds[c + 1]]]) for c in range(k)]
     visits = probes[order].astype(np.int64)
     keys = np.unique(visits.ravel() * (n + n_ref) + np.repeat(rows, visits.shape[1]))
     v_lab, v_row = keys // (n + n_ref), keys % (n + n_ref)
     vb = np.searchsorted(v_lab, np.arange(k + 1))
-    visitors = [v_row[vb[c] : vb[c + 1]] for c in range(k)]
+    blocks_v: list[np.ndarray] = []
+    blocks_h: list[np.ndarray] = []
+    for c in range(k):
+        filed_c, visitors_c = home[c], v_row[vb[c] : vb[c + 1]]  # both sorted
+        refs_c, members_c = filed_c[filed_c < n_ref], filed_c[filed_c >= n_ref]
+        others_c = np.setdiff1d(visitors_c, members_c, assume_unique=True)
+        bv, bh = _cluster_blocks(refs_c, members_c, others_c, d, max_elements)
+        blocks_v += bv
+        blocks_h += bh
 
     cut = np.float32(threshold - TOL)
     forest = _Forest(n + n_ref)
     row_max = np.full(n + n_ref, -np.inf, dtype=np.float32)
 
     def scan(sims: BlockSimilarities) -> None:
-        for vi, hi in padded_groups(home, visitors, d, max_elements):
+        for vi, hi in _pack(blocks_v, blocks_h, d, max_elements):
             i, j, s = sims.pairs(vi, hi)
             if i.size == 0:
                 continue
