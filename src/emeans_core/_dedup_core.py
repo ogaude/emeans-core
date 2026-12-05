@@ -515,7 +515,7 @@ class _GpuSims:
     a third of the free memory, otherwise per cluster."""
 
     def __init__(self, x: np.ndarray) -> None:
-        from emeans_core._backend import _torch
+        from emeans_core._backend import _torch, fp32_matmul_reduced
 
         torch = _torch()
         self.torch = torch
@@ -524,8 +524,7 @@ class _GpuSims:
         self.xg = torch.from_numpy(np.ascontiguousarray(x)).to("cuda") if x.nbytes <= free / 3 else None
         # Reduced-precision FP32 products (TF32 and the like) could put a pair on the wrong side of
         # the threshold: then similarities are recomputed on the CPU.
-        matmul = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
-        self.verify = torch.get_float32_matmul_precision() != "highest" or bool(getattr(matmul, "allow_tf32", False))
+        self.verify = fp32_matmul_reduced(torch)
         # Then pairs are kept down to ``cut - margin`` on the GPU (TF32 errs by about 1e-3, bf16 by
         # about 8e-3 on unit vectors), and ``_verify`` applies the exact cut.
         self.margin = 2e-2 if self.verify else 0.0

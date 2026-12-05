@@ -7,6 +7,19 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+
+- `dedup` on the GPU no longer falls back to the CPU when the host process set torch >= 2.9's
+  `fp32_precision` flags (`torch.backends.fp32_precision` or
+  `torch.backends.cuda.matmul.fp32_precision`). The reduced-precision check called the legacy
+  getters (`torch.get_float32_matmul_precision()`, `allow_tf32`), which raise once those flags are
+  set; the error was caught as a GPU failure, so the whole check reran on the CPU with the warning
+  "GPU duplicate check failed". Results were correct, but slower. The check now reads the new
+  flags first, the legacy ones only when readable, and treats a setting it cannot read as reduced
+  precision (GPU candidates recomputed in FP32 on the CPU).
+
 ## [0.1.0] - 2026-12-04
 
 First release.
@@ -36,5 +49,6 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/ogaude/emeans-core/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ogaude/emeans-core/releases/tag/v0.1.0

@@ -11,7 +11,7 @@ integrations add the framework layer: documents, embedding models, vector stores
 Use emeans-core directly when you already have embedding matrices, or to build another
 integration.
 
-Status: alpha (0.1.0). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
+Status: alpha (0.1.1). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
 results (only the logger name, some messages and the argument interface differ) and exposed as a
 small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
 gives bit-identical results through it on the CPU.
@@ -176,8 +176,9 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 - **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
   exact path, without clustering, stays on the CPU); the leader rule and input normalisation
   always run on the CPU. If the host process has enabled reduced-precision matrix
-  products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32` or
-  `torch.set_float32_matmul_precision`), GPU candidates are kept down to `threshold - 0.02` and all
+  products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32`,
+  `torch.set_float32_matmul_precision`, or torch >= 2.9's `fp32_precision` flags, global or
+  `torch.backends.cuda.matmul`), GPU candidates are kept down to `threshold - 0.02` and all
   recomputed in FP32 on the CPU, so decisions stay exact as long as the reduced-precision error
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10). Scores

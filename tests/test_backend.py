@@ -185,3 +185,65 @@ def test_deterministic_context_restores_state_and_sets_cublas(monkeypatch: pytes
         _backend._lock.release()
     assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
     assert calls[-1] == (False, True)
+
+
+class _Raises:
+    """A torch-like object whose legacy getters raise, as torch >= 2.9 does once the new flags are set."""
+
+    def __init__(self, **values: object) -> None:
+        self.__dict__.update(values)
+
+    def __getattr__(self, name: str) -> object:
+        if name == "fp32_precision":  # torch < 2.9: the flag does not exist
+            raise AttributeError(name)
+        msg = f"mix of the legacy and new APIs ({name})"
+        raise RuntimeError(msg)
+
+
+def _fake_torch(
+    *, matmul_new: str | None, global_new: str | None, legacy: str | None, allow_tf32: bool | None
+) -> object:
+    """``None`` for a legacy value means its getter raises; ``None`` for a new flag means torch < 2.9."""
+    matmul_values: dict[str, object] = {} if matmul_new is None else {"fp32_precision": matmul_new}
+    if allow_tf32 is not None:
+        matmul_values["allow_tf32"] = allow_tf32
+    matmul = _Raises(**matmul_values)
+    backends_values: dict[str, object] = {"cuda": type("cuda", (), {"matmul": matmul})()}
+    if global_new is not None:
+        backends_values["fp32_precision"] = global_new
+
+    def getter() -> str:
+        if legacy is None:
+            msg = "PyTorch is checking the matmul precision without a specific backend name"
+            raise RuntimeError(msg)
+        return legacy
+
+    backends = type("backends", (), backends_values)()
+    return type("torch", (), {"backends": backends, "get_float32_matmul_precision": staticmethod(getter)})()
+
+
+@pytest.mark.parametrize(
+    ("matmul_new", "global_new", "legacy", "allow_tf32", "reduced"),
+    [
+        # torch < 2.9: legacy getters only
+        (None, None, "highest", False, False),
+        (None, None, "high", True, True),
+        (None, None, "highest", True, True),
+        # torch >= 2.9, nothing set
+        ("none", "none", "highest", False, False),
+        # the new flags, which make the legacy getters raise (states read from torch 2.14)
+        ("tf32", "tf32", None, None, True),  # torch.backends.fp32_precision = "tf32"
+        ("tf32", "none", None, None, True),  # torch.backends.cuda.matmul.fp32_precision = "tf32"
+        ("none", "tf32", None, None, True),  # matmul inherits the global setting
+        ("ieee", "tf32", None, False, False),  # global tf32, matmul forced back to IEEE
+        ("ieee", "none", "high", None, True),  # legacy "high", then matmul IEEE: conflicting, so verify
+        ("ieee", "none", "highest", False, False),
+        # nothing readable says IEEE
+        ("none", "none", None, None, True),
+    ],
+)
+def test_fp32_matmul_reduced(
+    matmul_new: str | None, global_new: str | None, legacy: str | None, allow_tf32: bool | None, reduced: bool
+) -> None:
+    torch = _fake_torch(matmul_new=matmul_new, global_new=global_new, legacy=legacy, allow_tf32=allow_tf32)
+    assert _backend.fp32_matmul_reduced(torch) is reduced

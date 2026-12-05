@@ -165,6 +165,34 @@ def _torch() -> Any:
         return _cache["torch"]
 
 
+def fp32_matmul_reduced(torch: Any) -> bool:
+    """Whether torch may run FP32 CUDA matmuls in reduced precision (TF32 and the like).
+
+    torch >= 2.9 has ``torch.backends.cuda.matmul.fp32_precision`` (``"none"`` inherits the global
+    ``torch.backends.fp32_precision``); once it is set, the legacy getters
+    (``get_float32_matmul_precision``, ``allow_tf32``) raise. The new flags are read first, the legacy
+    ones only when readable, and a setting that cannot be read counts as reduced: the caller then
+    verifies on the CPU, which is slower but exact.
+    """
+    backends = getattr(torch, "backends", None)
+    matmul = getattr(getattr(backends, "cuda", None), "matmul", None)
+    try:
+        new = getattr(matmul, "fp32_precision", None)  # None before torch 2.9
+        if new == "none":
+            new = getattr(backends, "fp32_precision", None)
+    except Exception:
+        return True
+    if new not in (None, "none", "ieee"):
+        return True
+    full = [new == "ieee"]  # one entry per readable setting: True when it says IEEE FP32
+    # The legacy getters raise once the new flags are set; those were read above.
+    with contextlib.suppress(Exception):
+        full.append(torch.get_float32_matmul_precision() == "highest")
+    with contextlib.suppress(Exception):
+        full.append(not getattr(matmul, "allow_tf32", False))
+    return not all(full[1:]) or not any(full)
+
+
 def gpu_available() -> bool:
     """Whether torch is installed and sees a GPU (CUDA or ROCm). Imports torch only when installed."""
     with _lock:

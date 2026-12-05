@@ -21,7 +21,7 @@ from emeans_core._info import backend_info, nearest_centroids
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "DEFAULT_GPU_THRESHOLD",

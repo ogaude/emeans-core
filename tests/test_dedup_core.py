@@ -362,6 +362,35 @@ def test_gpu_reduced_precision_products_are_verified_on_cpu() -> None:
 
 
 @pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:bgemm_internal_cublaslt error:UserWarning")
+@pytest.mark.parametrize("scope", ["global", "matmul"])
+def test_gpu_new_tf32_flags_keep_the_gpu_path(scope: str, caplog: pytest.LogCaptureFixture) -> None:
+    """torch >= 2.9's ``fp32_precision = "tf32"`` makes the legacy precision getters raise; the check
+    must read the new flags, verify on the CPU, and not fall back to the CPU for the whole run."""
+    import torch
+
+    matmul = torch.backends.cuda.matmul
+    if not hasattr(matmul, "fp32_precision"):
+        pytest.skip("torch < 2.9 has no fp32_precision flags")
+    previous = (torch.backends.fp32_precision, matmul.fp32_precision)
+    try:
+        if scope == "global":  # matmul "none" inherits it ("ieee", left by a legacy setter, would override it)
+            torch.backends.fp32_precision, matmul.fp32_precision = "tf32", "none"
+        else:
+            matmul.fp32_precision = "tf32"
+        x, _ = near_duplicates(1500, 0.3, dim=24, noise=0.25, seed=0)
+        probes = _clustered_probes(x, 25, 2, 0)
+        order = np.arange(len(x))
+        assert core._GpuSims(x).verify
+        with caplog.at_level(logging.WARNING, logger="emeans_core"):
+            got = _run(core._by_row, x, order, probes, 0.92, device="gpu")
+        assert "GPU duplicate check failed" not in caplog.text
+        _assert_same(x, None, got, _run(core._by_row_loop, x, order, probes, 0.92), ties=False)
+    finally:
+        torch.backends.fp32_precision, matmul.fp32_precision = previous
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize(
     ("bias", "mask"),
     [
