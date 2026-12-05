@@ -51,6 +51,7 @@ EXPECTED = {
     "select_backend",
     "Assigner",
     "make_assigner",
+    "fp32_matmul_reduced",
 }
 
 

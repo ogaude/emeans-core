@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 TOL = 1e-6
+TIE_BREAKS: tuple[str, ...] = ("probe", "index")
 KEPT = -1
 """``absorber`` value of a kept row. Values >= 0 are input rows; values <= -2 encode reference row ``-(v + 2)``."""
 
@@ -90,6 +91,7 @@ def leader_dedup(
     tile: int = 8192,
     device: str = "cpu",
     notes: dict[str, Any] | None = None,
+    tie_break: str = "probe",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(absorber, score)`` for every row of ``x``.
 
@@ -108,7 +110,13 @@ def leader_dedup(
             count); the CPU is used otherwise, and if the GPU fails.
         notes: When given, receives ``check_fallback_reason`` if the GPU check failed and the CPU
             redid it.
+        tie_break: Which kept row absorbs a row when several are equally similar: ``"probe"``, the
+            one in the earliest probe column, then the earliest filed; ``"index"``, the earliest in
+            keep order (reference rows first, by reference index). Which rows drop never changes.
     """
+    if tie_break not in TIE_BREAKS:
+        msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
+        raise ValueError(msg)
     n, d = x.shape
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)
@@ -117,7 +125,20 @@ def leader_dedup(
     cut = np.float32(threshold - TOL)
     kept: dict[int, _Kept] = {}
     _seed_reference(kept, d, ref_x, ref_labels)
-    _by_row(x, order, probes, cut, kept, absorber, score, block=block, tile=tile, device=device, notes=notes)
+    _by_row(
+        x,
+        order,
+        probes,
+        cut,
+        kept,
+        absorber,
+        score,
+        block=block,
+        tile=tile,
+        device=device,
+        notes=notes,
+        by_index=tie_break == "index",
+    )
     np.clip(score, -1.0, 1.0, out=score)
     return absorber, score
 
@@ -194,6 +215,7 @@ def _by_row(
     top: int = 8,
     device: str = "cpu",
     notes: dict[str, Any] | None = None,
+    by_index: bool = False,
 ) -> None:
     """The leader rule in two passes (one or several probes per row).
 
@@ -227,6 +249,11 @@ def _by_row(
     pos = np.full(n, m, dtype=np.int64)
     pos[order] = np.arange(m)
     own = probes[:, 0]
+
+    def rank(codes: np.ndarray) -> np.ndarray:
+        """Global keep rank of absorber codes: reference rows first (by index), then keep order."""
+        return np.where(codes >= 0, pos[np.maximum(codes, 0)], -codes - 2 - (1 << 40))
+
     p = probes.shape[1]
 
     # Input rows filed in each cluster, in keep order.
@@ -273,7 +300,9 @@ def _by_row(
     row = code = col = sim = mem = np.empty(0, dtype=np.int64)
     if parts:
         row, code, key, col, sim, mem = (np.concatenate(z) for z in zip(*parts, strict=True))
-        srt = np.lexsort((key, col, -sim, pos[row]))  # by row in keep order, then the leader rule's ranking
+        # By row in keep order, then the leader rule's ranking (with by_index, the earliest kept row
+        # wins ties across probe columns too).
+        srt = np.lexsort((col, rank(code), -sim, pos[row])) if by_index else np.lexsort((key, col, -sim, pos[row]))
         row, code, col, sim, mem = row[srt], code[srt], col[srt], sim[srt], mem[srt]
         bounds = np.r_[0, np.flatnonzero(np.diff(row)) + 1, len(row)]
         group_lo[row[bounds[:-1]]] = bounds[:-1]
@@ -328,7 +357,14 @@ def _by_row(
                     continue  # the list holds this cluster's best kept candidate
                 s, k_code = searchers[c].best(j)
                 # On a tie in the same column the search wins: it has the earliest filed row.
-                if s > b_sim or (s == b_sim and c_col <= b_col):
+                if s > b_sim or (
+                    s == b_sim
+                    and (
+                        int(rank(np.array([k_code]))[0]) < int(rank(np.array([b_code]))[0])
+                        if by_index and b_code != KEPT
+                        else c_col <= b_col
+                    )
+                ):
                     b_sim, b_code, b_col = s, k_code, c_col
         if b_sim >= cut:
             dropped[j] = True

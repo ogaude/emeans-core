@@ -69,3 +69,22 @@ def backend_info(*, include_gpu: bool = True) -> dict[str, Any]:
         "emeans_rocm_supported": f">={'.'.join(map(str, low))},<{'.'.join(map(str, high))}",
         "gpu_threshold": _backend.DEFAULT_GPU_THRESHOLD,
     }
+
+
+def fp32_matmul_reduced() -> bool:
+    """Whether torch may run FP32 matrix products on the GPU in reduced precision (TF32 and the like)
+    in this process, as the host's settings stand now.
+
+    Reads ``torch.backends.fp32_precision`` and ``torch.backends.cuda.matmul.fp32_precision``
+    (torch >= 2.9), ``torch.get_float32_matmul_precision()`` and ``matmul.allow_tf32``, and the
+    ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` environment variable. When torch has not been imported, its
+    flags are at their defaults (full FP32), so only the environment variable counts and torch is
+    not imported. emeans-core's own labels and duplicate decisions stay FP32 either way; this is
+    for integrations that run GPU products of their own.
+    """
+    import sys
+
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return _backend.tf32_override()
+    return _backend.fp32_matmul_reduced(torch)

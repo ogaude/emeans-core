@@ -10,8 +10,25 @@ import numpy as np
 from emeans_core._backend import warn_once
 
 
-def as_matrix(vectors: Sequence[Any]) -> np.ndarray:
-    """Stack vectors into float32, raising a clear error for mixed dimensions or non-finite values."""
+def where(rows: np.ndarray, ids: Sequence[Any] | None) -> str:
+    """Name the first 10 offending rows in an error: their ids when given, else their indexes."""
+    first = [int(i) for i in np.asarray(rows)[:10]]
+    if ids is None:
+        return f"document index(es) {first}"
+    return f"document id(s) {[ids[i] for i in first]}"
+
+
+def _check_ids(ids: Sequence[Any] | None, n: int) -> None:
+    if ids is not None and len(ids) != n:
+        msg = f"ids has {len(ids)} entries for {n} rows"
+        raise ValueError(msg)
+
+
+def as_matrix(vectors: Sequence[Any], *, ids: Sequence[Any] | None = None) -> np.ndarray:
+    """Stack vectors into float32, raising a clear error for mixed dimensions or non-finite values.
+
+    ``ids`` (one per vector) makes errors name document ids instead of indexes."""
+    _check_ids(ids, len(vectors))
     if len(vectors) == 0:
         return np.zeros((0, 0), dtype=np.float32)
     dims = {len(v) for v in vectors}
@@ -26,7 +43,7 @@ def as_matrix(vectors: Sequence[Any]) -> np.ndarray:
         [c0 + np.flatnonzero(~np.isfinite(x[c0 : c0 + _CHUNK]).all(axis=1)) for c0 in range(0, len(x), _CHUNK)]
     )
     if bad.size:
-        msg = f"embeddings contain NaN or infinite values at document index(es) {bad[:10].tolist()}"
+        msg = f"embeddings contain NaN or infinite values at {where(bad, ids)}"
         raise ValueError(msg)
     return x
 
@@ -36,12 +53,24 @@ _CHUNK = 16384
 4 GB; whole-matrix temporaries would need several times that)."""
 
 
-def l2_normalize(x: np.ndarray) -> np.ndarray:
+def l2_normalize(
+    x: np.ndarray, *, dtype: type[np.floating[Any]] | np.dtype[Any] = np.float32, ids: Sequence[Any] | None = None
+) -> np.ndarray:
     """Return unit-norm FP32 rows; all-zero rows raise ``ValueError`` (they have no direction).
+
+    Each row is divided by its largest absolute value, then by its norm. ``dtype`` is the
+    arithmetic's precision: ``np.float32`` (default) works on the FP32 input; ``np.float64`` reads
+    the input as float64, computes in float64 and casts the result to FP32 (emeans-haystack's
+    steps, bit for bit). ``ids`` (one per row) makes errors name document ids instead of indexes.
 
     Rows go ``_CHUNK`` at a time into one output array; each row's arithmetic does not depend on
     the chunking."""
-    x = np.asarray(x, dtype=np.float32)
+    work = np.dtype(dtype)
+    if work not in (np.float32, np.float64):
+        msg = f"dtype must be float32 or float64, got {work}"
+        raise ValueError(msg)
+    x = np.asarray(x, dtype=work)
+    _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
     zero: list[np.ndarray] = []
     for c0 in range(0, len(x), _CHUNK):
@@ -53,18 +82,26 @@ def l2_normalize(x: np.ndarray) -> np.ndarray:
             zero.append(c0 + np.flatnonzero(is_zero))
             continue
         scaled = rows / peak
-        out[c0 : c0 + len(rows)] = scaled / np.linalg.norm(scaled, axis=1, keepdims=True)
+        scaled /= np.linalg.norm(scaled, axis=1, keepdims=True)
+        out[c0 : c0 + len(rows)] = scaled
     if zero:
         idx = np.concatenate(zero)
-        msg = f"all-zero embedding(s) at document index(es) {idx[:10].tolist()}: they have no direction to compare"
+        msg = f"all-zero embedding(s) at {where(idx, ids)}: they have no direction to compare"
         raise ValueError(msg)
     return out
 
 
-def prepare(x: np.ndarray, normalize: bool) -> np.ndarray:
-    """Normalised copy when ``normalize``; otherwise the FP32 input unchanged (all-zero rows allowed)."""
+def prepare(
+    x: np.ndarray,
+    normalize: bool,
+    *,
+    normalize_dtype: type[np.floating[Any]] | np.dtype[Any] = np.float32,
+    ids: Sequence[Any] | None = None,
+) -> np.ndarray:
+    """Normalised copy when ``normalize`` (``l2_normalize`` with ``dtype=normalize_dtype``);
+    otherwise the FP32 input unchanged (all-zero rows allowed)."""
     if normalize:
-        return l2_normalize(x)
+        return l2_normalize(x, dtype=normalize_dtype, ids=ids)
     return np.ascontiguousarray(x, dtype=np.float32)
 
 

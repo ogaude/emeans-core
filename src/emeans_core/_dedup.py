@@ -15,8 +15,8 @@ from typing import Any, Literal
 import numpy as np
 
 from emeans_core import _backend
-from emeans_core._dedup_core import KEPT, decode_ref, leader_dedup
-from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize
+from emeans_core._dedup_core import KEPT, TIE_BREAKS, decode_ref, leader_dedup
+from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, where
 
 _MAX_RESPLIT_ROUNDS = 4
 
@@ -159,6 +159,8 @@ class _Settings:
     unused_threshold: float | None = None
     backend: Any = None
     gpu_memory_fraction: float = 1.0
+    tie_break: str = "probe"
+    ids: Sequence[Any] | None = None
 
 
 def dedup(
@@ -185,6 +187,8 @@ def dedup(
     unused_threshold: float | None = None,
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
+    tie_break: Literal["probe", "index"] = "probe",
+    ids: Sequence[Any] | None = None,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -224,6 +228,11 @@ def dedup(
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).
         gpu_memory_fraction: Share of the free GPU memory a clustering run may need (see ``fit``).
+        tie_break: Which kept row a duplicate is reported against when several are exactly as
+            similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
+            earliest; ``"index"`` the earliest in keep order, reference rows first (with
+            ``keep="first"``, the lowest index: emeans-dify's rule). Which rows drop never changes.
+        ids: One id per row; errors then name ids instead of row indexes.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -254,10 +263,16 @@ def dedup(
     if init not in _backend.INITS:
         msg = f"init must be one of {_backend.INITS}, got {init!r}"
         raise ValueError(msg)
+    if tie_break not in TIE_BREAKS:
+        msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
+        raise ValueError(msg)
 
     raw = x if isinstance(x, np.ndarray) else np.asarray(x, dtype=np.float32)
     if raw.ndim != 2:
         msg = f"vectors must be a 2-D matrix, got shape {raw.shape}"
+        raise ValueError(msg)
+    if ids is not None and len(ids) != len(raw):
+        msg = f"ids has {len(ids)} entries for {len(raw)} rows"
         raise ValueError(msg)
     if len(raw) == 0:
         return DedupReport([], [], [], 0, "none")
@@ -266,7 +281,8 @@ def dedup(
         [c0 + np.flatnonzero(~np.isfinite(raw[c0 : c0 + _CHUNK]).all(axis=1)) for c0 in range(0, len(raw), _CHUNK)]
     )
     if bad.size:
-        msg = f"embeddings contain NaN or infinite values at row(s) {bad[:10].tolist()}"
+        at = f"row(s) {bad[:10].tolist()}" if ids is None else where(bad, ids)
+        msg = f"embeddings contain NaN or infinite values at {at}"
         raise ValueError(msg)
     n = len(raw)
     if lengths is not None and len(lengths) != n:
@@ -299,6 +315,8 @@ def dedup(
         unused_threshold=unused_threshold,
         backend=backend,
         gpu_memory_fraction=gpu_memory_fraction,
+        tie_break=tie_break,
+        ids=ids,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -416,7 +434,7 @@ def _analyse(
     store_match: tuple[np.ndarray, np.ndarray, list[str | None]] | None,
 ) -> DedupReport:
     n = len(raw)
-    unit = l2_normalize(raw)
+    unit = l2_normalize(raw, ids=s.ids)
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
@@ -430,7 +448,7 @@ def _analyse(
             if ref_raw.shape[1] != unit.shape[1]:
                 msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {unit.shape[1]}"
                 raise ValueError(msg)
-            ref_x = l2_normalize(ref_raw)
+            ref_x = l2_normalize(ref_raw, ids=list(s.reference.ids))
             if s.normalize:
                 ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
             else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
@@ -455,6 +473,7 @@ def _analyse(
         block=s.block_size,
         device="gpu" if backend == "gpu" else "cpu",
         notes=info,
+        tie_break=s.tie_break,
     )
     visited = np.zeros(n, dtype=bool)
     visited[order] = True

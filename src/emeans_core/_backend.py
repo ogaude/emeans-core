@@ -185,6 +185,11 @@ def _torch() -> Any:
         return _cache["torch"]
 
 
+def tf32_override() -> bool:
+    """Whether ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` forces TF32 in cuBLAS whatever torch's flags say."""
+    return os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "").strip() not in ("", "0")
+
+
 def fp32_matmul_reduced(torch: Any) -> bool:
     """Whether torch may run FP32 CUDA matmuls in reduced precision (TF32 and the like).
 
@@ -194,6 +199,8 @@ def fp32_matmul_reduced(torch: Any) -> bool:
     ones only when readable, and a setting that cannot be read counts as reduced: the caller then
     verifies on the CPU, which is slower but exact.
     """
+    if tf32_override():
+        return True
     backends = getattr(torch, "backends", None)
     matmul = getattr(getattr(backends, "cuda", None), "matmul", None)
     try:

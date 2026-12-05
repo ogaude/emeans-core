@@ -169,14 +169,15 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
 | `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
-| `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
+| `prepare(x, normalize, *, normalize_dtype=np.float32, ids=None)`, `l2_normalize(x, *, dtype=np.float32, ids=None)`, `as_matrix(vectors, *, ids=None)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise). `dtype=np.float64` computes the norm in float64 before the FP32 cast (emeans-haystack's steps, bit for bit); `ids` makes errors name document ids |
+| `fp32_matmul_reduced()` | Whether torch may run FP32 GPU matrix products in reduced precision (TF32) in this process; does not import torch, and honours `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` |
 | `make_assigner(centroids, *, spherical, backend=None)`, `Assigner` | A reusable nearest-centroid assigner for fixed centroids: `assign(x)` returns float32 scores (cosine, or squared L2 when not spherical) and int64 labels, on the CPU or on the GPU of a `select_backend` result |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU). `precision="fp16"` (GPU, `"ip"`): float16 scores for blocking, where near-ties may come out in another order |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
@@ -206,7 +207,10 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 - **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
   earlier in keep order, references first, so the fast path gives the result of a row-by-row
   reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on
-  vectors whose similarities are exact, ties included).
+  vectors whose similarities are exact, ties included). `tie_break="index"` sends them to the
+  earliest kept row in keep order instead, references first (with `keep="first"`, the lowest
+  row index: emeans-dify's rule). Only the reported `kept_index` (or `reference_id`) of such a
+  drop changes; which rows drop does not.
 - **Memory.** Similarities are computed in blocks of `block_size` rows (at least 4096 on a GPU)
   against tiles of earlier rows, never as an `n × n` matrix. Piles of identical or near-identical
   rows are resolved against kept rows only, which keeps their memory bounded (tested; their run
@@ -219,7 +223,8 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   `torch.backends.cuda.matmul`), GPU candidates are kept down to `threshold - 0.02` and all
   recomputed in FP32 on the CPU, so decisions stay exact as long as the reduced-precision error
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
-- **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10). Scores
+- **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
+  with `ids=`). Scores
   always use L2-normalised FP32 copies, so all-zero rows raise `ValueError` ("no direction to
   compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean
   distances.
