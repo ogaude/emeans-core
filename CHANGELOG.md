@@ -51,6 +51,15 @@ the minor version.
   `nearest_centroids(device="cuda")` rank the product's candidates again in exact FP32 when
   reduced-precision products are enabled (falling back to the CPU for rows near a tie with a
   centroid left out).
+- `l2_normalize(dtype=np.float64)` and `prepare(normalize_dtype=...)`: the norm computed in
+  float64 before the FP32 cast, bit-equal to emeans-haystack's normalisation.
+- `dedup(tie_break="index")`: equally similar kept rows resolve to the earliest in keep order
+  (emeans-dify's rule); the default `"probe"` keeps 0.1's rule. Only the reported absorber changes.
+- `ids=` on `dedup`, `l2_normalize`, `prepare` and `as_matrix`: errors name document ids instead
+  of indexes. Without it the messages are unchanged.
+- Public `fp32_matmul_reduced()`: whether torch may run FP32 GPU products in reduced precision;
+  it does not import torch. `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` now counts as reduced precision,
+  also for emeans-core's own exact paths.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in
