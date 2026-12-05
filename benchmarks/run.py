@@ -37,7 +37,7 @@ import harness
 from emeans_core import _backend, dedup
 from emeans_core.env import collect_env
 
-WORKLOADS = ("dedup-synth", "backend", "init")
+WORKLOADS = ("dedup-synth", "backend", "init", "selection")
 DEDUP_DEFAULTS = {
     name: p.default
     for name, p in inspect.signature(dedup).parameters.items()
@@ -321,6 +321,116 @@ def run_backend(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
                 _backend.SINGLE_THREAD_MAX_WORK = saved
 
 
+_SELECT_SCRIPT = """
+import sys, time
+import torch
+torch.zeros(1, device="cuda"); torch.cuda.synchronize()  # GPU start-up, paid by any GPU fit
+from emeans_core import _backend, _select
+_backend.gpu_engine()  # engine import, paid by any GPU fit
+n, k = int(sys.argv[1]), int(sys.argv[2])
+t0 = time.perf_counter()
+_select.detect_environment()
+t1 = time.perf_counter()
+chosen = _select.select_backend(device="cuda", n=n, k=k)
+t2 = time.perf_counter()
+_select.select_backend(device="cuda", n=n, k=k)
+t3 = time.perf_counter()
+print(chosen.name, (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3)
+"""
+
+
+def _cold_pair(device: str, n: int, k: int, src: str | None) -> tuple[float, float, str]:
+    import os
+    import subprocess
+
+    env = dict(os.environ)
+    if src is not None:  # another emeans_core source tree, same interpreter and packages
+        env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+    script = _COLD_SCRIPT + "import emeans_core; print(emeans_core.__version__)\n"
+    out = subprocess.run(
+        [sys.executable, "-c", script, device, str(n), str(k)], capture_output=True, text=True, check=True, env=env
+    ).stdout.split()
+    return float(out[-3]), float(out[-2]), out[-1]
+
+
+def run_selection(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
+    """What 0.2.0's GPU selection adds (GPU only): the first and second fit in a fresh process,
+    alternating with an older emeans_core tree (``--baseline-src``) in the same environment; the
+    rung probe alone, after GPU start-up and the engine import; and the GPU memory check alone."""
+    import statistics
+    import subprocess
+
+    if args.device != "cuda":
+        print("[selection] skipped: needs --device cuda", flush=True)
+        return
+    n, k, runs = 1000, 32, 9
+    params = {"n": n, "d": 384, "k": k, "device": "cuda", "precision": "fp32", "runs": runs}
+    params["note"] = "fresh interpreter per run, alternating trees; Triton kernel cache as left by earlier runs"
+    try:
+        trees = {"current": None} | ({"baseline": str(args.baseline_src)} if args.baseline_src else {})
+        got: dict[str, dict[str, list[float]]] = {name: {"first": [], "second": []} for name in trees}
+        versions: dict[str, str] = {}
+        for _ in range(runs):
+            for name, src in trees.items():
+                first, second, version = _cold_pair("cuda", n, k, src)
+                got[name]["first"].append(first)
+                got[name]["second"].append(second)
+                versions[name] = version
+        quality: dict[str, Any] = {"versions": versions}
+        for name, values in got.items():
+            quality[f"{name}_first_fit_ms_median"] = statistics.median(values["first"])
+            quality[f"{name}_second_fit_ms_median"] = statistics.median(values["second"])
+            quality[f"{name}_first_fit_ms"] = values["first"]
+        _record(args, manifest, "selection-cold", params=params, quality=quality, status="ok")
+    except Exception as error:
+        _record(args, manifest, "selection-cold", params=params, status="error", error=_err(error))
+
+    params = {"n": n, "k": k, "device": "cuda", "runs": runs, "note": "fresh interpreter per run; after GPU start-up"}
+    try:
+        rows = []
+        for _ in range(runs):
+            out = subprocess.run(
+                [sys.executable, "-c", _SELECT_SCRIPT, str(n), str(k)], capture_output=True, text=True, check=True
+            ).stdout.split()
+            rows.append((out[-4], float(out[-3]), float(out[-2]), float(out[-1])))
+        quality = {
+            "rung": rows[-1][0],
+            "detect_ms_median": statistics.median(r[1] for r in rows),
+            "first_select_ms_median": statistics.median(r[2] for r in rows),
+            "second_select_ms_median": statistics.median(r[3] for r in rows),
+            "first_select_ms": [r[2] for r in rows],
+        }
+        _record(args, manifest, "selection-probe", params=params, quality=quality, status="ok")
+    except Exception as error:
+        _record(args, manifest, "selection-probe", params=params, status="error", error=_err(error))
+
+    torch = _backend._torch()
+    module = _backend.gpu_engine()
+    for n_rows, d, k_check in ((100_000, 384, 316), (1_000_000, 1024, 1000)):
+        params = {"n": n_rows, "d": d, "k": k_check, "device": "cuda", "note": "warm process; check only"}
+        try:
+            em = module.QuantizedEmeans(d, k_check, spherical=True, quantizer=None, unused_threshold=0.1)
+            estimate, measured = harness.measure(
+                lambda em=em, n_rows=n_rows, k_check=k_check: _backend._memory_check(
+                    module, torch, em, n=n_rows, k=k_check, precision="fp32", budget=(1.0, False), mpc=None
+                ),
+                device="cuda",
+                warmup=3,
+                repeats=max(args.repeats, 21),
+            )
+            _record(
+                args,
+                manifest,
+                "selection-memory",
+                params=params,
+                quality={"estimate_bytes": estimate},
+                status="ok",
+                **measured,
+            )
+        except Exception as error:
+            _record(args, manifest, "selection-memory", params=params, status="error", error=_err(error))
+
+
 def run_init(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
     """Partition quality of the ``init="auto"`` / ``nepochs=None`` defaults on retrieval-sized
     inputs (k-means++ seeding, 20 epochs) against e-means' own sampled seeding and 5 epochs, and
@@ -398,6 +508,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--exact-baseline", action="store_true", help="dedup-synth: also run the exact leader rule (slow on a CPU)"
     )
+    parser.add_argument(
+        "--baseline-src", type=Path, default=None, help="selection: an older emeans_core src/ tree to alternate with"
+    )
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
@@ -418,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         "dedup-synth": run_dedup_synth,
         "backend": run_backend,
         "init": run_init,
+        "selection": run_selection,
     }
     failed = 0
     for workload in workloads:

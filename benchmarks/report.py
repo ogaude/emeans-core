@@ -420,6 +420,57 @@ def init_quality(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+def selection(records: list[dict[str, Any]]) -> list[str]:
+    """What GPU selection (0.2.0) adds to a GPU run: the rung probe and the memory check."""
+    ok = [r for r in records if str(r.get("workload", "")).startswith("selection-") and r.get("status") == "ok"]
+    out = ["## GPU selection: first-fit cost (0.2.0)", ""]
+    if not ok:
+        return [*out, "- no results yet"]
+    out += [*_platforms(ok), ""]
+    cold = [r for r in ok if r["workload"] == "selection-cold"]
+    if cold:
+        record = cold[-1]
+        q, p = record["quality"], record["params"]
+        versions = q.get("versions", {})
+        out += [
+            f"First and second GPU fit in a fresh process (n={p['n']:,}, d={p['d']}, k={p['k']}, fp32; median of "
+            f"{p['runs']} processes, the two source trees alternating in the same environment):",
+            "",
+            "| emeans-core | first fit | second fit |",
+            "|---|---|---|",
+        ]
+        for name in ("baseline", "current"):
+            if f"{name}_first_fit_ms_median" in q:
+                out.append(
+                    f"| {versions.get(name, name)} | {q[f'{name}_first_fit_ms_median']:.0f} ms | "
+                    f"{q[f'{name}_second_fit_ms_median']:.1f} ms |"
+                )
+        out.append("")
+    probe = [r for r in ok if r["workload"] == "selection-probe"]
+    if probe:
+        q, p = probe[-1]["quality"], probe[-1]["params"]
+        out += [
+            f"`select_backend` alone in a fresh process, after GPU start-up and the engine import (median of "
+            f"{p['runs']} processes): environment detection {q['detect_ms_median']:.1f} ms, first call (probe "
+            f"of rung `{q['rung']}`) {q['first_select_ms_median']:.0f} ms, second call (cached) "
+            f"{q['second_select_ms_median']:.2f} ms.",
+            "",
+        ]
+    memory = [r for r in ok if r["workload"] == "selection-memory"]
+    if memory:
+        out += ["GPU memory check alone (estimate and free-memory query), warm process:", ""]
+        out += ["| n | d | k | estimate | check time |", "|---|---|---|---|---|"]
+        for record in memory:
+            if _latest(memory, n=record["params"]["n"]) is not record:
+                continue
+            p, q = record["params"], record["quality"]
+            out.append(
+                f"| {p['n']:,} | {p['d']} | {p['k']} | {q['estimate_bytes'] / 2**30:.2f} GiB | "
+                f"{record['timing']['end_to_end_ms']['median'] * 1000:.0f} µs |"
+            )
+    return out
+
+
 def render(records: list[dict[str, Any]]) -> str:
     files = sorted({r["_file"] for r in records})
     lines = [
@@ -432,7 +483,7 @@ def render(records: list[dict[str, Any]]) -> str:
         PROVENANCE,
         METHODOLOGY,
     ]
-    for section in (dedup_synth, dedup_tradeoff, backend, init_quality):
+    for section in (dedup_synth, dedup_tradeoff, backend, selection, init_quality):
         lines += [*section(records), ""]
     lines += [
         "## Reproduce",
@@ -442,6 +493,8 @@ def render(records: list[dict[str, Any]]) -> str:
         "python benchmarks/run.py --alias <your-host-alias> --device cpu all",
         "# on a GPU machine (ROCm or CUDA torch installed):",
         "python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend",
+        "git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree",
+        "python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection",
         "python benchmarks/report.py",
         "```",
         "",

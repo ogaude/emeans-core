@@ -157,6 +157,10 @@ CPU fits, d=384: single-threaded (the default when `n * k * d <= 2e8`) against O
 | 10,000 | 100 | 3.8e+08 | 779.1 ms | 762.3 ms | 760.2 ms | 819.9 ms |
 | 20,000 | 141 | 1.1e+09 | 1.33 s | 1.37 s | 1.61 s | 1.58 s |
 
+## GPU selection: first-fit cost (0.2.0)
+
+- no results yet
+
 ## Small-input defaults: seeding and epochs
 
 Partition quality of the small-input defaults (`init="auto"`: k-means++, `nepochs=None`: 20 epochs, used when `n * k <= 1e7`), measured here for `n * k` up to 3.3e4. Noisy clusters of equal size around random unit centres (d=384, per-dimension noise `spread`, normalised), `_backend.fit` on the CPU, FP32, spherical, 30 data and fit seeds per case. Inertia is the mean `1 - cosine` to the assigned centroid (lower is better; the change is the mean per-seed change against the default); ARI is against the true clusters; *worse* counts the seeds where the setting's inertia is higher than the default's.
@@ -221,5 +225,7 @@ uv sync --group bench --inexact  # keeps a GPU torch build installed
 python benchmarks/run.py --alias <your-host-alias> --device cpu all
 # on a GPU machine (ROCm or CUDA torch installed):
 python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend
+git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree
+python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection
 python benchmarks/report.py
 ```
