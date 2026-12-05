@@ -43,8 +43,16 @@ emeans-rocm are detected when the backend first runs; `import emeans_core` impor
 faiss.
 
 **Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream
-faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**. GPU
-tests skip themselves when torch sees no GPU.
+faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**.
+Intel GPUs (torch's `"xpu"` device) are not supported: neither GPU engine runs on them, so they get
+the CPU. GPU tests skip themselves when torch sees no GPU.
+
+**Choosing the device**: `device="gpu"` asks for any GPU torch sees, `device="rocm"` for an AMD GPU
+only (another GPU counts as none), `device="cpu"` for the CPU and `device="auto"` (the default) lets
+the size decide. `device="cuda"` is torch's name, which torch's ROCm builds also give AMD GPUs: in
+0.2 it still means any GPU, but on an AMD GPU it warns once (`FutureWarning`); from 0.3 it will mean
+an NVIDIA GPU only, so AMD users should move to `"gpu"` or `"rocm"`. Every name is listed in
+[API.md](https://github.com/ogaude/emeans-core/blob/main/API.md#device-names).
 
 ### Dependency versions
 
@@ -201,7 +209,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
   in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
   Three alternatives to that default: `exact=True` compares every pair whatever the size (`n²`
-  similarities, in blocks, on the GPU with `device="cuda"`, a GPU `backend`, or `device="auto"`
+  similarities, in blocks, on the GPU with a GPU `device`, a GPU `backend`, or `device="auto"`
   when torch sees a GPU and `n² >= gpu_threshold`); `cluster_size` asks for clusters of about that
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
   blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
@@ -274,15 +282,15 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   cost (torch import, GPU initialisation and GPU selection, about 1.8 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
-  `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
+  A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is usable when
   e-means runs; `dedup`'s small-input exact path (no clustering) runs on the CPU whatever `device` is
   (`exact=True` follows `device`). The
   active backend is logged once on the `emeans_core` logger.
 - `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
-  the GPU run raising, or, with `device="cuda"`, no usable GPU. The default (`None`) keeps the
-  behaviour of 0.1: yes for `device="auto"` (with a warning when the GPU run failed), no for
-  `device="cuda"` (the error propagates). `cpu_fallback=False` makes a failing GPU run raise under
-  `"auto"`; `cpu_fallback=True` lets `"cuda"` fall back. Under `"auto"`, a run without a usable
+  the GPU run raising, or, with a GPU `device`, no usable GPU of that kind. The default (`None`)
+  keeps the behaviour of 0.1: yes for `device="auto"` (with a warning when the GPU run failed), no
+  for a GPU `device` (the error propagates). `cpu_fallback=False` makes a failing GPU run raise
+  under `"auto"`; `cpu_fallback=True` lets a GPU `device` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
 - In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
@@ -301,7 +309,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
   `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and
-  `nearest_centroids(device="cuda")` then take candidates from the product and rank them again with
+  `nearest_centroids(device="gpu")` then take candidates from the product and rank them again with
   exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU. `"bf16-centered"` trains on a BF16 cast of the rows minus
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
   a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
@@ -325,7 +333,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   0.92x) in the BENCHMARKS.md backend table (torch and
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
-  GPU: with `device="cuda"`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
+  GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
   installed; for `dedup(exact=True)` the work is `n²`, so from about 1,000 rows at the default
   threshold, and `n × k` for a given `blocking=`), and in `backend_info()` and `collect_env()`
   unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
@@ -374,7 +382,7 @@ and optionally `engine` and `applies(env)`); with `device="auto"`, an `applies` 
 raises counts as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
 the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
 missing device permissions, a broken torch install) is detected without importing torch where
-possible, logged once, and given in `fallback_reason`, in the `device="cuda"` error and in
+possible, logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
 `backend_info()["gpu_problem"]`.
 
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`

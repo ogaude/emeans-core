@@ -188,7 +188,7 @@ def dedup(
     reference: ReferenceVectors | None = None,
     external: ExternalMatches | None = None,
     normalize: bool = True,
-    device: Literal["auto", "cpu", "cuda"] = "auto",
+    device: Literal["auto", "cpu", "gpu", "cuda", "rocm"] = "auto",
     precision: Literal["fp32", "bf16", "fp16", "bf16-centered"] = "fp32",
     nepochs: float | None = None,
     init: Literal["auto", "k-means++", "sample"] = "auto",
@@ -231,7 +231,9 @@ def dedup(
         reference: Already-indexed vectors to check against (incremental ingestion).
         external: Rows already matched outside the batch (see ``match_external``); dropped first.
         normalize: L2-normalise before clustering. Duplicate scores always use normalised FP32 copies.
-        device: Where e-means trains: ``"cpu"``, ``"cuda"`` (any torch GPU, ROCm included) or ``"auto"``.
+        device: Where e-means trains: ``"cpu"``, ``"auto"``, or a GPU: ``"gpu"`` (any GPU torch sees),
+            ``"rocm"`` (an AMD GPU) or ``"cuda"`` (any GPU in 0.2; deprecated on an AMD GPU, where it
+            warns once, and NVIDIA only from 0.3).
         precision: Training precision on a GPU (CPU is always FP32). Duplicate decisions are always FP32.
         nepochs: e-means passes over the data; ``None``: 20 when ``n * k <= 1e7``, else 5.
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
@@ -242,8 +244,8 @@ def dedup(
         block_size: Rows compared per matrix product; bounds peak memory, not results.
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
-            ``blocking=``, whether ``device="cuda"`` may run the check on the CPU when no GPU is
-            visible. A GPU duplicate check that fails once started is always redone on the CPU
+            ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
+            kind is usable. A GPU duplicate check that fails once started is always redone on the CPU
             (same FP32 answer, as in 0.1), reported in ``info["check_fallback_reason"]``.
             Fallbacks are reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
@@ -256,7 +258,7 @@ def dedup(
             ``keep="first"``, the lowest index: emeans-dify's rule). Which rows drop never changes.
         ids: One id per row; errors then name ids instead of row indexes.
         exact: Compare every pair, whatever the size (no clustering; ``n * n`` similarities, in
-            blocks). The check runs on the GPU with ``device="cuda"``, a GPU ``backend``, or
+            blocks). The check runs on the GPU with a GPU ``device``, a GPU ``backend``, or
             ``device="auto"`` when torch sees a GPU and ``n * n >= gpu_threshold``.
         cluster_size: Target rows per blocking cluster: ``num_clusters = round(n / cluster_size)``
             (at least 1). Not with ``num_clusters``.
@@ -544,20 +546,21 @@ def _by_type(
 
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
     """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
-    device (exact or given blocking). A missing GPU with ``device="cuda"`` raises, as in ``fit``,
+    device (exact or given blocking). A GPU ``device`` without a usable GPU of that kind raises, as in ``fit``,
     unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why)."""
     if s.backend is not None:
         info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
-    elif s.device == "cuda":
-        if _backend.gpu_usable():
+    elif s.device in _backend.GPU_DEVICES:
+        problem = _backend.gpu_problem(s.device)
+        if problem is None:
             info["check_device"] = "gpu"
             return
-        msg = _backend.no_gpu_message()
-        if not s.cpu_fallback:  # None means False with device="cuda", as in fit
+        msg = problem
+        if not s.cpu_fallback:  # None means False with a GPU device, as in fit
             raise RuntimeError(msg)
         _backend.warn_once("dedup-no-gpu", "%s; the duplicate check runs on the CPU", msg)
         info["check_device"] = "cpu"
-        info["check_fallback_reason"] = msg.removeprefix("device='cuda' was requested but ")
+        info["check_fallback_reason"] = msg.split(" was requested but ", 1)[-1]
     elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:

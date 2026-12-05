@@ -105,10 +105,10 @@ def test_bf16_centered_on_the_cpu_runs_fp32_with_a_warning(caplog: pytest.LogCap
 
 def test_fp16_nearest_needs_the_gpu_and_inner_product() -> None:
     x = blobs(3, 10)
-    with pytest.raises(ValueError, match="needs device='cuda'"):
+    with pytest.raises(ValueError, match="needs a GPU device"):
         nearest_centroids(x, x[:3], 2, precision="fp16")
-    with pytest.raises(ValueError, match="needs device='cuda'"):
-        nearest_centroids(x, x[:3], 2, device="cuda", metric="l2", precision="fp16")
+    with pytest.raises(ValueError, match="needs a GPU device"):
+        nearest_centroids(x, x[:3], 2, device="gpu", metric="l2", precision="fp16")
     with pytest.raises(ValueError, match="precision must be"):
         nearest_centroids(x, x[:3], 2, precision="bf16")  # type: ignore[arg-type]
 
@@ -118,14 +118,14 @@ def test_fp16_nearest_needs_the_gpu_and_inner_product() -> None:
 
 @pytest.mark.gpu
 def test_real_precision_answers() -> None:
-    choice = select_backend(device="cuda", n=10, k=2)
+    choice = select_backend(device="gpu", n=10, k=2)
     static = choice.supported_precisions()
     assert static[0] == "fp32"
     probed = choice.supported_precisions(probe=True)
     assert set(probed) <= set(static)
     if choice.name == "rocm-triton":
         assert static == ("fp32", "bf16", "fp16", "bf16-centered")
-    native = select_backend(device="cuda", n=10, k=2, rungs=[r for r in default_rungs() if r.name == "native"])
+    native = select_backend(device="gpu", n=10, k=2, rungs=[r for r in default_rungs() if r.name == "native"])
     assert native.supported_precisions() == ("fp32",)
 
 
@@ -142,12 +142,12 @@ def _tight_cone(n: int, d: int, k: int, seed: int) -> np.ndarray:
 
 @pytest.mark.gpu
 def test_real_bf16_centered_trains_and_tracks_fp32() -> None:
-    choice = select_backend(device="cuda", n=10, k=2)
+    choice = select_backend(device="gpu", n=10, k=2)
     if "bf16-centered" not in choice.supported_precisions():
         pytest.skip("bf16-centered not supported on this GPU backend")
     x = _tight_cone(8000, 64, 16, seed=0)
-    fp32 = fit(x, 16, spherical=True, device="cuda", seed=3)
-    centered = fit(x, 16, spherical=True, device="cuda", seed=3, precision="bf16-centered")
+    fp32 = fit(x, 16, spherical=True, device="gpu", seed=3)
+    centered = fit(x, 16, spherical=True, device="gpu", seed=3, precision="bf16-centered")
     assert centered.precision == "bf16-centered"
     assert centered.info["memory_estimate_bytes"] is None  # the estimate does not cover quantizers
     assert adjusted_rand_score(fp32.labels, centered.labels) >= 0.9
@@ -159,7 +159,7 @@ def test_real_stock_engine_refuses_spherical_centred_casts(caplog: pytest.LogCap
     env = _select.detect_environment()
     if not stock[0].applies(env):  # type: ignore[attr-defined]
         pytest.skip("native-stock does not apply here")
-    choice = select_backend(device="cuda", n=10, k=2, rungs=stock)
+    choice = select_backend(device="gpu", n=10, k=2, rungs=stock)
     with caplog.at_level(logging.WARNING, logger="emeans_core"):
         out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, backend=choice, precision="bf16-centered")
     assert out.precision == "fp32"
@@ -175,15 +175,15 @@ def test_real_fp16_nearest_matches_fp32_away_from_ties(m: int) -> None:
     c = rng.standard_normal((300, 64)).astype(np.float32)
     c /= np.linalg.norm(c, axis=1, keepdims=True)
     exact = nearest_centroids(x, c, m)
-    half = nearest_centroids(x, c, m, device="cuda", precision="fp16")
+    half = nearest_centroids(x, c, m, device="gpu", precision="fp16")
     assert half.shape == exact.shape
     sims = np.sort(x @ c.T, axis=1)[:, ::-1]
     clear = sims[:, 0] - sims[:, 1] > 1e-2  # nearest centroid not a near-tie at float16 resolution
     assert np.array_equal(half[clear, 0], exact[clear, 0])
     assert (half[:, 0] == exact[:, 0]).mean() > 0.99
     rows = list(x[:500])  # a list of rows works like the same rows as a matrix, as on the other paths
-    as_matrix = nearest_centroids(x[:500], c, m, device="cuda", precision="fp16")
-    from_list = nearest_centroids(rows, c, m, device="cuda", precision="fp16")
+    as_matrix = nearest_centroids(x[:500], c, m, device="gpu", precision="fp16")
+    from_list = nearest_centroids(rows, c, m, device="gpu", precision="fp16")
     # Same centroids per row where the m-th and next are clearly apart: float16 ties come out in
     # any order, even between two identical calls.
     apart = sims[:500, m - 1] - sims[:500, m] > 1e-2

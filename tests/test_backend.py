@@ -82,7 +82,7 @@ def test_thread_safe_concurrent_fits() -> None:
 def test_cuda_without_gpu_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_backend, "gpu_available", lambda: False)
     with pytest.raises(RuntimeError, match="no GPU"):
-        _backend.fit(blobs(2, 3), 2, spherical=True, seed=0, device="cuda")
+        _backend.fit(blobs(2, 3), 2, spherical=True, seed=0, device="gpu")
 
 
 def test_auto_uses_cpu_below_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,7 +114,7 @@ def test_auto_falls_back_to_cpu_when_gpu_fit_fails(
     assert out.backend == "cpu"
     assert "falling back to the CPU backend" in caplog.text
     with pytest.raises(RuntimeError, match="HIP error"):
-        _backend.fit(blobs(2, 3), 2, spherical=True, seed=0, device="cuda")
+        _backend.fit(blobs(2, 3), 2, spherical=True, seed=0, device="gpu")
 
 
 def test_emeans_rocm_version_range(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,7 +139,7 @@ def test_gpu_matches_cpu_within_tolerance(precision: str) -> None:
         pytest.skip("no GPU visible to torch")
     x = blobs(16, 200, dim=64, spread=0.2, seed=0)
     cpu = _backend.fit(x, 16, spherical=True, seed=1, device="cpu")
-    gpu = _backend.fit(x, 16, spherical=True, seed=1, device="cuda", precision=precision)
+    gpu = _backend.fit(x, 16, spherical=True, seed=1, device="gpu", precision=precision)
     assert gpu.backend == "gpu"
     assert adjusted_rand_score(cpu.labels, gpu.labels) >= 0.9
 
@@ -149,7 +149,7 @@ def test_gpu_deterministic_mode_repeats() -> None:
     if not _backend.gpu_available():
         pytest.skip("no GPU visible to torch")
     x = blobs(32, 500, dim=128, spread=0.3, seed=1)
-    runs = [_backend.fit(x, 32, spherical=True, seed=5, device="cuda", deterministic=True) for _ in range(2)]
+    runs = [_backend.fit(x, 32, spherical=True, seed=5, device="gpu", deterministic=True) for _ in range(2)]
     assert np.array_equal(runs[0].labels, runs[1].labels)
 
 

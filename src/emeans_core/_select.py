@@ -12,6 +12,7 @@ import importlib
 import os
 import sys
 import threading
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -154,7 +155,7 @@ class GpuRung(Protocol):
     def usable(self, env: EnvInfo) -> str | None:
         """``None`` when the rung can run in ``env``, otherwise the reason it cannot. Raising (here or
         in an optional ``applies``) counts as a reason with ``device="auto"`` (the next rung is
-        tried) and propagates with ``"cuda"``."""
+        tried) and propagates with a GPU device."""
         ...
 
 
@@ -260,6 +261,27 @@ def no_gpu_detail(env: EnvInfo) -> str:
     if not env.torch_importable and not _backend._find_spec("torch"):
         return "PyTorch is not installed"
     return "no GPU visible to PyTorch"
+
+
+def vendor_problem(device: str, env: EnvInfo) -> str | None:
+    """For a GPU ``device`` and an ``env`` with a usable GPU: ``None`` when the GPU is of the kind
+    asked for, otherwise why not. ``"cuda"`` on an AMD GPU is still accepted, with a one-time
+    ``FutureWarning`` (from 0.3 it asks for an NVIDIA GPU)."""
+    if device == "rocm" and not env.is_rocm:
+        return f"the GPU ({env.device_name or 'unknown'}) is not an AMD GPU under ROCm; use device='gpu' for any GPU"
+    if device == "cuda" and env.is_rocm and _backend.first_time("deprecated:cuda-on-rocm"):
+        warnings.warn(_backend.CUDA_ON_ROCM_WARNING, FutureWarning, stacklevel=4)
+    return None
+
+
+def cpu_for_vendor(device: str) -> Backend | None:
+    """The CPU backend, with its fallback reason, when a GPU is usable but not of the kind ``device``
+    asks for (``"rocm"`` on an NVIDIA GPU); otherwise ``None``."""
+    env = detect_environment()
+    problem = vendor_problem(device, env) if env.gpu_available else None
+    if problem is None:
+        return None
+    return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"device={device!r}: {problem}; used the CPU")
 
 
 def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInfo:
@@ -540,12 +562,15 @@ def select_backend(
     """Pick the backend for a run of ``n`` rows into ``k`` clusters.
 
     ``device="cpu"`` gives the CPU. ``"auto"`` considers a GPU only when ``n * k >= gpu_threshold``;
-    ``"cuda"`` always does. A GPU is chosen through the first usable rung of ``rungs`` (default:
+    a GPU device always does: ``"gpu"`` (any GPU torch sees), ``"rocm"`` (an AMD GPU only) or
+    ``"cuda"`` (any GPU in 0.2; deprecated on an AMD GPU, NVIDIA only from 0.3). A GPU is chosen
+    through the first usable rung of ``rungs`` (default:
     ``default_rungs()``), each checked by a small probe fit cached per process. With ``"auto"``, no
     usable GPU gives the CPU with ``fallback_code`` and ``fallback_reason`` (``"no_gpu"``: no GPU
     visible to torch; ``"no_gpu_backend"``: a GPU is visible but no rung is usable), and a GPU
     out-of-memory error during a probe, or any error raised by a rung's ``applies`` or ``usable``, counts as that
-    rung failing (out of memory is not cached). With ``"cuda"``, both raise ``RuntimeError`` (errors
+    rung failing (out of memory is not cached). With a GPU device, both raise ``RuntimeError``, as does
+    a GPU of another kind than ``"rocm"`` asks for (errors
     from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
     warnings, for a caller that already logged them in the same run.
     """
@@ -553,10 +578,16 @@ def select_backend(
     if device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold):
         return CPU
     env = detect_environment()
+    gpu = device in _backend.GPU_DEVICES
+    if gpu and env.gpu_available:
+        problem = vendor_problem(device, env)
+        if problem is not None:
+            msg = f"device={device!r} was requested but {problem}"
+            raise RuntimeError(msg)
     if not env.gpu_available:
         detail = no_gpu_detail(env)
-        if device == "cuda":
-            msg = f"device='cuda' was requested but no GPU is visible to torch: {detail}"
+        if gpu:
+            msg = f"device={device!r} was requested but no GPU is visible to torch: {detail}"
             raise RuntimeError(msg)
         if warn and env.mismatch_reason is not None:
             _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
@@ -583,8 +614,8 @@ def select_backend(
         reasons.append(f"{rung.name}: {reason}")
         failed[rung.name] = reason
     detail = "; ".join(reasons) or "no GPU rung given"
-    if device == "cuda":
-        msg = f"device='cuda' was requested but no GPU backend is usable: {detail}"
+    if gpu:
+        msg = f"device={device!r} was requested but no GPU backend is usable: {detail}"
         raise RuntimeError(msg)
     text = f"no GPU backend usable: {detail}"
     if warn:
