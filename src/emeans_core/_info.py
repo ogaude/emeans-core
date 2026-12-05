@@ -48,13 +48,12 @@ def nearest_centroids(
     if len(centroids) == 0:
         msg = "centroids must not be empty"
         raise ValueError(msg)
-    _backend.check_rows(x, len(centroids[0]), what="x")
     if gpu and metric == "ip":
         problem = _backend.gpu_problem(device)
         if problem is not None:
             raise RuntimeError(problem)
     return _backend.nearest_centroids(
-        x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision
+        x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision, check=True
     )
 
 

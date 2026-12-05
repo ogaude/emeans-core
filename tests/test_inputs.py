@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -66,3 +68,24 @@ def test_cache_returns_copies() -> None:
     assert got is not None
     got[0] = 99.0
     assert cache.get_many(["a"])[0] == [1.0, 2.0]
+
+
+def test_shape_errors_name_the_shape() -> None:
+    x = prepare(blobs(4, 25), True)
+    with pytest.raises(ValueError, match=r"got shape \(3,\)"):
+        nearest_centroids(np.array([1.0, 0.0, 0.0]), x[:4])
+    with pytest.raises(ValueError, match=r"got shape \(\d+,\)"):
+        make_assigner(x[:4], spherical=True).assign(x[0])
+
+
+def test_values_beyond_float32_raise_value_error_without_warning() -> None:
+    x = prepare(blobs(4, 25), True).astype(np.float64)
+    x[5, 0] = 1e39  # finite in float64, inf in float32
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match=r"\[5\]"):
+            nearest_centroids(x, x[:4])
+        with pytest.raises(ValueError, match=r"\[5\]"):
+            make_assigner(x[:4].astype(np.float32), spherical=True).assign(x)
+        with pytest.raises(ValueError, match=r"\[5\]"):
+            fit(x, 4, spherical=True)

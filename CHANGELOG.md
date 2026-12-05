@@ -63,7 +63,7 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - README: a "Dependency versions" section on why `numpy<3` and `faiss-cpu<2` are capped.
 - `API.md`: the API reference (every public name, signature, parameter, result field, `info` key
   and error), checked against the code by `tests/test_api_doc.py`. The README keeps the guide and
-  links to it; its API and run report tables moved there.
+  links to it; its API and run report tables moved there. It ships in the source distribution.
 - `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
   scores and int64 labels.
@@ -119,25 +119,25 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `BlockSimilarities`. `"cuda"` keeps torch's meaning in 0.2 (any GPU, since torch's ROCm builds
   call an AMD GPU `"cuda"`), with one `FutureWarning` per process on an AMD GPU; from 0.3 it will
   mean an NVIDIA GPU only. Integrations passing `"cuda"` should move to `"gpu"`. Error messages
-  now name the device asked for (`device='gpu' was requested but ...`).
+  now name the device asked for (`device='gpu' was requested but ...`). The warning is attributed
+  to the caller's code; under `-W error` every such call raises.
 
 ### Fixed
 
 - `match_external` rejects candidate vectors with NaN or infinite values (`ValueError`): a NaN
   candidate won the comparison and hid a real match, so a duplicate was kept.
-- `fit`, `nearest_centroids` and `make_assigner(...).assign` reject NaN or infinite values, and
-  rows whose dimension differs from the centroids, with a `ValueError` naming the first rows. `fit`
-  failed with an unrelated engine error, and the other two returned label -1, which picks the last
-  centroid when used as an index. The check streams through the rows (about 0.1 s for 1,000,000 x
-  384 and 0.33 s for 1,000,000 x 1024 on the benchmark machine); `dedup` does not repeat it.
+- `fit` and `nearest_centroids` reject NaN or infinite values, and `nearest_centroids` rows whose
+  dimension differs from the centroids, with a `ValueError` naming the first rows (the new
+  `make_assigner(...).assign` checks the same way). In 0.1.1, `fit` failed with an unrelated engine
+  error, and `nearest_centroids` returned label -1 for such rows (which picks the last centroid
+  when used as an index) or an `AssertionError` for a wrong dimension. The check streams through
+  the rows, converting them once (about 0.1 s for 1,000,000 x 384 and 0.35 s for 1,000,000 x 1024
+  on the benchmark machine, not recorded in BENCHMARKS.md); `dedup` does not repeat it.
 - `dedup` on a small input (compared without clustering) with a GPU `device` now checks that GPU
   like every other path: without a usable GPU of that kind it raises unless `cpu_fallback=True`
   (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
 - `dedup(external=...)` of the wrong type raises `ValueError` instead of `AttributeError`.
 - `EmbeddingCache.get_many` returns copies: editing a returned vector changed the cache.
-- The `device="cuda"` deprecation warning points at the caller's code, and under `-W error` it
-  raises on every call rather than once.
-- The source distribution includes `API.md`, which `tests/test_api_doc.py` reads.
 
 ## [0.1.1] - 2026-12-05
 

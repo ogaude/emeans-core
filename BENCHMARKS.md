@@ -11,7 +11,7 @@ timings from a CPU-only run (torch not installed), GPU timings from a GPU run, s
 imported before faiss in a CPU-only figure. The earlier records stay in `benchmarks/results/`:
 emeans-langchain's runs at commits `6aa2086` (dedup and backend) and `f06b40c` (seeding
 defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backend runs of
-emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent either way; the
+emeans-core 0.1.0. Between those and 0.2.0, figures moved by a few percent either way; the
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
 The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory:

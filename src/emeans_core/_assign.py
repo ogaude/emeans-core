@@ -138,7 +138,8 @@ class _CpuAssigner:
         self._em.centroids = centroids
 
     def assign(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        x = np.ascontiguousarray(x, dtype=np.float32)
+        with np.errstate(over="ignore"):  # float64 beyond the float32 range: inf, reported below
+            x = np.ascontiguousarray(x, dtype=np.float32)
         _backend.check_rows(x, self._em.centroids.shape[1], what="x")
         with _backend.cpu_threads_for(float(x.size) * len(self._em.centroids)):
             score, labels = self._em.assign(x)
@@ -163,7 +164,8 @@ class _GpuAssigner:
         self._em.centroids = self._c
 
     def assign(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        x = np.ascontiguousarray(x, dtype=np.float32)
+        with np.errstate(over="ignore"):  # float64 beyond the float32 range: inf, reported below
+            x = np.ascontiguousarray(x, dtype=np.float32)
         _backend.check_rows(x, self._centroids.shape[1], what="x")
         scores = np.empty(len(x), dtype=np.float32)
         labels = np.empty(len(x), dtype=np.int64)

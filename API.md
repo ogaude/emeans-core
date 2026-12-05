@@ -103,7 +103,8 @@ when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `
 An input compared exactly only because it is small (at most `max_cluster_size` rows, without
 `exact=True`), or a single cluster of at most `max_cluster_size` rows, is compared on the CPU,
 faster at that size than starting a GPU. A GPU device is still checked for it: without a usable
-GPU of that kind it raises unless `cpu_fallback=True` (in 0.1 it was ignored). A single cluster
+GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
+reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`.
 

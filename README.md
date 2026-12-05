@@ -192,10 +192,12 @@ with the code). In short:
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions. 0.2 changes no result at
-default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Two
+default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Three
 things an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`;
-move to `"gpu"`, or test suites run with `-W error` fail), and `dedup` on a small input with a GPU
-`device` but no usable GPU of that kind now raises, as larger inputs always did.
+move to `"gpu"`, or test suites run with `-W error` fail); `dedup` on a small input with a GPU
+`device` but no usable GPU of that kind now raises, as larger inputs always did; and `fit` and
+`nearest_centroids` raise `ValueError` for NaN or infinite rows (`nearest_centroids` used to
+return label -1 for them).
 
 ## How the duplicate check works
 
@@ -299,7 +301,7 @@ move to `"gpu"`, or test suites run with `-W error` fail), and `dedup` on a smal
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
 - In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
-  the duplicate check when no clustering runs (`exact=True`, `blocking=`). A GPU duplicate check
+  the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input). A GPU duplicate check
   that fails once started (out of memory, a driver error) is always redone on the CPU, which
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
   why.

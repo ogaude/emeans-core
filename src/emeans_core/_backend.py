@@ -460,22 +460,32 @@ def resolve_init(init: str, n: int, k: int) -> str:
     return init
 
 
+def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.ndarray:
+    """``rows`` as a contiguous float32 matrix, or ``ValueError`` unless they are 2-D, finite and of
+    dimension ``d`` (when given); errors name rows counted from ``offset``. Converting and checking
+    in one step keeps a sequence of rows from being converted twice."""
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        part = np.ascontiguousarray(rows, dtype=np.float32)
+    if part.ndim != 2 or (d is not None and part.shape[1] != d):
+        want = f" of dimension {d}" if d is not None else ""
+        got = f"rows of shape {part.shape[1:]}" if part.ndim == 2 else f"shape {part.shape}"
+        msg = f"{what} must be a 2-D matrix of rows{want}, got {got}"
+        raise ValueError(msg)
+    finite = np.isfinite(part).all(axis=1)
+    if not finite.all():
+        bad = (offset + np.flatnonzero(~finite)[:10]).tolist()
+        msg = f"{what} contains NaN or infinite values at row(s) {bad}"
+        raise ValueError(msg)
+    return part
+
+
 def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536) -> None:
     """Raise ``ValueError`` unless ``x`` is a 2-D set of finite rows (of dimension ``d`` when given).
 
-    Streams through ``x`` in row chunks, so a sequence of rows is not copied whole and a matrix
-    needs no full-size temporary. A NaN would otherwise rank first or crash the engine."""
+    Streams through ``x`` in row chunks, so a matrix needs no full-size temporary. A NaN would
+    otherwise rank first or crash the engine."""
     for begin in range(0, len(x), chunk):
-        part = np.asarray(x[begin : begin + chunk], dtype=np.float32)
-        if part.ndim != 2 or (d is not None and part.shape[1] != d):
-            want = f" of dimension {d}" if d is not None else ""
-            msg = f"{what} must be a 2-D matrix of rows{want}, got rows of shape {part.shape[1:]}"
-            raise ValueError(msg)
-        finite = np.isfinite(part).all(axis=1)
-        if not finite.all():
-            bad = (begin + np.flatnonzero(~finite)[:10]).tolist()
-            msg = f"{what} contains NaN or infinite values at row(s) {bad}"
-            raise ValueError(msg)
+        checked_rows(x[begin : begin + chunk], d, what=what, offset=begin)
 
 
 def check_device(device: str) -> None:
@@ -986,13 +996,15 @@ def nearest_centroids(
     chunk: int = 16384,
     metric: Literal["ip", "l2"] = "ip",
     precision: Literal["fp32", "fp16"] = "fp32",
+    check: bool = False,
 ) -> np.ndarray:
     """Return the ``m`` nearest centroids of every row, FP32: largest inner product (unit-norm rows)
     or, with ``metric="l2"``, smallest Euclidean distance. ``precision="fp16"`` (GPU, ``"ip"``
-    only) scores in float16, for blocking where near-ties may swap."""
+    only) scores in float16, for blocking where near-ties may swap. ``check``: reject rows that are
+    not finite or not of the centroids' dimension, while converting them (public calls)."""
     m = max(1, min(m, len(centroids)))
     if precision == "fp16":
-        return _nearest_centroids_fp16(x, centroids, m)
+        return _nearest_centroids_fp16(x, centroids, m, check=check)
     if backend == "gpu" and metric == "ip":
         from emeans_core import _assign
 
@@ -1002,7 +1014,10 @@ def nearest_centroids(
         reduced = fp32_matmul_reduced(torch)
         out = np.empty((len(x), m), dtype=np.int64)
         for begin in range(0, len(x), chunk):
-            part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
+            if check:
+                part = checked_rows(x[begin : begin + chunk], c_np.shape[1], what="x", offset=begin)
+            else:
+                part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
             rows = torch.from_numpy(part).to("cuda")
             if reduced:  # TF32 and the like: candidates from the product, ranked again in FP32
                 _, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
@@ -1011,9 +1026,14 @@ def nearest_centroids(
                 out[begin : begin + len(part)] = torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy()
         return out
     faiss = faiss_module()
+    c_np = np.ascontiguousarray(centroids, dtype=np.float32)
+    with np.errstate(over="ignore"):
+        x_np = np.ascontiguousarray(x, dtype=np.float32)
+    if check:  # on the converted matrix: a sequence of rows is converted once
+        check_rows(x_np, c_np.shape[1], what="x")
     _, idx = faiss.knn(
-        np.ascontiguousarray(x, dtype=np.float32),
-        np.ascontiguousarray(centroids, dtype=np.float32),
+        x_np,
+        c_np,
         m,
         metric=faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2,
     )
@@ -1027,7 +1047,7 @@ def _fp16_chunk_rows(d: int, k: int) -> int:
     return max(1024, int(1e9 // (2 * d + 2 * k)))
 
 
-def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
+def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int, *, check: bool = False) -> np.ndarray:
     """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
     ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. A chunk holds about 1 GB on the GPU:
     its float16 rows and float16 scores. ``x`` may be any sequence of rows."""
@@ -1036,7 +1056,11 @@ def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.
     out = np.empty((len(x), m), dtype=np.int64)
     step = _fp16_chunk_rows(c.shape[1], len(centroids))  # from the centroids: x may be a list of rows
     for begin in range(0, len(x), step):
-        rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + step], dtype=np.float32))
+        if check:
+            part = checked_rows(x[begin : begin + step], c.shape[1], what="x", offset=begin)
+        else:
+            part = np.ascontiguousarray(x[begin : begin + step], dtype=np.float32)
+        rows = torch.from_numpy(part)
         scores = rows.to("cuda", torch.float16) @ c.T
         if m <= 4:
             picked = torch.empty((scores.shape[0], m), dtype=torch.int64, device=scores.device)
