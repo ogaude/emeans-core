@@ -57,7 +57,7 @@ emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent eithe
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
 The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory,
-up to about 13.6 GiB) were slow in the first pass while the machine was short of free memory
+over 13 GiB) were slow in the first pass while the machine was short of free memory
 (10.0 s against 8.2 s at d=1024, training time unchanged; timing 0.1.1 and 0.2.0 alternately gave
 the same times for both). They were repeated with more free memory (the d=1024 case at commit
 `d5523da`, same code) and the tables show those runs; the slow records stay in the file.
@@ -293,8 +293,9 @@ def _torch_first_note(mid: list[float], large: list[float], cpu_runs: set[str]) 
         spread = max(max(large), 1 / min(large)) - 1
         low, high = math.floor(100 * min(mid)) / 100, math.ceil(100 * max(mid)) / 100
         text += (
-            f" In this table, CPU fits of 500 to 5,000 rows were {low:.2f} to {high:.2f}x slower "
-            f"in the GPU run, and from 10,000 rows on the two were within {math.ceil(100 * spread)}% either way."
+            f" In this table, CPU fits of 500 to 5,000 rows took {low:.2f} to {high:.2f} times as long "
+            f"in the GPU run as in the CPU-only run (bounds rounded outward), and from 10,000 rows on the two "
+            f"were within {math.ceil(100 * spread)}% either way."
         )
     text += (
         " A separate check (not recorded here) reproduced the slowdown with `import torch` alone, "
@@ -510,8 +511,10 @@ def selection(records: list[dict[str, Any]]) -> list[str]:
             if _latest(memory, n=record["params"]["n"]) is not record:
                 continue
             p, q = record["params"], record["quality"]
+            estimate = q.get("estimate_bytes")  # None: the engine has no memory_estimate (stock faiss)
+            shown = "-" if estimate is None else f"{estimate / 2**30:.2f} GiB"
             out.append(
-                f"| {p['n']:,} | {p['d']} | {p['k']} | {q['estimate_bytes'] / 2**30:.2f} GiB | "
+                f"| {p['n']:,} | {p['d']} | {p['k']} | {shown} | "
                 f"{record['timing']['end_to_end_ms']['median'] * 1000:.0f} µs |"
             )
     return out

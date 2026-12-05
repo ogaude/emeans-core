@@ -293,6 +293,15 @@ def test_types_apply_to_reference_vectors(grouping: str) -> None:
     for d in got.drops:
         if d.reference_id is not None:
             assert ref_types[ref_ids.index(d.reference_id)] == types[d.index]
+    as_arrays = dedup(
+        x,
+        threshold=0.75,
+        exact=True,
+        grouping=grouping,
+        types=np.asarray(types),
+        reference=ReferenceVectors(ref, ref_ids, types=np.asarray(ref_types)),
+    )
+    assert _drops(as_arrays) == _drops(got)  # numpy arrays of types work like lists
 
 
 def test_types_are_checked() -> None:
@@ -314,3 +323,46 @@ def test_real_types_on_the_gpu(grouping: str) -> None:
     cpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cpu")
     gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cuda")
     assert _drops(gpu) == _drops(cpu)
+
+
+def test_the_duplicate_check_follows_gpu_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """torch reports a GPU that could not start: selection says no GPU, so the check stays on the CPU."""
+    from emeans_core import _backend, _select
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    reason = "PyTorch could not initialise the GPU: RuntimeError: driver mismatch"
+    broken = _select.EnvInfo(
+        torch_importable=True, gpu_available=False, is_rocm=False, emeans_rocm=False, mismatch_reason=reason
+    )
+    monkeypatch.setattr(_select, "detect_environment", lambda: broken)
+    x = blobs(4, 30)
+    assert dedup(x, threshold=0.9, exact=True, gpu_threshold=0).info["check_device"] == "cpu"
+    with pytest.raises(RuntimeError, match="no usable GPU: PyTorch could not initialise the GPU"):
+        dedup(x, threshold=0.9, exact=True, device="cuda")
+    fallback = dedup(x, threshold=0.9, exact=True, device="cuda", cpu_fallback=True).info
+    assert fallback["check_fallback_reason"] == f"no usable GPU: {reason}"
+
+
+def test_empty_input_reports_the_always_present_keys() -> None:
+    info = dedup(np.zeros((0, 8), np.float32), grouping="components").info
+    assert info == {"check_device": "cpu", "grouping": "components", "neighbor_clusters": 0}
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_a_failed_gpu_check_reports_the_cpu(monkeypatch: pytest.MonkeyPatch, grouping: str) -> None:
+    """The GPU check fails (here: no torch to run it) and the CPU redoes it: check_device says so."""
+    from emeans_core import _backend, _select
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    ok = _select.EnvInfo(torch_importable=True, gpu_available=True, is_rocm=False, emeans_rocm=False)
+    monkeypatch.setattr(_select, "detect_environment", lambda: ok)
+
+    def broken() -> object:
+        raise RuntimeError("GPU lost")
+
+    monkeypatch.setattr(_backend, "_torch", broken)
+    x = blobs(4, 30)
+    report = dedup(x, threshold=0.9, exact=True, device="cuda", grouping=grouping)
+    assert report.info["check_device"] == "cpu"
+    assert "GPU lost" in report.info["check_fallback_reason"]
+    assert report.kept == dedup(x, threshold=0.9, exact=True, device="cpu", grouping=grouping).kept

@@ -79,6 +79,65 @@ def test_exact_top_falls_back_to_the_cpu_for_unsafe_rows(monkeypatch: pytest.Mon
     assert (ids[:, 0] == truth).all()
 
 
+def test_exact_top_euclidean_ranks_few_rows_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The safety test compares keys on one scale: with an exact coarse product, Euclidean ranking
+    sends only near-ties to the CPU (it used to send almost every row)."""
+    torch = pytest.importorskip("torch")
+    x, c = 3.0 * _unit(2000, 32, 6), _unit(40, 32, 7)
+    sent: list[int] = []
+    exact_cpu = _assign._exact_cpu
+
+    def counting(rows: np.ndarray, cents: np.ndarray, m: int, spherical: bool) -> tuple[np.ndarray, np.ndarray]:
+        sent.append(len(rows))
+        return exact_cpu(rows, cents, m, spherical)
+
+    monkeypatch.setattr(_assign, "_exact_cpu", counting)
+    _, ids = _assign.exact_top(
+        torch, torch.from_numpy(x), torch.from_numpy(c), 1, spherical=False, centroids_np=c, rows_np=x
+    )
+    assert (ids[:, 0] == _reference(x, c, False)).mean() > 0.999
+    assert sum(sent) < 0.1 * len(x)
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+def test_exact_top_ranks_in_bounded_slices(monkeypatch: pytest.MonkeyPatch, spherical: bool) -> None:
+    """Slicing the rows to bound the temporaries changes nothing in the result."""
+    torch = pytest.importorskip("torch")
+    x, c = _unit(1000, 16, 8), _unit(20, 16, 9)
+    args = (torch, torch.from_numpy(x), torch.from_numpy(c), 3)
+    whole = _assign.exact_top(*args, spherical=spherical, centroids_np=c, rows_np=x)
+    monkeypatch.setattr(_assign, "EXACT_BYTES", 4 * 11 * 16 * 77)  # slices of 77 rows
+    sliced = _assign.exact_top(*args, spherical=spherical, centroids_np=c, rows_np=x)
+    np.testing.assert_array_equal(sliced[1], whole[1])
+    np.testing.assert_array_equal(sliced[0], whole[0])
+
+
+def test_exact_top_slices_count_the_centroids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many centroids in a small dimension: the (rows, k) coarse product bounds the slice."""
+    torch = pytest.importorskip("torch")
+    x, c = _unit(600, 4, 10), _unit(300, 4, 11)
+    seen: list[int] = []
+    slice_fn = _assign._exact_top_slice
+
+    def counting(torch_: object, rows: object, *args: object, **kwargs: object) -> object:
+        seen.append(len(rows))  # type: ignore[arg-type]
+        return slice_fn(torch_, rows, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_assign, "_exact_top_slice", counting)
+    monkeypatch.setattr(_assign, "EXACT_BYTES", 4 * 300 * 100)  # 100 rows of k=300 scores
+    _, ids = _assign.exact_top(
+        torch, torch.from_numpy(x), torch.from_numpy(c), 1, spherical=True, centroids_np=c, rows_np=x
+    )
+    assert max(seen) == 100 and sum(seen) == 600
+    assert (ids[:, 0] == _reference(x, c, True)).mean() > 0.999
+
+
+def test_fp16_chunks_count_the_dimension() -> None:
+    assert _backend._fp16_chunk_rows(1024, 100) * (2 * 1024 + 2 * 100) <= 1e9
+    assert _backend._fp16_chunk_rows(8, 10) * (2 * 8 + 2 * 10) <= 1e9
+    assert _backend._fp16_chunk_rows(1 << 20, 1 << 20) == 1024  # never fewer than 1024 rows
+
+
 # ---------------------------------------------------------------- real GPU
 
 

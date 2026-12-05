@@ -22,6 +22,11 @@ about 1e-3 on unit vectors, bf16 by about 8e-3, as in the duplicate check)."""
 EXTRA_CANDIDATES = 8
 """Candidates taken beyond the ``m`` needed before the exact ranking."""
 
+EXACT_BYTES = 1 << 28
+"""Bound on each float32 temporary of the exact ranking (256 MiB): the ``(rows, k)`` coarse
+products and the ``(rows, candidates, d)`` gathers. Rows are ranked in slices that fit it,
+whatever chunk the caller uploaded."""
+
 
 class Assigner(Protocol):
     """Assigns rows to the nearest centroid of a fixed set of centroids, built once, called many times."""
@@ -57,8 +62,32 @@ def exact_top(
     """FP32-exact top ``m`` centroids of GPU ``rows``: ``(scores, ids)`` as numpy arrays, best first.
 
     ``spherical``: largest inner product (scores are inner products); otherwise smallest squared
-    L2 distance (scores are squared distances). Ties go to the lowest centroid id.
+    L2 distance (scores are squared distances). Ties go to the lowest centroid id. Rows are ranked
+    in slices so that no temporary exceeds ``EXACT_BYTES``.
     """
+    k, d = c.shape
+    t = min(k, m + EXTRA_CANDIDATES)
+    step = max(1, EXACT_BYTES // (4 * max(t * max(1, d), k)))
+    if len(rows) <= step:
+        return _exact_top_slice(torch, rows, c, m, spherical=spherical, centroids_np=centroids_np, rows_np=rows_np)
+    parts = [
+        _exact_top_slice(
+            torch,
+            rows[b : b + step],
+            c,
+            m,
+            spherical=spherical,
+            centroids_np=centroids_np,
+            rows_np=rows_np[b : b + step],
+        )
+        for b in range(0, len(rows), step)
+    ]
+    return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+
+def _exact_top_slice(
+    torch: Any, rows: Any, c: Any, m: int, *, spherical: bool, centroids_np: np.ndarray, rows_np: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     k = c.shape[0]
     t = min(k, m + EXTRA_CANDIDATES)
     ip = _coarse(rows, c)
@@ -84,6 +113,9 @@ def exact_top(
         # plus the error bound. If that could beat the m-th exact key, rank the row on the CPU.
         bound = MARGIN * rows.norm(dim=1) * c.norm(dim=1).max() * (1.0 if spherical else 2.0)
         mth = exact_key.gather(1, order[:, -1:]).squeeze(1)
+        if not spherical:
+            # exact_key is -|x - c|^2 = 2 x.c - |c|^2 - |x|^2: put it on the coarse key's scale.
+            mth = mth + (rows * rows).sum(dim=1)
         unsafe = (coarse_key[:, -1] + bound >= mth).nonzero(as_tuple=True)[0].cpu().numpy()
         if unsafe.size:
             s_cpu, i_cpu = _exact_cpu(rows_np[unsafe], centroids_np, m, spherical)

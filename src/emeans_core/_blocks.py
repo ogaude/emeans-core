@@ -29,7 +29,7 @@ class BlockSimilarities:
         x: ``(n, d)`` rows (unit norm for cosine similarities); copied to FP32.
         threshold: The similarity callers test against; GPU cells at or above
             ``threshold - margin`` are made exact when products may run in reduced precision.
-        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` when no GPU is visible).
+        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` naming the reason when no GPU is usable).
         verify: Force the reduced-precision recomputation on or off; ``None`` reads the host's
             torch settings (``fp32_matmul_reduced``).
 
@@ -56,8 +56,8 @@ class BlockSimilarities:
         self.whole: Any = None
         self.reduced = False
         if device == "cuda":
-            if not _backend.gpu_available():
-                msg = "device='cuda' was requested but torch sees no GPU"
+            if not _backend.gpu_usable():
+                msg = _backend.no_gpu_message()
                 raise RuntimeError(msg)
             self.torch = _backend._torch()
             self.reduced = _backend.fp32_matmul_reduced(self.torch) if verify is None else bool(verify)
@@ -145,19 +145,31 @@ def _check_blocks(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarra
 # ---------------------------------------------------------------------------- padded groups
 
 
-def _pad(lists: Sequence[np.ndarray], width: int) -> np.ndarray:
-    out = np.full((len(lists), width), -1, dtype=np.int64)
-    for b, a in enumerate(lists):
-        out[b, : a.size] = a
+Parts = tuple[np.ndarray, ...]
+"""A block's index list as views of existing arrays, concatenated only when its group is packed."""
+
+
+def _size(parts: Parts) -> int:
+    return sum(a.size for a in parts)
+
+
+def _pad(blocks: Sequence[Parts], width: int) -> np.ndarray:
+    out = np.full((len(blocks), width), -1, dtype=np.int64)
+    for b, parts in enumerate(blocks):
+        at = 0
+        for a in parts:
+            out[b, at : at + a.size] = a
+            at += a.size
     return out
 
 
 def _pack(
-    blocks_v: Sequence[np.ndarray], blocks_h: Sequence[np.ndarray], d: int, max_elements: int
+    blocks_v: Sequence[Parts], blocks_h: Sequence[Parts], d: int, max_elements: int
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     """(visitors, filed) blocks padded with ``-1``, sorted by size and packed into groups of one
-    padded shape while a group (and its gathered vectors) stays within ``max_elements``."""
-    sizes = [(h.size, v.size) for h, v in zip(blocks_h, blocks_v, strict=True)]
+    padded shape while a group (and its gathered vectors) stays within ``max_elements``. Blocks are
+    views until their group is padded, so memory stays bounded by one group whatever the count."""
+    sizes = [(_size(h), _size(v)) for h, v in zip(blocks_h, blocks_v, strict=True)]
     live = sorted((c for c, (h, v) in enumerate(sizes) if h and v), key=lambda c: (sizes[c][1], sizes[c][0]))
     start = 0
     while start < len(live):
@@ -176,22 +188,23 @@ def _pack(
 
 def _cluster_blocks(
     refs: np.ndarray, members: np.ndarray, others: np.ndarray, d: int, max_elements: int
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """The (visitors, filed) blocks of one cluster. Visitors from other clusters (``others``) meet
-    every filed row; a chunk of the cluster's own members (sorted) meets the reference rows and
-    the members from the chunk's first one on: a pair of members is computed once, not twice."""
-    blocks_v: list[np.ndarray] = []
-    blocks_h: list[np.ndarray] = []
-    filed = np.concatenate([refs, members])
-    if filed.size == 0:
+) -> tuple[list[Parts], list[Parts]]:
+    """The (visitors, filed) blocks of one cluster, as views. Visitors from other clusters
+    (``others``) meet every filed row; a chunk of the cluster's own members (sorted) meets the
+    reference rows and the members from the chunk's first one on: a pair of members is computed
+    once, not twice."""
+    blocks_v: list[Parts] = []
+    blocks_h: list[Parts] = []
+    filed_size = refs.size + members.size
+    if filed_size == 0:
         return blocks_v, blocks_h
-    step = max(1, min(max_elements // filed.size, max_elements // (2 * d)))
+    step = max(1, min(max_elements // filed_size, max_elements // (2 * d)))
     for s0 in range(0, others.size, step):
-        blocks_v.append(others[s0 : s0 + step])
-        blocks_h.append(filed)
+        blocks_v.append((others[s0 : s0 + step],))
+        blocks_h.append((refs, members))
     for s0 in range(0, members.size, step):
-        blocks_v.append(members[s0 : s0 + step])
-        blocks_h.append(np.concatenate([refs, members[s0:]]))
+        blocks_v.append((members[s0 : s0 + step],))
+        blocks_h.append((refs, members[s0:]))
     return blocks_v, blocks_h
 
 
@@ -275,8 +288,8 @@ def components(
     keys = np.unique(visits.ravel() * (n + n_ref) + np.repeat(rows, visits.shape[1]))
     v_lab, v_row = keys // (n + n_ref), keys % (n + n_ref)
     vb = np.searchsorted(v_lab, np.arange(k + 1))
-    blocks_v: list[np.ndarray] = []
-    blocks_h: list[np.ndarray] = []
+    blocks_v: list[Parts] = []
+    blocks_h: list[Parts] = []
     for c in range(k):
         filed_c, visitors_c = home[c], v_row[vb[c] : vb[c + 1]]  # both sorted
         refs_c, members_c = filed_c[filed_c < n_ref], filed_c[filed_c >= n_ref]

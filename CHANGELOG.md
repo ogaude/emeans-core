@@ -34,7 +34,8 @@ nothing is removed.
   `nvidia-auto`, `nvidia-triton`, `native`, then `native-stock`, stock faiss e-means on the GPU
   when emeans-rocm is the default engine). Each rung is checked once per process by a small
   cached probe fit; out-of-memory probe failures are not cached. Custom ladders follow the
-  `GpuRung` protocol and see an `EnvInfo`; `clear_probe_cache()` forgets the probes. `fit` and
+  `GpuRung` protocol and see an `EnvInfo` (under `device="auto"`, a rung whose `usable` raises is
+  skipped); `clear_probe_cache()` forgets the probes. `fit` and
   `dedup` select this way when no backend is given. `info["rung"]`, `info["selection_note"]`, and
   the fallback code `"no_gpu_backend"`.
 - GPU memory check: before a GPU run, emeans-rocm's `memory_estimate` is compared with
@@ -58,7 +59,7 @@ nothing is removed.
   and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
   process (fresh processes alternating with an older source tree), the rung probe alone and the
-  memory check. On an RX 9060 XT: about 0.24 s on the first fit, nothing measurable afterwards.
+  memory check. On an RX 9060 XT: about 0.23 s on the first fit, nothing measurable afterwards.
 - README: a "Dependency versions" section on why `numpy<3` and `faiss-cpu<2` are capped.
 - `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
@@ -80,15 +81,18 @@ nothing is removed.
   GPU `backend`, or `"auto"` with a visible GPU and `n² >= gpu_threshold` (emeans-dify's exact
   mode). `dedup(cluster_size=...)`: clusters of about that many rows. `dedup(blocking=(labels,
   centroids))`: a caller's blocking used as given. `info["check_device"]`, `info["grouping"]`,
-  `info["blocking"]`.
+  `info["blocking"]`. In both modes `device="cuda"` without a visible GPU raises, as in `fit`,
+  unless `cpu_fallback=True`.
 - `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
   every pair at or above the threshold within the blocking joins one group, which keeps its
-  earliest row; linear memory (union-find). Fuzz-tested against a pair loop.
+  earliest row; linear memory (union-find, blocks built batch by batch); every pair in a block is
+  compared. Fuzz-tested against a pair loop.
 - `dedup(types=...)` and `ReferenceVectors(types=...)`: type-aware checking (emeans-lightrag's
   same-type rule): rows are only compared with rows and references of their own type, in either
   grouping; tested equal to one run per type.
-- `BlockSimilarities`: cosine similarities of padded index blocks on the CPU or a torch GPU, FP32
-  at and above `threshold - 0.02` under TF32/bf16 products; `similarities()` and `pairs()`.
+- `BlockSimilarities`: inner products (cosine similarities for unit rows) of padded index blocks
+  on the CPU or a torch GPU, FP32 at and above `threshold - 0.02` under TF32/bf16 products;
+  `similarities()` and `pairs()`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in

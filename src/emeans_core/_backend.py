@@ -44,10 +44,10 @@ KMEANS_PP_MAX_WORK = 1e7
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in the
-two runs of the BENCHMARKS.md backend section, 50 to 200 rows took 7.2 to 13.8 ms single-threaded
-against 22.6 to 75.3 ms with OpenMP. Up to this limit, single-threaded fits were faster in the
-CPU-only run shown there and in the two earlier CPU-only runs kept in ``benchmarks/results``; in
-the GPU run, whose process had imported torch first, OpenMP was up to 11% faster from 2,000 rows."""
+two runs of the BENCHMARKS.md backend section, 50 to 200 rows took 7.2 to 14.1 ms single-threaded
+against 19.6 to 117.1 ms with OpenMP. Up to this limit, single-threaded fits were faster in the
+CPU-only run shown there and in the earlier CPU-only runs kept in ``benchmarks/results``; in the
+GPU run, whose process had imported torch first, OpenMP was faster only at 2,000 rows, by 5%."""
 
 SMALL_NEPOCHS = 20.0
 """Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""
@@ -55,13 +55,13 @@ SMALL_NEPOCHS = 20.0
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when ``n * k`` reaches this value. Measured on an RX
 9060 XT against a 10-core CPU (BENCHMARKS.md, backend section), warm process, CPU and GPU fits of
-the GPU run: the GPU's speed-up over the CPU was 0.31 to 0.51x at ``n * k = 1e3`` (the GPU slower),
-1.44 to 4.92x at 1.1e4, 7.09 to 7.85x at 1e6 and 22.99 to 27.96x at 1.1e7 to 3.2e7 (the largest
-measured), as in the table. That run's process had imported torch first, which slowed its CPU fits
-of 500 to 5,000 rows; in the CPU-only run shown in BENCHMARKS.md (started 2026-12-04 19:27 UTC),
-those fits were up to 2.82x faster, and at 1.1e4 (d=384) the CPU took 29.5 ms against the GPU's
-35.0 ms. The first GPU fit in a process takes about 1.6 s (torch import, HIP start-up);
-retrieval-sized inputs stay on the CPU."""
+the GPU run: the GPU's speed-up over the CPU was 0.29 to 0.48x at ``n * k = 1e3`` (the GPU slower),
+1.22 to 4.40x at 1.1e4, 7.19 to 7.46x at 1e6 and 16.62 to 24.89x at 1.1e7 to 3.2e7 (the largest
+measured), as in the table. That run's process had imported torch first, which slowed most of its
+CPU fits of 500 to 5,000 rows; in the CPU-only run shown in BENCHMARKS.md (started 2026-12-05
+13:33 UTC), those fits were up to 2.48x faster, and at 1.1e4 (d=384) the CPU took 31.3 ms against
+the GPU's 35.0 ms. The first GPU fit in a process takes about 1.8 s (torch import, HIP start-up,
+GPU selection); retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
 _deterministic_lock = threading.Lock()
@@ -186,8 +186,9 @@ def _torch() -> Any:
 
 
 def tf32_override() -> bool:
-    """Whether ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` forces TF32 in cuBLAS whatever torch's flags say."""
-    return os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "").strip() not in ("", "0")
+    """Whether ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` forces TF32 in cuBLAS whatever torch's flags say
+    (torch honours the value ``"1"`` only)."""
+    return os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "").strip() == "1"
 
 
 def fp32_matmul_reduced(torch: Any) -> bool:
@@ -235,6 +236,33 @@ def gpu_available() -> bool:
         return available
 
 
+def gpu_usable() -> bool:
+    """Whether a GPU can be used: torch sees one (``gpu_available``) and could start it (GPU
+    selection's ``detect_environment``). Every explicit GPU path checks this, so a GPU that torch
+    reports but cannot initialise gives the same clear error everywhere. Never raises."""
+    try:
+        if not gpu_available():
+            return False
+        from emeans_core._select import detect_environment  # lazy: _select imports this module
+
+        return detect_environment().gpu_available
+    except Exception as error:  # a check must not break the caller: no usable GPU
+        logger.debug("GPU check failed: %s", error)
+        return False
+
+
+def no_gpu_message() -> str:
+    """The ``device='cuda'`` error when ``gpu_usable()`` is false, with the reason GPU selection
+    found (a torch build for the other vendor, a GPU that could not start...)."""
+    try:
+        from emeans_core._select import detect_environment, no_gpu_detail
+
+        detail = no_gpu_detail(detect_environment())
+    except Exception:
+        detail = "no GPU visible to PyTorch"
+    return f"device='cuda' was requested but no usable GPU: {detail}"
+
+
 def gpu_engine(engine: str | None = None) -> Any:
     """Return the module providing GPU ``Emeans``/``QuantizedEmeans``: emeans_rocm when usable, else
     stock faiss; ``engine="faiss"`` always gives stock faiss."""
@@ -247,10 +275,13 @@ def gpu_engine(engine: str | None = None) -> Any:
 
 
 def reset_backend_cache() -> None:
-    """Forget loaded engines and one-time log keys (for tests)."""
+    """Forget loaded engines, one-time log keys and remembered GPU probe outcomes (for tests)."""
     with _lock:
         _cache.clear()
         _logged.clear()
+    from emeans_core._select import clear_probe_cache  # lazy: _select imports this module
+
+    clear_probe_cache()
 
 
 @dataclass(frozen=True)
@@ -302,6 +333,7 @@ INFO_KEYS: tuple[str, ...] = (
 """Keys of ``FitOutput.info``, present on every run (``None`` when a value does not apply)."""
 
 FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gpu_error")
+"""Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 
 class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the user sees
@@ -316,8 +348,6 @@ class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the u
 def _gib(size: float) -> str:
     return f"{size / 2**30:.2f} GiB"
 
-
-"""Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 _BACKEND_DETAIL = {"native": "gpu-pytorch", "triton": "gpu-triton", "cute": "gpu-cute"}
 
@@ -442,7 +472,8 @@ def fit(
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
 
     ``backend``: a ``Backend`` from ``select_backend``; ``None`` selects one here from ``device``,
-    ``n``, ``k`` and ``gpu_threshold`` (``device`` and ``gpu_threshold`` are ignored when it is given).
+    ``n``, ``k`` and ``gpu_threshold``. When it is given, ``gpu_threshold`` is ignored and ``device``
+    only sets the default of ``cpu_fallback`` (``device="cuda"`` to make GPU errors raise).
     ``cpu_fallback``: whether a GPU problem may send the run to the CPU instead of raising: the GPU
     run raising, or (``device="cuda"``) no usable GPU. ``None`` means ``True`` for ``device="auto"``
     and ``False`` for ``device="cuda"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
@@ -454,7 +485,8 @@ def fit(
     GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
     whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
     allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway; the estimate
-    is reported in ``info["memory_estimate_bytes"]``. ``_init_centroids`` (private, for
+    is reported in ``info["memory_estimate_bytes"]``. There is no check with
+    ``precision="bf16-centered"`` (the estimate does not cover the centred cast). ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``.
     """
     check_precision(precision)
@@ -533,7 +565,7 @@ def fit(
                 **options,
             )
         except _GpuMemoryRefused as refused:
-            warn_once("gpu-memory:" + refused.reason, "%s", refused.reason)
+            warn_once("gpu-memory", "%s", refused.reason)  # details of later refusals: info["fallback_reason"]
             fallback = ("gpu_memory", refused.reason)
             memory_estimate = refused.estimate
         except Exception as error:
@@ -934,13 +966,21 @@ def nearest_centroids(
     return np.asarray(idx, dtype=np.int64)
 
 
+def _fp16_chunk_rows(d: int, k: int) -> int:
+    """Rows per chunk of ``_nearest_centroids_fp16``: on the GPU, the float16 rows (2d bytes; torch
+    converts on the host before the copy) and float16 scores (2k) take about 1 GB, and at least
+    1024 rows."""
+    return max(1024, int(1e9 // (2 * d + 2 * k)))
+
+
 def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
     """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
-    ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. Chunks hold about 1 GB of scores."""
+    ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. A chunk holds about 1 GB on the GPU:
+    its float16 rows and float16 scores. ``x`` may be any sequence of rows."""
     torch = _torch()
     c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda", torch.float16)
     out = np.empty((len(x), m), dtype=np.int64)
-    step = max(1024, int(1e9 // (2 * len(centroids))))
+    step = _fp16_chunk_rows(c.shape[1], len(centroids))  # from the centroids: x may be a list of rows
     for begin in range(0, len(x), step):
         rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + step], dtype=np.float32))
         scores = rows.to("cuda", torch.float16) @ c.T

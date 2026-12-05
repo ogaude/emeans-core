@@ -86,7 +86,7 @@ class Backend:
         kept = []
         for name in candidates:
             try:
-                result = _probe_precision(self.name, self.assignment_backend, name, self.engine)
+                result = _probe_precision(self.name, self.assignment_backend, name, self.engine, spherical)
             except Exception as error:
                 if not _is_out_of_memory(error):
                     raise
@@ -151,7 +151,9 @@ class GpuRung(Protocol):
         ...
 
     def usable(self, env: EnvInfo) -> str | None:
-        """``None`` when the rung can run in ``env``, otherwise the reason it cannot."""
+        """``None`` when the rung can run in ``env``, otherwise the reason it cannot. Raising (here or
+        in an optional ``applies``) counts as a reason with ``device="auto"`` (the next rung is
+        tried) and propagates with ``"cuda"``."""
         ...
 
 
@@ -250,6 +252,15 @@ def detect_environment() -> EnvInfo:
     return env
 
 
+def no_gpu_detail(env: EnvInfo) -> str:
+    """Why ``env`` has no usable GPU, for errors and fallback reasons."""
+    if env.mismatch_reason is not None:
+        return env.mismatch_reason
+    if not env.torch_importable and not _backend._find_spec("torch"):
+        return "PyTorch is not installed"
+    return "no GPU visible to PyTorch"
+
+
 def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInfo:
     version = getattr(torch, "version", None)
     hip_version = getattr(version, "hip", None)
@@ -257,13 +268,14 @@ def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInf
     device_name = arch = init_error = None
     if available:
         try:
-            device_name = str(torch.cuda.get_device_name(0))
+            current = torch.cuda.current_device()  # the GPU fits run on, as their reports name it
+            device_name = str(torch.cuda.get_device_name(current))
             if hip_version is not None:
-                arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", None)
+                arch = getattr(torch.cuda.get_device_properties(current), "gcnArchName", None)
             else:
-                major, minor = torch.cuda.get_device_capability(0)
+                major, minor = torch.cuda.get_device_capability(current)
                 arch = f"sm_{major}{minor}"
-        except (OSError, RuntimeError) as error:
+        except Exception as error:  # any start-up failure (DeferredCudaCallError...): not usable
             available = False
             init_error = f"PyTorch could not initialise the GPU: {type(error).__name__}: {error}"
     amd_node, nvidia_node = _device_nodes()
@@ -302,14 +314,17 @@ class ProbeResult:
     reason: str | None
 
 
-ProbeFn = Callable[[str, str, str], ProbeResult]
-"""``(rung name, assignment backend, precision) -> ProbeResult``."""
+ProbeFn = Callable[[str, str, str, str | None], ProbeResult]
+"""``(rung name, assignment backend, precision, engine) -> ProbeResult`` (``engine``: ``None`` for
+the default engine, ``"faiss"`` for stock faiss)."""
 
 PROBE_ROWS, PROBE_DIM, PROBE_K = 1024, 64, 16
 _TRANSIENT_MARKERS = ("out of memory", "busy")
-_probe_cache: dict[tuple[str, str, str], ProbeResult] = {}
+_ProbeKey = tuple[str, str | None, str, str, tuple[bool, ...]]
+"""(rung name, engine, assignment backend, precision, spherical modes)."""
+_probe_cache: dict[_ProbeKey, ProbeResult] = {}
 _probe_lock = threading.Lock()  # guards the two dicts only; never held while a probe runs
-_probe_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
+_probe_key_locks: dict[_ProbeKey, threading.Lock] = {}
 
 
 def _is_transient_failure(reason: str | None) -> bool:
@@ -323,8 +338,14 @@ def _is_out_of_memory(error: BaseException) -> bool:
     return isinstance(oom, type) and isinstance(error, oom)
 
 
-def _run_probe(assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
-    """Train a tiny model in both spherical modes (e-means takes mode-dependent code paths)."""
+BOTH_MODES = (True, False)
+
+
+def _run_probe(
+    assignment_backend: str, precision: str, engine: str | None = None, modes: tuple[bool, ...] = BOTH_MODES
+) -> ProbeResult:
+    """Train a tiny model in each spherical mode of ``modes`` (e-means takes mode-dependent code
+    paths); both by default, one when a caller asks about a single mode."""
     torch = _backend._torch()
     x = em = centroids = None
     failed = True
@@ -332,7 +353,7 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
         # Inside the try: a broken engine install is a probe failure, not a crash.
         module = _backend.gpu_engine(engine)
         label = ""
-        for spherical in (True, False):
+        for spherical in modes:
             generator = torch.Generator(device="cuda")
             generator.manual_seed(0)
             x = torch.randn(PROBE_ROWS, PROBE_DIM, device="cuda", generator=generator)
@@ -363,7 +384,7 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
             if tuple(centroids.shape) != (PROBE_K, PROBE_DIM) or not bool(torch.isfinite(centroids).all()):
                 mode = "spherical" if spherical else "non-spherical"
                 return ProbeResult(False, None, f"the {mode} probe produced non-finite or misshapen centroids")
-            if spherical:
+            if not label:
                 label = str((getattr(em, "recipe", None) or {}).get("assignment_backend", assignment_backend))
         failed = False
         return ProbeResult(True, label, None)
@@ -379,16 +400,28 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
             torch.cuda.empty_cache()
 
 
-def probe(rung_name: str, assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
-    """Run the probe once per process for each (rung, assignment backend, precision); remember it.
+def probe(
+    rung_name: str,
+    assignment_backend: str,
+    precision: str,
+    engine: str | None = None,
+    modes: tuple[bool, ...] = BOTH_MODES,
+) -> ProbeResult:
+    """Run the probe once per process for each (rung, engine, assignment backend, precision,
+    spherical modes); remember it.
 
     Probes of one key run one at a time; different keys don't wait for each other. A failure that
     mentions running out of memory or a busy device is not remembered, and torch's
-    ``OutOfMemoryError`` propagates (never remembered).
+    ``OutOfMemoryError`` propagates (never remembered). A remembered pass in both modes answers
+    a question about one mode without probing again.
     """
-    key = (rung_name, assignment_backend, precision)
+    key = (rung_name, engine, assignment_backend, precision, modes)
+    both = (rung_name, engine, assignment_backend, precision, BOTH_MODES)
     with _probe_lock:
         cached = _probe_cache.get(key)
+        if cached is None and set(modes) <= set(BOTH_MODES):
+            passed = _probe_cache.get(both)
+            cached = passed if passed is not None and passed.ok else None
         if cached is not None:
             return cached
         key_lock = _probe_key_locks.setdefault(key, threading.Lock())
@@ -397,7 +430,7 @@ def probe(rung_name: str, assignment_backend: str, precision: str, engine: str |
             cached = _probe_cache.get(key)
         if cached is not None:
             return cached
-        result = _run_probe(assignment_backend, precision, engine)
+        result = _run_probe(assignment_backend, precision, engine, modes)
         if result.ok or not _is_transient_failure(result.reason):
             with _probe_lock:
                 _probe_cache[key] = result
@@ -405,8 +438,12 @@ def probe(rung_name: str, assignment_backend: str, precision: str, engine: str |
     return result
 
 
-def _probe_precision(rung_name: str, assignment_backend: str, precision: str, engine: str | None) -> ProbeResult:
-    return probe(rung_name, assignment_backend, precision, engine)
+def _probe_precision(
+    rung_name: str, assignment_backend: str, precision: str, engine: str | None, spherical: bool
+) -> ProbeResult:
+    """Probe one precision in the one spherical mode the caller asked about (stock faiss refuses a
+    centred cast on spherical data, which says nothing about ``spherical=False``)."""
+    return probe(rung_name, assignment_backend, precision, engine, (spherical,))
 
 
 def clear_probe_cache() -> None:
@@ -506,8 +543,9 @@ def select_backend(
     ``default_rungs()``), each checked by a small probe fit cached per process. With ``"auto"``, no
     usable GPU gives the CPU with ``fallback_code`` and ``fallback_reason`` (``"no_gpu"``: no GPU
     visible to torch; ``"no_gpu_backend"``: a GPU is visible but no rung is usable), and a GPU
-    out-of-memory error during a probe counts as that rung failing (not cached). With ``"cuda"``,
-    both raise ``RuntimeError`` (out-of-memory propagates). ``warn=False`` silences the selection
+    out-of-memory error during a probe, or any error raised by a rung's ``applies`` or ``usable``, counts as that
+    rung failing (out of memory is not cached). With ``"cuda"``, both raise ``RuntimeError`` (errors
+    from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
     warnings, for a caller that already logged them in the same run.
     """
     _backend.check_device(device)
@@ -515,12 +553,7 @@ def select_backend(
         return CPU
     env = detect_environment()
     if not env.gpu_available:
-        if env.mismatch_reason is not None:
-            detail = env.mismatch_reason
-        elif not env.torch_importable and not _backend._find_spec("torch"):
-            detail = "PyTorch is not installed"
-        else:
-            detail = "no GPU visible to PyTorch"
+        detail = no_gpu_detail(env)
         if device == "cuda":
             msg = f"device='cuda' was requested but no GPU is visible to torch: {detail}"
             raise RuntimeError(msg)
@@ -532,15 +565,18 @@ def select_backend(
     oom: list[str] = []
     for rung in rungs if rungs is not None else default_rungs():
         applies = getattr(rung, "applies", None)
-        if applies is not None and not applies(env):
-            continue
         try:
+            if applies is not None and not applies(env):
+                continue
             reason = rung.usable(env)
         except Exception as error:
-            if device != "auto" or not _is_out_of_memory(error):
+            if device != "auto":
                 raise
-            reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
-            oom.append(rung.name)
+            if _is_out_of_memory(error):
+                reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
+                oom.append(rung.name)
+            else:  # a custom rung's gate failing: that rung is unusable, the next one is tried
+                reason = f"raised {type(error).__name__}: {error}"
         if reason is None:
             return _gpu_choice(rung, env, reasons, failed, oom, warn)
         reasons.append(f"{rung.name}: {reason}")

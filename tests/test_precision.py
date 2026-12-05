@@ -67,13 +67,33 @@ def test_probe_keeps_only_the_precisions_that_train(monkeypatch: pytest.MonkeyPa
     _engine(monkeypatch, _RocmModule(dict.fromkeys(("float32", "bfloat16", "float16"), "triton")), rocm=True)
     tried: list[str] = []
 
-    def fake(name: str, assignment: str, precision: str, engine: str | None) -> _select.ProbeResult:
+    def fake(name: str, assignment: str, precision: str, engine: str | None, spherical: bool) -> _select.ProbeResult:
         tried.append(precision)
         return _select.ProbeResult(precision != "fp16", assignment, None)
 
     monkeypatch.setattr(_select, "_probe_precision", fake)
     assert TRITON.supported_precisions(probe=True) == ("fp32", "bf16", "bf16-centered")
     assert tried == ["fp32", "bf16", "fp16", "bf16-centered"]
+
+
+def test_probe_trains_only_the_spherical_mode_asked_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stock faiss refuses a centred cast on spherical data; that must not hide it for spherical=False."""
+    _engine(monkeypatch, object(), rocm=False)
+    monkeypatch.setattr(_select, "_bf16_device", lambda: True)
+    seen: list[tuple[str, tuple[bool, ...]]] = []
+
+    def run(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
+        seen.append((precision, modes))
+        refused = precision == "bf16-centered" and True in modes
+        return _select.ProbeResult(not refused, assignment, "centred cast refused" if refused else None)
+
+    monkeypatch.setattr(_select, "_run_probe", run)
+    _select.clear_probe_cache()
+    nvidia = Backend("nvidia-auto", "gpu", assignment_backend="auto")
+    assert nvidia.supported_precisions(spherical=False, probe=True) == ("fp32", "bf16", "fp16", "bf16-centered")
+    assert {modes for _, modes in seen} == {(False,)}
+    assert nvidia.supported_precisions(spherical=True, probe=True) == ("fp32", "bf16", "fp16")
+    _select.clear_probe_cache()
 
 
 def test_bf16_centered_on_the_cpu_runs_fp32_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
@@ -161,3 +181,11 @@ def test_real_fp16_nearest_matches_fp32_away_from_ties(m: int) -> None:
     clear = sims[:, 0] - sims[:, 1] > 1e-2  # nearest centroid not a near-tie at float16 resolution
     assert np.array_equal(half[clear, 0], exact[clear, 0])
     assert (half[:, 0] == exact[:, 0]).mean() > 0.99
+    rows = list(x[:500])  # a list of rows works like the same rows as a matrix, as on the other paths
+    as_matrix = nearest_centroids(x[:500], c, m, device="cuda", precision="fp16")
+    from_list = nearest_centroids(rows, c, m, device="cuda", precision="fp16")
+    # Same centroids per row where the m-th and next are clearly apart: float16 ties come out in
+    # any order, even between two identical calls.
+    apart = sims[:500, m - 1] - sims[:500, m] > 1e-2
+    assert apart.mean() > 0.2  # enough rows to compare
+    assert np.array_equal(np.sort(from_list[apart], axis=1), np.sort(as_matrix[apart], axis=1))

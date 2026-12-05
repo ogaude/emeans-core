@@ -133,9 +133,21 @@ def test_probe_out_of_memory_counts_as_a_failed_rung_under_auto(monkeypatch: pyt
     assert select_backend(n=10, k=2, gpu_threshold=0, rungs=rungs).name == "small"
     with pytest.raises(_Oom):
         select_backend(device="cuda", n=10, k=2, rungs=rungs)
-    other = [_FakeRung("bug", raises=ValueError("a bug")), _FakeRung("small")]
-    with pytest.raises(ValueError, match="a bug"):  # only out-of-memory is forgiven
-        select_backend(n=10, k=2, gpu_threshold=0, rungs=other)
+
+
+@pytest.mark.usefixtures("gpu_env")
+def test_a_raising_rung_is_skipped_under_auto_only() -> None:
+    other = [_FakeRung("custom", raises=ImportError("no module named gate")), _FakeRung("small")]
+    assert select_backend(n=10, k=2, gpu_threshold=0, rungs=other).name == "small"
+    alone = [_FakeRung("custom", raises=ImportError("no module named gate"))]
+    choice = select_backend(n=10, k=2, gpu_threshold=0, rungs=alone, warn=False)
+    assert choice.fallback_code == "no_gpu_backend"
+    assert "custom: raised ImportError: no module named gate" in (choice.fallback_reason or "")
+    broken_gate = [_FakeRung("gate", raises=None), _FakeRung("small")]
+    broken_gate[0].applies = lambda env: 1 / 0  # type: ignore[method-assign,assignment,return-value]
+    assert select_backend(n=10, k=2, gpu_threshold=0, rungs=broken_gate).name == "small"
+    with pytest.raises(ImportError, match="no module named gate"):
+        select_backend(device="cuda", n=10, k=2, rungs=other)
 
 
 def test_default_ladder_on_amd_with_emeans_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,7 +202,7 @@ def counted_probe(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
         "busy": _select.ProbeResult(False, None, "RuntimeError: HIP out of memory"),
     }
 
-    def run(assignment: str, precision: str, engine: str | None = None) -> _select.ProbeResult:
+    def run(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
         calls.append((assignment, precision))
         return outcomes[assignment]
 
@@ -210,6 +222,27 @@ def test_probe_results_are_cached_except_transient_failures(counted_probe: list[
     assert counted_probe.count(("busy", "fp32")) == 3  # out of memory: probed again next time
     _select.probe("r1", "ok", "bf16")  # another precision is another key
     assert counted_probe.count(("ok", "bf16")) == 1
+    _select.probe("r1", "ok", "bf16", "faiss")  # so is another engine under the same rung name
+    assert counted_probe.count(("ok", "bf16")) == 2
+    _select.probe("r2", "broken", "bf16")
+    _select.probe("r2", "broken", "bf16", None, (False,))  # and another set of spherical modes
+    assert counted_probe.count(("broken", "bf16")) == 2
+
+
+def test_a_pass_in_both_modes_answers_one_mode(counted_probe: list[tuple[str, str]]) -> None:
+    assert _select.probe("r1", "ok", "fp32").ok  # both modes, as GPU selection probes
+    assert _select.probe("r1", "ok", "fp32", None, (False,)).ok
+    assert counted_probe.count(("ok", "fp32")) == 1
+    assert not _select.probe("r2", "broken", "fp32").ok  # a failure in both says nothing about one
+    _select.probe("r2", "broken", "fp32", None, (True,))
+    assert counted_probe.count(("broken", "fp32")) == 2
+
+
+def test_resetting_the_backend_cache_forgets_probes(counted_probe: list[tuple[str, str]]) -> None:
+    _select.probe("r1", "ok", "fp32")
+    _backend.reset_backend_cache()
+    _select.probe("r1", "ok", "fp32")
+    assert counted_probe.count(("ok", "fp32")) == 2
 
 
 def test_concurrent_probes_of_one_key_run_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,7 +250,7 @@ def test_concurrent_probes_of_one_key_run_once(monkeypatch: pytest.MonkeyPatch) 
     release = threading.Event()
     calls: list[int] = []
 
-    def slow(assignment: str, precision: str, engine: str | None = None) -> _select.ProbeResult:
+    def slow(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
         calls.append(1)
         started.set()
         release.wait(5)
@@ -319,3 +352,33 @@ def test_real_native_rungs_train(rung_name: str) -> None:
     if rung_name == "native-stock":
         assert out.info["engine"].startswith("faiss.contrib.e_means")
         assert out.info["emeans_rocm_version"] is None
+
+
+class _DeferredCallError(Exception):
+    """Like torch.cuda.DeferredCudaCallError: a plain Exception subclass, not a RuntimeError."""
+
+
+def test_any_gpu_start_up_failure_means_no_usable_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Cuda:
+        @staticmethod
+        def current_device() -> int:
+            raise _DeferredCallError("queued seed call failed")
+
+    class _Torch:
+        __version__ = "2.14.0"
+        version = type("v", (), {"hip": None, "cuda": "13.0"})()
+        cuda = _Cuda()
+
+    env = _select._torch_environment(_Torch(), True, False)
+    assert env.gpu_available is False
+    assert env.mismatch_reason == "PyTorch could not initialise the GPU: _DeferredCallError: queued seed call failed"
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_select, "detect_environment", lambda: env)
+    assert _backend.gpu_usable() is False
+    assert _backend.no_gpu_message().endswith("_DeferredCallError: queued seed call failed")
+
+    def explode() -> _select.EnvInfo:
+        raise _DeferredCallError("boom")
+
+    monkeypatch.setattr(_select, "detect_environment", explode)
+    assert _backend.gpu_usable() is False  # never raises
