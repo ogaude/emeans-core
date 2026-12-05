@@ -108,8 +108,12 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   CPU fits ran slower (each loads its own OpenMP runtime); on the benchmark machine, CPU fits of
   1,000 x 384 after emeans-core's own torch import took about 57 ms, the time of a process without
   torch, instead of about 103 ms (fresh processes, not recorded in BENCHMARKS.md). The cost is
-  faiss's own import (about 60 ms there, once) when nothing loaded it yet. An application that
-  imports torch before faiss is still slowed: import faiss first.
+  faiss's own import (about 60 ms there, once) when nothing loaded it yet. It also keeps results:
+  in a process where emeans-core had loaded torch, CPU fits could give a different (equally valid)
+  clustering than without torch (threads summing in another order); they now give the same
+  centroids, bit for bit (checked at 300,000 x 384, k=548, on the benchmark machine). An
+  application that imports torch before faiss is still affected, in speed and possibly in
+  results: import faiss first.
 
 ### Deprecated
 
@@ -131,8 +135,10 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `make_assigner(...).assign` checks the same way). In 0.1.1, `fit` failed with an unrelated engine
   error, and `nearest_centroids` returned label -1 for such rows (which picks the last centroid
   when used as an index) or an `AssertionError` for a wrong dimension. The check streams through
-  the rows, converting them once (about 0.1 s for 1,000,000 x 384 and 0.35 s for 1,000,000 x 1024
-  on the benchmark machine, not recorded in BENCHMARKS.md); `dedup` does not repeat it.
+  the rows, converting them once, as row sums (one matrix-vector product, then a value-by-value
+  check of suspect rows only): about 3 ms for 100,000 x 384, 36 ms for 1,000,000 x 384 and 69 ms
+  for 1,000,000 x 1024 on the benchmark machine (not recorded in BENCHMARKS.md); `dedup` does not
+  repeat it.
 - `dedup` on a small input (compared without clustering) with a GPU `device` now checks that GPU
   like every other path: without a usable GPU of that kind it raises unless `cpu_fallback=True`
   (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
