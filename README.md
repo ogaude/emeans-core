@@ -192,7 +192,7 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader")` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
@@ -246,6 +246,11 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   row. Memory stays linear in the rows (a union-find, no list of pairs), and the products run in
   padded batches through `BlockSimilarities`. Pairs between reference rows are not compared, and
   `tie_break` does not apply.
+- **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
+  of the same type, in either grouping: the result is that of one `dedup` run per type, on a
+  clustering of all the rows. With `reference`, give the reference vectors their types too
+  (`ReferenceVectors(vectors, ids, types=...)`). Rows matched by `match_external` are not checked
+  against types.
 - **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
   earlier in keep order, references first, so the fast path gives the result of a row-by-row
   reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on

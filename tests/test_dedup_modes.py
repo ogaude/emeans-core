@@ -219,3 +219,98 @@ def test_real_gpu_checks_match_the_cpu(grouping: str) -> None:
     given_gpu = dedup(x, threshold=0.75, blocking=(labels, centroids), grouping=grouping, device="cuda")
     given_cpu = dedup(x, threshold=0.75, blocking=(labels, centroids), grouping=grouping, device="cpu")
     assert given_gpu.kept == given_cpu.kept
+
+
+# ---------------------------------------------------------------- types
+
+from emeans_core import ReferenceVectors  # noqa: E402
+
+
+def _per_type(x: np.ndarray, types: list[str], **kwargs: object) -> list[tuple[int, int | str, float]]:
+    """dedup run separately on each type's rows, mapped back to global indexes."""
+    out = []
+    for t in sorted(set(types)):
+        idx = np.flatnonzero(np.asarray(types) == t)
+        report = dedup(x[idx], **kwargs)  # type: ignore[arg-type]
+        for d in report.drops:
+            kept = int(idx[d.kept_index]) if d.kept_index is not None else str(d.reference_id)
+            out.append((int(idx[d.index]), kept, d.score))
+    return sorted(out)
+
+
+def _drops(report: object) -> list[tuple[int, int | str, float]]:
+    return sorted(
+        (d.index, d.kept_index if d.kept_index is not None else str(d.reference_id), d.score)
+        for d in report.drops  # type: ignore[attr-defined]
+    )
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("seed", range(3))
+def test_types_equal_one_run_per_type(grouping: str, seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    x = _signs(600, rng, d=16)
+    types = [str(t) for t in rng.choice(["person", "place", "org"], size=600)]
+    got = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types)
+    assert _drops(got) == _per_type(x, types, threshold=0.75, exact=True, grouping=grouping)
+    assert got.info["types"] == 3
+    for d in got.drops:
+        assert types[d.index] == types[d.kept_index]
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_types_apply_to_reference_vectors(grouping: str) -> None:
+    rng = np.random.default_rng(9)
+    x = _signs(200, rng, d=16)
+    ref = _signs(40, rng, d=16)
+    types = [("a", "b")[i % 2] for i in range(200)]
+    ref_types = [("a", "b")[i % 3 == 0] for i in range(40)]
+    ref_ids = [f"r{i}" for i in range(40)]
+    got = dedup(
+        x,
+        threshold=0.75,
+        exact=True,
+        grouping=grouping,
+        types=types,
+        reference=ReferenceVectors(ref, ref_ids, types=ref_types),
+    )
+    want = []
+    for t in ("a", "b"):
+        idx = np.flatnonzero(np.asarray(types) == t)
+        ridx = np.flatnonzero(np.asarray(ref_types) == t)
+        sub = dedup(
+            x[idx],
+            threshold=0.75,
+            exact=True,
+            grouping=grouping,
+            reference=ReferenceVectors(ref[ridx], [ref_ids[i] for i in ridx]),
+        )
+        for d in sub.drops:
+            kept = int(idx[d.kept_index]) if d.kept_index is not None else str(d.reference_id)
+            want.append((int(idx[d.index]), kept, d.score))
+    assert _drops(got) == sorted(want)
+    assert any(isinstance(k, str) for _, k, _ in want)  # some rows matched a reference
+    for d in got.drops:
+        if d.reference_id is not None:
+            assert ref_types[ref_ids.index(d.reference_id)] == types[d.index]
+
+
+def test_types_are_checked() -> None:
+    x = np.ones((4, 3), np.float32)
+    with pytest.raises(ValueError, match="types has"):
+        dedup(x, types=["a"])
+    with pytest.raises(ValueError, match="need types too"):
+        dedup(x, types=list("abab"), reference=ReferenceVectors(x[:2], ["p", "q"]))
+    with pytest.raises(ValueError, match="1 types but 2 ids"):
+        dedup(x, types=list("abab"), reference=ReferenceVectors(x[:2], ["p", "q"], types=["a"]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_real_types_on_the_gpu(grouping: str) -> None:
+    rng = np.random.default_rng(11)
+    x = _signs(2000, rng, d=16)
+    types = [str(t) for t in rng.integers(0, 4, size=2000)]
+    cpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cpu")
+    gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cuda")
+    assert _drops(gpu) == _drops(cpu)

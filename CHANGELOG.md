@@ -80,6 +80,9 @@ nothing is removed.
 - `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
   every pair at or above the threshold within the blocking joins one group, which keeps its
   earliest row; linear memory (union-find). Fuzz-tested against a pair loop.
+- `dedup(types=...)` and `ReferenceVectors(types=...)`: type-aware checking (emeans-lightrag's
+  same-type rule): rows are only compared with rows and references of their own type, in either
+  grouping; tested equal to one run per type.
 - `BlockSimilarities`: cosine similarities of padded index blocks on the CPU or a torch GPU, FP32
   at and above `threshold - 0.02` under TF32/bf16 products; `similarities()` and `pairs()`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong

@@ -29,10 +29,13 @@ class ReferenceVectors:
     Args:
         vectors: ``(m, d)`` array-like of embeddings from the same model as the new documents.
         ids: One identifier per vector, reported as the absorber of a dropped document.
+        types: Optional type of each vector, for ``dedup(types=...)``: a document is then only
+            compared with reference vectors of its own type.
     """
 
     vectors: Any
     ids: Sequence[str]
+    types: Sequence[Any] | None = None
 
     def matrix(self) -> np.ndarray:
         vectors = np.asarray(self.vectors, dtype=np.float32)
@@ -166,6 +169,7 @@ class _Settings:
     cluster_size: int | None = None
     blocking: tuple[np.ndarray, np.ndarray] | None = None
     grouping: str = "leader"
+    types: Sequence[Any] | None = None
 
 
 GROUPINGS: tuple[str, ...] = ("leader", "components")
@@ -201,6 +205,7 @@ def dedup(
     cluster_size: int | None = None,
     blocking: tuple[Any, Any] | None = None,
     grouping: Literal["leader", "components"] = "leader",
+    types: Sequence[Any] | None = None,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -257,6 +262,9 @@ def dedup(
         grouping: ``"leader"`` (default): a row drops when a kept earlier row is similar enough.
             ``"components"``: every pair at or above ``threshold`` (within the blocking) joins one
             group, which keeps its earliest row (a reference row first); see the README.
+        types: One type per row (any values, compared as strings): rows are then only compared
+            with rows, and reference vectors, of the same type, in either grouping. Clustering
+            still uses every row. With ``reference``, the references need ``types`` too.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -314,6 +322,20 @@ def dedup(
     if len(raw) == 0:
         return DedupReport([], [], [], 0, "none")
     given = None if blocking is None else _check_blocking(blocking, raw.shape)
+    if types is not None:
+        if len(types) != len(raw):
+            msg = f"types has {len(types)} entries for {len(raw)} rows"
+            raise ValueError(msg)
+        if isinstance(reference, ReferenceVectors) and reference.types is None and len(reference.ids):
+            msg = "types was given: the reference vectors need types too (ReferenceVectors(types=...))"
+            raise ValueError(msg)
+        if (
+            isinstance(reference, ReferenceVectors)
+            and reference.types is not None
+            and len(reference.types) != len(reference.ids)
+        ):
+            msg = f"ReferenceVectors: {len(reference.types)} types but {len(reference.ids)} ids"
+            raise ValueError(msg)
     raw = np.ascontiguousarray(raw, dtype=np.float32)
     bad = np.concatenate(
         [c0 + np.flatnonzero(~np.isfinite(raw[c0 : c0 + _CHUNK]).all(axis=1)) for c0 in range(0, len(raw), _CHUNK)]
@@ -359,6 +381,7 @@ def dedup(
         cluster_size=cluster_size,
         blocking=given,
         grouping=grouping,
+        types=types,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -453,6 +476,37 @@ def _block(
     norms = np.linalg.norm(space, axis=1, keepdims=True)
     centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
     return labels, centroids, space, backend, info
+
+
+def _by_type(
+    s: _Settings,
+    order: np.ndarray,
+    ref_x: np.ndarray | None,
+    ref_labels: np.ndarray | None,
+    run: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run the check once per type, on the rows (and reference rows) of that type only."""
+    assert s.types is not None
+    n = len(s.types)
+    in_types = np.asarray([str(t) for t in s.types], dtype=object)
+    ref_types = np.asarray(
+        [] if ref_x is None or s.reference is None else [str(t) for t in (s.reference.types or [])], dtype=object
+    )
+    absorber = np.full(n, KEPT, dtype=np.int64)
+    score = np.zeros(n, dtype=np.float32)
+    for t in sorted(set(in_types[order].tolist())):
+        rows = order[in_types[order] == t]
+        rx = rl = None
+        ref_idx = np.zeros(0, dtype=np.int64)
+        if ref_x is not None and ref_labels is not None and len(ref_types):
+            ref_idx = np.flatnonzero(ref_types == t)
+            rx, rl = ref_x[ref_idx], ref_labels[ref_idx]
+        sub_a, sub_s = run(rows, rx, rl)
+        refs = sub_a[rows] <= -2
+        mapped = sub_a[rows].copy()
+        mapped[refs] = -(ref_idx[-mapped[refs] - 2] + 2)  # the type's reference index -> the global one
+        absorber[rows], score[rows] = mapped, sub_s[rows]
+    return absorber, score
 
 
 def _check_device(s: _Settings, work: float) -> str:
@@ -557,23 +611,28 @@ def _analyse(
     check = info.get("check_device") or ("gpu" if backend == "gpu" else "cpu")
     info["check_device"] = check
     info["grouping"] = s.grouping
-    if s.grouping == "components":
-        sub_absorber, sub_score = components(
-            unit, order, probes, s.threshold, ref_x=ref_x, ref_labels=ref_labels, device=check, notes=info
-        )
-    else:
-        sub_absorber, sub_score = leader_dedup(
+
+    def run(rows: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        if s.grouping == "components":
+            return components(unit, rows, probes, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info)
+        return leader_dedup(
             unit,
-            order,
+            rows,
             probes,
             s.threshold,
-            ref_x=ref_x,
-            ref_labels=ref_labels,
+            ref_x=rx,
+            ref_labels=rl,
             block=s.block_size,
             device=check,
             notes=info,
             tie_break=s.tie_break,
         )
+
+    if s.types is None:
+        sub_absorber, sub_score = run(order, ref_x, ref_labels)
+    else:
+        sub_absorber, sub_score = _by_type(s, order, ref_x, ref_labels, run)
+        info["types"] = len(set(map(str, s.types)))
     visited = np.zeros(n, dtype=bool)
     visited[order] = True
     absorber[visited] = sub_absorber[visited]
