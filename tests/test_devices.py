@@ -121,3 +121,38 @@ def test_unknown_device_names_list_the_choices() -> None:
     ):
         with pytest.raises(ValueError, match=r"'gpu'.*'rocm'"):
             call()
+
+
+@pytest.mark.parametrize("device", ["rocm", "gpu"], ids=["rocm", "any"])  # an id "gpu" marks it gpu
+def test_small_inputs_check_the_device_but_run_on_the_cpu(monkeypatch: pytest.MonkeyPatch, device: str) -> None:
+    env = FAKE_ENV if device == "rocm" else _select.EnvInfo(False, False, False, False)
+    _env(monkeypatch, env)
+    x = blobs(3, 20)  # 60 rows: compared exactly without clustering
+    with pytest.raises(RuntimeError, match=f"device='{device}' was requested"):
+        dedup(x, device=device)
+    with pytest.raises(RuntimeError, match=f"device='{device}' was requested"):
+        dedup(x, num_clusters=1, device=device)  # one cluster, no re-split
+    report = dedup(x, device=device, cpu_fallback=True)
+    assert report.info["check_device"] == "cpu"
+
+
+def test_small_inputs_run_on_the_cpu_with_a_usable_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, ROCM_ENV)
+    report = dedup(blobs(3, 20), device="rocm")
+    assert report.info["check_device"] == "cpu" and report.backend == "none"
+
+
+def test_the_deprecation_points_at_the_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, ROCM_ENV)
+    with pytest.warns(FutureWarning) as record:
+        dedup(blobs(3, 20), device="cuda")
+    assert record[0].filename == __file__
+
+
+def test_the_deprecation_raises_every_time_under_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, ROCM_ENV)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(2):
+            with pytest.raises(FutureWarning):
+                select_backend(device="cuda", n=10, k=2, rungs=RUNGS)

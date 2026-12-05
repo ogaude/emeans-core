@@ -63,7 +63,7 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - README: a "Dependency versions" section on why `numpy<3` and `faiss-cpu<2` are capped.
 - `API.md`: the API reference (every public name, signature, parameter, result field, `info` key
   and error), checked against the code by `tests/test_api_doc.py`. The README keeps the guide and
-  links to it; its API and run report tables moved there.
+  links to it; its API and run report tables moved there. It ships in the source distribution.
 - `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
   scores and int64 labels.
@@ -106,8 +106,8 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - When emeans-core imports torch itself (a GPU run or check, `backend_info()`, `collect_env()`),
   it imports faiss first unless the application already imported torch. With torch first, faiss
   CPU fits ran slower (each loads its own OpenMP runtime); on the benchmark machine, CPU fits of
-  1,000 x 384 after emeans-core's own torch import took about 57 ms instead of about 103 ms, the
-  time of a process without torch (fresh processes, not recorded in BENCHMARKS.md). The cost is
+  1,000 x 384 after emeans-core's own torch import took about 57 ms, the time of a process without
+  torch, instead of about 103 ms (fresh processes, not recorded in BENCHMARKS.md). The cost is
   faiss's own import (about 60 ms there, once) when nothing loaded it yet. An application that
   imports torch before faiss is still slowed: import faiss first.
 
@@ -119,7 +119,25 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `BlockSimilarities`. `"cuda"` keeps torch's meaning in 0.2 (any GPU, since torch's ROCm builds
   call an AMD GPU `"cuda"`), with one `FutureWarning` per process on an AMD GPU; from 0.3 it will
   mean an NVIDIA GPU only. Integrations passing `"cuda"` should move to `"gpu"`. Error messages
-  now name the device asked for (`device='gpu' was requested but ...`).
+  now name the device asked for (`device='gpu' was requested but ...`). The warning is attributed
+  to the caller's code; under `-W error` every such call raises.
+
+### Fixed
+
+- `match_external` rejects candidate vectors with NaN or infinite values (`ValueError`): a NaN
+  candidate won the comparison and hid a real match, so a duplicate was kept.
+- `fit` and `nearest_centroids` reject NaN or infinite values, and `nearest_centroids` rows whose
+  dimension differs from the centroids, with a `ValueError` naming the first rows (the new
+  `make_assigner(...).assign` checks the same way). In 0.1.1, `fit` failed with an unrelated engine
+  error, and `nearest_centroids` returned label -1 for such rows (which picks the last centroid
+  when used as an index) or an `AssertionError` for a wrong dimension. The check streams through
+  the rows, converting them once (about 0.1 s for 1,000,000 x 384 and 0.35 s for 1,000,000 x 1024
+  on the benchmark machine, not recorded in BENCHMARKS.md); `dedup` does not repeat it.
+- `dedup` on a small input (compared without clustering) with a GPU `device` now checks that GPU
+  like every other path: without a usable GPU of that kind it raises unless `cpu_fallback=True`
+  (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
+- `dedup(external=...)` of the wrong type raises `ValueError` instead of `AttributeError`.
+- `EmbeddingCache.get_many` returns copies: editing a returned vector changed the cache.
 
 ## [0.1.1] - 2026-12-05
 

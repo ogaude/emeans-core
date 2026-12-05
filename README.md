@@ -36,7 +36,8 @@ pip install "emeans-core[rocm]"
 # NVIDIA GPU: install a CUDA build of torch; emeans-core then uses the stock faiss e-means GPU code.
 ```
 
-`[rocm]` adds `emeans-rocm` (AMD kernels through Triton) and does not install torch. There is no
+Python 3.11 to 3.14. `[rocm]` adds `emeans-rocm` (`>=0.2.5,<0.3`, the range emeans-core accepts
+as its GPU engine; AMD kernels through Triton) and does not install torch. There is no
 extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a CUDA
 build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
 emeans-rocm are detected when the backend first runs; `import emeans_core` imports neither, nor
@@ -44,8 +45,8 @@ faiss.
 
 **Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream
 faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**.
-Intel GPUs (torch's `"xpu"` device) are not supported: neither GPU engine runs on them, so they get
-the CPU. GPU tests skip themselves when torch sees no GPU.
+Intel GPUs (torch's `"xpu"` device) are not supported: neither GPU engine runs on them, so they
+count as no GPU (`device="auto"` uses the CPU; a GPU `device` raises unless `cpu_fallback=True`). GPU tests skip themselves when torch sees no GPU.
 
 **Choosing the device**: `device="gpu"` asks for any GPU torch sees, `device="rocm"` for an AMD GPU
 only (another GPU counts as none), `device="cpu"` for the CPU and `device="auto"` (the default) lets
@@ -191,7 +192,12 @@ with the code). In short:
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions. 0.2 changes no result at
-default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is.
+default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Three
+things an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`;
+move to `"gpu"`, or test suites run with `-W error` fail); `dedup` on a small input with a GPU
+`device` but no usable GPU of that kind now raises, as larger inputs always did; and `fit` and
+`nearest_centroids` raise `ValueError` for NaN or infinite rows (`nearest_centroids` used to
+return label -1 for them).
 
 ## How the duplicate check works
 
@@ -255,12 +261,13 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   `blocking` choose their own device, see Blocking); the leader rule and input normalisation
   always run on the CPU. If the host process has enabled reduced-precision matrix
   products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32`,
-  `torch.set_float32_matmul_precision`, or torch >= 2.9's `fp32_precision` flags, global or
-  `torch.backends.cuda.matmul`), GPU candidates are kept down to `threshold - 0.02` and all
+  `torch.set_float32_matmul_precision`, torch >= 2.9's `fp32_precision` flags, global or
+  `torch.backends.cuda.matmul`, or the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold - 0.02` and all
   recomputed in FP32 on the CPU, so decisions stay exact as long as the reduced-precision error
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
-  with `ids=`). Scores
+  with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
+  `nearest_centroids` and `make_assigner(...).assign`. Scores
   always use L2-normalised FP32 copies, so all-zero rows raise `ValueError` ("no direction to
   compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean
   distances.
@@ -282,9 +289,9 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   cost (torch import, GPU initialisation and GPU selection, about 1.8 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
-  A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is usable when
-  e-means runs; `dedup`'s small-input exact path (no clustering) runs on the CPU whatever `device` is
-  (`exact=True` follows `device`). The
+  A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is
+  usable (unless `cpu_fallback=True`). `dedup`'s small-input exact path (no clustering) checks that
+  GPU too but compares on the CPU, faster at that size (`exact=True` follows `device`). The
   active backend is logged once on the `emeans_core` logger.
 - `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
   the GPU run raising, or, with a GPU `device`, no usable GPU of that kind. The default (`None`)
@@ -294,7 +301,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
 - In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
-  the duplicate check when no clustering runs (`exact=True`, `blocking=`). A GPU duplicate check
+  the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input). A GPU duplicate check
   that fails once started (out of memory, a driver error) is always redone on the CPU, which
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
   why.
@@ -305,11 +312,12 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   reported in `info["memory_estimate_bytes"]`. There is no check with stock faiss (no estimate),
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
-- `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
+- `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
+  scores in float16 on the GPU and is not ranked again (meant for blocking). Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
   `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and
-  `nearest_centroids(device="gpu")` then take candidates from the product and rank them again with
+  `nearest_centroids(device="gpu")` (in FP32) then take candidates from the product and rank them again with
   exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU. `"bf16-centered"` trains on a BF16 cast of the rows minus
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
   a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
@@ -329,8 +337,8 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
 - **Import faiss before torch** if your application uses both: when torch was imported first, CPU
-  fits of 500 to 5,000 rows ran 1.11 to 2.48x slower in all but one case (d=1024 at 5,000 rows,
-  0.92x) in the BENCHMARKS.md backend table (torch and
+  fits of 500 to 5,000 rows ran 1.10 to 2.48x slower in all but one case (d=1024 at 5,000 rows,
+  0.91x; bounds rounded outward) in the BENCHMARKS.md backend table (torch and
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
@@ -395,7 +403,8 @@ run on an RX 9060 XT in the GPU tests.
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
 seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
 each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05;
-the earlier runs (emeans-langchain's, on the code that moved here) stay in
+the earlier runs (emeans-langchain's, on the code that moved here, and two CPU-only backend runs of
+emeans-core 0.1.0) stay in
 `benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports

@@ -69,7 +69,7 @@ default-groups = ["dev"]
 packages = ["src/emeans_core"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "tests", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "CHANGELOG.md"]
+only-include = ["src", "tests", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "API.md", "CHANGELOG.md"]
 # The parity baseline (about 630 KiB) stays in the repository only; tests/test_parity.py skips without it.
 exclude = ["tests/parity"]
 

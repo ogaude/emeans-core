@@ -134,6 +134,10 @@ def match_external(
             dim = vecs.shape[1] if vecs.ndim == 2 else vecs.shape
             msg = f"reference store vectors have dimension {dim} but documents have {unit.shape[1]}"
             raise ValueError(msg)
+        if not np.isfinite(vecs).all():  # a NaN would win argmax and hide a real match
+            bad = np.flatnonzero(~np.isfinite(vecs).all(axis=1))[:10].tolist()
+            msg = f"match_external: row {i} has candidate vectors with NaN or infinite values at {bad}"
+            raise ValueError(msg)
         s = l2_normalize(vecs) @ unit[i]
         a = int(s.argmax())
         if s[a] >= threshold - 1e-6:
@@ -216,8 +220,9 @@ def dedup(
     clusters (blocking); each row is compared within its own cluster and the
     ``neighbor_clusters`` nearest others. Blocking can miss drops, and a missed duplicate that
     stays kept can absorb rows that the exact rule would keep.
-    Batches of at most ``max_cluster_size`` rows (with ``num_clusters=None``) skip clustering and
-    are compared exactly.
+    Batches of at most ``max_cluster_size`` rows (with no ``num_clusters``, ``cluster_size`` or
+    ``blocking``) skip clustering and are compared exactly, on the CPU; a GPU ``device`` is still
+    checked for them (it raises without a usable GPU of that kind unless ``cpu_fallback=True``).
 
     Args:
         x: ``(n, d)`` array-like of embeddings.
@@ -240,7 +245,8 @@ def dedup(
             (k-means++ when ``n * k <= 1e7``).
         seed: e-means seed.
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
-        gpu_threshold: With ``device="auto"``, use a GPU only when ``n * k`` reaches this value.
+        gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
+            ``n * k``, or ``n * n`` with ``exact=True``.
         block_size: Rows compared per matrix product; bounds peak memory, not results.
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
@@ -291,6 +297,9 @@ def dedup(
         raise ValueError(msg)
     if reference is not None and not isinstance(reference, ReferenceVectors):
         msg = f"reference must be ReferenceVectors or None, got {type(reference).__name__}"
+        raise ValueError(msg)
+    if external is not None and not isinstance(external, ExternalMatches):
+        msg = f"external must be ExternalMatches (from match_external) or None, got {type(external).__name__}"
         raise ValueError(msg)
     _backend.check_device(device)
     _backend.check_precision(precision)
@@ -413,6 +422,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         unused_threshold=s.unused_threshold,
         backend=s.backend,
         gpu_memory_fraction=s.gpu_memory_fraction,
+        _checked=True,  # dedup rejected NaN and infinite rows already
     )
 
 
@@ -428,6 +438,8 @@ def _block(
         info0: dict[str, Any] = {"exact": True}
         if s.exact:
             _check_device(s, float(n) * n, info0)
+        else:
+            _validate_gpu_device(s)
         return np.zeros(n, dtype=np.int64), mean, mean, "none", info0
     if s.blocking is not None:
         given_labels, given_space = s.blocking
@@ -443,6 +455,7 @@ def _block(
         k = s.num_clusters if s.num_clusters is not None else max(1, round(math.sqrt(n)))
     k = clamp_k(k, n, what="dedup")
     if k == 1:
+        _validate_gpu_device(s)
         labels = np.zeros(n, dtype=np.int64)
         centroids = data.mean(axis=0, keepdims=True)
         backend = "none"
@@ -542,6 +555,16 @@ def _by_type(
         mapped[refs] = -(ref_idx[-mapped[refs] - 2] + 2)  # the type's reference index -> the global one
         absorber[rows], score[rows] = mapped, sub_s
     return absorber, score
+
+
+def _validate_gpu_device(s: _Settings) -> None:
+    """For an input checked on the CPU because it is small (or one cluster): a GPU ``device``
+    without a usable GPU of that kind still raises, as everywhere else, unless ``cpu_fallback=True``
+    (small inputs are compared on the CPU, faster for them than starting a GPU)."""
+    if s.backend is None and s.device in _backend.GPU_DEVICES and not s.cpu_fallback:
+        problem = _backend.gpu_problem(s.device)
+        if problem is not None:
+            raise RuntimeError(problem)
 
 
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
