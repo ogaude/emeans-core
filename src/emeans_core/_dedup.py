@@ -155,6 +155,8 @@ class _Settings:
     deterministic: bool
     gpu_threshold: float
     block_size: int
+    cpu_fallback: bool | None = None
+    unused_threshold: float | None = None
 
 
 def dedup(
@@ -177,6 +179,8 @@ def dedup(
     deterministic: bool = False,
     gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
     block_size: int = 1024,
+    cpu_fallback: bool | None = None,
+    unused_threshold: float | None = None,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -210,6 +214,9 @@ def dedup(
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
         gpu_threshold: With ``device="auto"``, use a GPU only when ``n * k`` reaches this value.
         block_size: Rows compared per matrix product; bounds peak memory, not results.
+        cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
+            (``None``: only with ``device="auto"``); see ``fit``. Fallbacks are reported in ``info``.
+        unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -232,6 +239,8 @@ def dedup(
         raise ValueError(msg)
     _backend.check_device(device)
     _backend.check_precision(precision)
+    if unused_threshold is not None:
+        _backend.resolve_unused_threshold(unused_threshold, 3)  # validates the range only
     if init not in _backend.INITS:
         msg = f"init must be one of {_backend.INITS}, got {init!r}"
         raise ValueError(msg)
@@ -276,6 +285,8 @@ def dedup(
         deterministic=deterministic,
         gpu_threshold=gpu_threshold,
         block_size=block_size,
+        cpu_fallback=cpu_fallback,
+        unused_threshold=unused_threshold,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -295,6 +306,8 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         deterministic=s.deterministic,
         gpu_threshold=s.gpu_threshold,
         init=s.init,
+        cpu_fallback=s.cpu_fallback,
+        unused_threshold=s.unused_threshold,
     )
 
 
@@ -337,6 +350,8 @@ def _block(
             splits += 1
             if backend == "none":  # num_clusters=1 but the batch was too large: clustering did run
                 backend, info = sub.backend, {**dict(sub.info), **info}
+            elif sub.info.get("fallback_code") and not info.get("fallback_code"):  # a re-split fell back
+                info["fallback_code"], info["fallback_reason"] = sub.info["fallback_code"], sub.info["fallback_reason"]
             # sub-cluster 0 keeps id c; the others get new ids
             new_ids = np.concatenate([[c], np.arange(total, total + sub_k - 1)])
             labels[rows] = new_ids[sub.labels]
@@ -425,6 +440,7 @@ def _analyse(
         ref_labels=ref_labels,
         block=s.block_size,
         device="gpu" if backend == "gpu" else "cpu",
+        notes=info,
     )
     visited = np.zeros(n, dtype=bool)
     visited[order] = True

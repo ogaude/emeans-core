@@ -1,0 +1,211 @@
+"""The run report (``FitOutput.info``), fallback control and the fit options added in 0.2.0."""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+import numpy as np
+import pytest
+
+from emeans_core import _backend, _dedup_core, dedup, fit
+from tests.conftest import blobs, near_duplicates
+
+
+def _broken_gpu(*args: object, **kwargs: object) -> None:
+    raise RuntimeError("HIP error: invalid device function")
+
+
+def test_cpu_report_has_every_key() -> None:
+    x = blobs(4, 50, dim=16)
+    out = fit(x, 4, spherical=True, device="cpu")
+    assert set(out.info) == set(_backend.INFO_KEYS)
+    info = out.info
+    assert info["backend_detail"] == "cpu"
+    assert info["device_name"] == "cpu"
+    assert info["assignment_backend"] == "faiss"
+    assert info["n_train"] == 200
+    assert info["unused_threshold"] == 0.1
+    assert info["fallback_code"] is None
+    assert info["fallback_reason"] is None
+    assert info["transfer_ns"] is None
+    assert info["torch_version"] is None
+    assert info["emeans_rocm_version"] is None
+    assert info["train_ns"] > 0
+    assert info["assign_ns"] > 0
+    assert info["faiss_version"]
+    assert isinstance(info["recipe"], dict)
+    assert info["recipe"]["unused_threshold"] == 0.1
+    assert isinstance(info["alpha0"], float)
+    assert isinstance(info["n_splits"], int)
+    assert isinstance(info["imbalance"], float)
+    assert info["init"] == "k-means++"
+
+
+@pytest.mark.gpu
+def test_gpu_report_has_every_key() -> None:
+    x = blobs(8, 100, dim=32, spread=0.2)
+    out = fit(x, 8, spherical=True, device="cuda")
+    assert set(out.info) == set(_backend.INFO_KEYS)
+    info = out.info
+    assert out.backend == "gpu"
+    assert info["backend_detail"].startswith("gpu-")
+    assert info["device_name"] not in (None, "cpu")
+    assert info["torch_version"]
+    assert info["transfer_ns"] is not None
+    assert info["assign_ns"] > 0
+    assert info["fallback_code"] is None
+
+
+def test_auto_fallback_is_reported(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        out = fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0)
+    assert out.backend == "cpu"
+    assert out.info["fallback_code"] == "gpu_error"
+    assert "RuntimeError: HIP error: invalid device function" in out.info["fallback_reason"]
+    assert "falling back to the CPU backend" in caplog.text
+
+
+def test_cpu_fallback_false_raises_in_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    with pytest.raises(RuntimeError, match="HIP error"):
+        fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0, cpu_fallback=False)
+
+
+def test_cpu_fallback_true_allows_cuda_to_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    out = fit(blobs(2, 3), 2, spherical=True, device="cuda", cpu_fallback=True)
+    assert out.info["fallback_code"] == "gpu_error"
+    with pytest.raises(RuntimeError, match="HIP error"):  # the default for "cuda" stays: raise
+        fit(blobs(2, 3), 2, spherical=True, device="cuda")
+
+
+def test_missing_gpu_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
+    x = blobs(2, 3)
+    above = fit(x, 2, spherical=True, device="auto", gpu_threshold=0)
+    assert above.info["fallback_code"] == "no_gpu"
+    assert above.info["fallback_reason"].endswith("used the CPU")
+    below = fit(x, 2, spherical=True, device="auto", gpu_threshold=1e9)  # never meant for a GPU
+    assert below.info["fallback_code"] is None
+    cuda = fit(x, 2, spherical=True, device="cuda", cpu_fallback=True)
+    assert cuda.info["fallback_code"] == "no_gpu"
+    with pytest.raises(RuntimeError, match="no GPU is visible"):
+        fit(x, 2, spherical=True, device="cuda")
+
+
+def test_unused_threshold() -> None:
+    x = blobs(4, 50, dim=16)
+    off = fit(x, 4, spherical=True, device="cpu", unused_threshold=0)
+    assert off.info["unused_threshold"] == 0.0
+    assert off.info["recipe"]["unused_threshold"] == 0.0
+    custom = fit(x, 4, spherical=True, device="cpu", unused_threshold=0.25)
+    assert custom.info["recipe"]["unused_threshold"] == 0.25
+    low_d = fit(blobs(2, 20, dim=2), 2, spherical=True, device="cpu")
+    assert low_d.info["unused_threshold"] == 0.0  # the default rule: no revival for d <= 2
+    for bad in (-0.1, 1.0, 1.5):
+        with pytest.raises(ValueError, match="unused_threshold must be in"):
+            fit(x, 4, spherical=True, device="cpu", unused_threshold=bad)
+
+
+def test_max_points_per_centroid_trains_on_a_subset() -> None:
+    x = blobs(5, 200, dim=16)
+    out = fit(x, 5, spherical=True, device="cpu", max_points_per_centroid=40)
+    assert out.info["n_train"] == 200
+    assert out.labels.shape == (1000,)  # every row is still labelled
+    full = fit(x, 5, spherical=True, device="cpu", max_points_per_centroid=1000)
+    assert full.info["n_train"] == 1000
+    for bad in (0, -1, 2.5, True):
+        with pytest.raises(ValueError, match="max_points_per_centroid"):
+            fit(x, 5, spherical=True, device="cpu", max_points_per_centroid=bad)  # type: ignore[arg-type]
+
+
+def test_init_centroids_hook() -> None:
+    x = blobs(6, 40, dim=16)
+    seeds = _backend.kmeans_plusplus(x, 6, 3)
+    given = fit(x, 6, spherical=True, device="cpu", seed=3, _init_centroids=seeds)
+    assert given.info["init"] == "given"
+    kpp = fit(x, 6, spherical=True, device="cpu", seed=3, init="k-means++")
+    assert np.array_equal(given.centroids, kpp.centroids)  # same starting point, same run
+    assert np.array_equal(given.labels, kpp.labels)
+    with pytest.raises(ValueError, match="_init_centroids"):
+        fit(x, 6, spherical=True, device="cpu", _init_centroids=seeds[:5])
+    bad = seeds.copy()
+    bad[0, 0] = np.nan
+    with pytest.raises(ValueError, match="_init_centroids"):
+        fit(x, 6, spherical=True, device="cpu", _init_centroids=bad)
+
+
+def test_dedup_passes_the_options_and_reports_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
+    report = dedup(x, num_clusters=10, device="cpu", unused_threshold=0.2)
+    assert report.info["unused_threshold"] == 0.2
+    assert report.info["fallback_code"] is None
+    with pytest.raises(ValueError, match="unused_threshold must be in"):
+        dedup(x, num_clusters=10, device="cpu", unused_threshold=1.0)
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    fallen = dedup(x, num_clusters=10, device="auto", gpu_threshold=0)
+    assert fallen.info["fallback_code"] == "gpu_error"
+    with pytest.raises(RuntimeError, match="HIP error"):
+        dedup(x, num_clusters=10, device="auto", gpu_threshold=0, cpu_fallback=False)
+
+
+def test_dedup_resplit_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first fit stays on the CPU (below the threshold); a re-split crosses it and falls back."""
+    x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    calls: list[int] = []
+    resolve = _backend.resolve_device
+
+    def first_on_cpu(device: str, n: int, k: int, gpu_threshold: float) -> str:
+        calls.append(n)
+        return "cpu" if len(calls) == 1 else resolve(device, n, k, 0)
+
+    monkeypatch.setattr(_backend, "resolve_device", first_on_cpu)
+    report = dedup(x, num_clusters=2, max_cluster_size=200, device="auto")
+    assert report.info["resplits"] >= 1
+    assert report.info["fallback_code"] == "gpu_error"
+
+
+def test_dedup_check_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_gpu_sims(self: object, x: np.ndarray) -> None:
+        raise RuntimeError("HIP out of memory")
+
+    monkeypatch.setattr(_dedup_core._GpuSims, "__init__", no_gpu_sims)
+    x, _ = near_duplicates(300, 0.3, dim=16, noise=0.1, seed=1)
+    notes: dict[str, object] = {}
+    order = np.arange(len(x))
+    probes = np.zeros((len(x), 1), dtype=np.int64)
+    gpu = _dedup_core.leader_dedup(x, order, probes, 0.9, device="gpu", notes=notes)
+    cpu = _dedup_core.leader_dedup(x, order, probes, 0.9, device="cpu")
+    assert notes["check_fallback_reason"] == "GPU duplicate check failed (RuntimeError: HIP out of memory)"
+    assert np.array_equal(gpu[0], cpu[0])
+
+
+@pytest.mark.gpu
+def test_deterministic_fits_in_threads_restore_the_torch_setting() -> None:
+    import torch
+
+    before = torch.are_deterministic_algorithms_enabled()
+    x = blobs(8, 200, dim=32, spread=0.2)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            fit(x, 8, spherical=True, device="cuda", deterministic=True)
+        except BaseException as error:  # pragma: no cover - reported below
+            errors.append(error)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert torch.are_deterministic_algorithms_enabled() == before

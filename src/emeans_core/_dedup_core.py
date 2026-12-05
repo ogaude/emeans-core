@@ -89,6 +89,7 @@ def leader_dedup(
     block: int = 1024,
     tile: int = 8192,
     device: str = "cpu",
+    notes: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(absorber, score)`` for every row of ``x``.
 
@@ -105,6 +106,8 @@ def leader_dedup(
         tile: Kept rows compared per matrix product.
         device: ``"gpu"`` computes the candidate similarities on the GPU (FP32, torch; any probe
             count); the CPU is used otherwise, and if the GPU fails.
+        notes: When given, receives ``check_fallback_reason`` if the GPU check failed and the CPU
+            redid it.
     """
     n, d = x.shape
     absorber = np.full(n, KEPT, dtype=np.int64)
@@ -114,7 +117,7 @@ def leader_dedup(
     cut = np.float32(threshold - TOL)
     kept: dict[int, _Kept] = {}
     _seed_reference(kept, d, ref_x, ref_labels)
-    _by_row(x, order, probes, cut, kept, absorber, score, block=block, tile=tile, device=device)
+    _by_row(x, order, probes, cut, kept, absorber, score, block=block, tile=tile, device=device, notes=notes)
     np.clip(score, -1.0, 1.0, out=score)
     return absorber, score
 
@@ -190,6 +193,7 @@ def _by_row(
     tile: int = 8192,
     top: int = 8,
     device: str = "cpu",
+    notes: dict[str, Any] | None = None,
 ) -> None:
     """The leader rule in two passes (one or several probes per row).
 
@@ -254,6 +258,8 @@ def _by_row(
             from emeans_core._backend import warn_once
 
             warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
+            if notes is not None:
+                notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
             found = None
     if found is None:
         found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
