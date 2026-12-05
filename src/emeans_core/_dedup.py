@@ -240,7 +240,11 @@ def dedup(
         gpu_threshold: With ``device="auto"``, use a GPU only when ``n * k`` reaches this value.
         block_size: Rows compared per matrix product; bounds peak memory, not results.
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
-            (``None``: only with ``device="auto"``); see ``fit``. Fallbacks are reported in ``info``.
+            (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
+            ``blocking=``, whether ``device="cuda"`` may run the check on the CPU when no GPU is
+            visible. A GPU duplicate check that fails once started is always redone on the CPU
+            (same FP32 answer, as in 0.1), reported in ``info["check_fallback_reason"]``.
+            Fallbacks are reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).

@@ -318,6 +318,11 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   `"auto"`; `cpu_fallback=True` lets `"cuda"` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
+- In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
+  the duplicate check when no clustering runs (`exact=True`, `blocking=`). A GPU duplicate check
+  that fails once started (out of memory, a driver error) is always redone on the CPU, which
+  gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
+  why.
 - Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
   memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory,
   the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
