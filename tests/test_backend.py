@@ -247,3 +247,24 @@ def test_fp32_matmul_reduced(
 ) -> None:
     torch = _fake_torch(matmul_new=matmul_new, global_new=global_new, legacy=legacy, allow_tf32=allow_tf32)
     assert _backend.fp32_matmul_reduced(torch) is reduced
+
+
+def test_emeans_core_imports_faiss_before_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """torch imported before faiss slows faiss CPU fits: emeans-core's own import loads faiss first."""
+    imported: list[str] = []
+
+    def record(name: str) -> object:
+        imported.append(name)
+        return object()
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(_backend.importlib, "import_module", record)
+    _backend.reset_backend_cache()
+    _backend._torch()
+    assert imported == ["faiss", "torch"]
+    _backend.reset_backend_cache()
+    imported.clear()
+    monkeypatch.setitem(sys.modules, "torch", object())  # the application loaded torch already
+    _backend._torch()
+    assert imported == ["torch"]  # nothing to gain from faiss now
+    _backend.reset_backend_cache()
