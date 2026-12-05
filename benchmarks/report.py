@@ -56,12 +56,11 @@ defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backen
 emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent either way; the
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
-One cell moved more: the GPU fp16 dedup of 1,000,000 x 1024 rows (10.0 s end to end against
-8.2 s; training time unchanged). It is the run with the most host memory (about 13.6 GiB), the
-machine had swap in use at the time, and timing 0.1.1 and 0.2.0 alternately on it in the same
-session gave the same, much more variable times for both, so the difference comes from the
-machine's memory state, not from the code. The 1,000,000 x 768 fp16 run, slow in the first pass
-for the same reason, was repeated with more free memory and is back at its earlier time.
+The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory,
+up to about 13.6 GiB) were slow in the first pass while the machine was short of free memory
+(10.0 s against 8.2 s at d=1024, training time unchanged; timing 0.1.1 and 0.2.0 alternately gave
+the same times for both). They were repeated with more free memory (the d=1024 case at commit
+`d5523da`, same code) and the tables show those runs; the slow records stay in the file.
 """
 
 

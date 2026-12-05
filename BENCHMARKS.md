@@ -14,12 +14,11 @@ defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backen
 emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent either way; the
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
-One cell moved more: the GPU fp16 dedup of 1,000,000 x 1024 rows (10.0 s end to end against
-8.2 s; training time unchanged). It is the run with the most host memory (about 13.6 GiB), the
-machine had swap in use at the time, and timing 0.1.1 and 0.2.0 alternately on it in the same
-session gave the same, much more variable times for both, so the difference comes from the
-machine's memory state, not from the code. The 1,000,000 x 768 fp16 run, slow in the first pass
-for the same reason, was repeated with more free memory and is back at its earlier time.
+The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory,
+up to about 13.6 GiB) were slow in the first pass while the machine was short of free memory
+(10.0 s against 8.2 s at d=1024, training time unchanged; timing 0.1.1 and 0.2.0 alternately gave
+the same times for both). They were repeated with more free memory (the d=1024 case at commit
+`d5523da`, same code) and the tables show those runs; the slow records stay in the file.
 
 ## Methodology
 
@@ -43,7 +42,7 @@ for the same reason, was repeated with more free memory and is back at its earli
 
 Unit Gaussian rows with 10% injected noisy copies (cosine to the original about 0.94-0.995), threshold 0.92, `num_clusters=round(sqrt(n))`, `neighbor_clusters=1`, `max_cluster_size=4096`, keep first. End-to-end time per call of `dedup` (median; records made by emeans-langchain time `EMeansDedupTransformer.find_duplicates_vectors`, the same code).
 
-- **dev-gpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: AMD Radeon RX 9060 XT (15.92 GiB, gfx1200, torch HIP 7.16.26385, system ROCm 10.2.0); CachyOS, kernel 7.3.6-3-cachyos, bare-metal-or-vm; Python 3.12.13; emeans-core 0.2.0, emeans-rocm 0.2.11, faiss-cpu 1.16.0, numpy 2.5.5, torch 2.14.0+rocm10.1.0; BLAS scipy-openblas; emeans-core git 4888d4c2e1
+- **dev-gpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: AMD Radeon RX 9060 XT (15.92 GiB, gfx1200, torch HIP 7.16.26385, system ROCm 10.2.0); CachyOS, kernel 7.3.6-3-cachyos, bare-metal-or-vm; Python 3.12.13; emeans-core 0.2.0, emeans-rocm 0.2.11, faiss-cpu 1.16.0, numpy 2.5.5, torch 2.14.0+rocm10.1.0; BLAS scipy-openblas; emeans-core git d5523da0b0
 - **dev-cpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: none used; CachyOS, kernel 7.3.6-3-cachyos, bare-metal-or-vm; Python 3.12.13; emeans-core 0.2.0, faiss-cpu 1.16.0, numpy 2.5.5; BLAS scipy-openblas; emeans-core git 4888d4c2e1
 
 | n | d | cpu fp32 | cuda fp32 | cuda bf16 | cuda fp16 |
@@ -53,7 +52,7 @@ Unit Gaussian rows with 10% injected noisy copies (cosine to the original about 
 | 100,000 | 1024 | 5.31 s | 779.8 ms | 743.4 ms | 767.0 ms |
 | 1,000,000 | 384 | 36.67 s | 3.97 s | 3.48 s | 3.68 s |
 | 1,000,000 | 768 | 68.16 s | 6.82 s | 5.70 s | 6.20 s |
-| 1,000,000 | 1024 | 88.93 s | 8.47 s | 7.15 s | 10.00 s |
+| 1,000,000 | 1024 | 88.93 s | 8.47 s | 7.15 s | 7.57 s |
 
 Compute-only (e-means training), peak memory and quality:
 
@@ -82,7 +81,7 @@ Compute-only (e-means training), peak memory and quality:
 | 1,000,000 | 1024 | cpu fp32 | 60.94 s | 8605.6 MiB | - | 100.0% | 98.4% | 1000 | reference |
 | 1,000,000 | 1024 | cuda fp32 | 1.82 s | 10224.4 MiB | 4323.1 MiB | 100.0% | 98.4% | 1000 | 0.000 |
 | 1,000,000 | 1024 | cuda bf16 | 491.9 ms | 10245.1 MiB | 4443.5 MiB | 100.0% | 98.4% | 1000 | 0.000 |
-| 1,000,000 | 1024 | cuda fp16 | 321.0 ms | 13938.0 MiB | 5971.4 MiB | 100.0% | 98.4% | 1000 | 0.000 |
+| 1,000,000 | 1024 | cuda fp16 | 322.2 ms | 13764.5 MiB | 5971.4 MiB | 100.0% | 98.4% | 1000 | 0.000 |
 
 Verdict per reduced precision (GPU; safe = recall within 1 point and precision within 0.1 point of GPU FP32, inertia within 1% of the FP32 CPU fit). ARI is near 0 for every GPU run, FP32 included: these random vectors have no cluster structure, so equally good fits label points differently.
 
