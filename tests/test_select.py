@@ -223,8 +223,19 @@ def test_probe_results_are_cached_except_transient_failures(counted_probe: list[
     _select.probe("r1", "ok", "bf16")  # another precision is another key
     assert counted_probe.count(("ok", "bf16")) == 1
     _select.probe("r1", "ok", "bf16", "faiss")  # so is another engine under the same rung name
-    _select.probe("r1", "ok", "bf16", None, (False,))  # and another set of spherical modes
-    assert counted_probe.count(("ok", "bf16")) == 3
+    assert counted_probe.count(("ok", "bf16")) == 2
+    _select.probe("r2", "broken", "bf16")
+    _select.probe("r2", "broken", "bf16", None, (False,))  # and another set of spherical modes
+    assert counted_probe.count(("broken", "bf16")) == 2
+
+
+def test_a_pass_in_both_modes_answers_one_mode(counted_probe: list[tuple[str, str]]) -> None:
+    assert _select.probe("r1", "ok", "fp32").ok  # both modes, as GPU selection probes
+    assert _select.probe("r1", "ok", "fp32", None, (False,)).ok
+    assert counted_probe.count(("ok", "fp32")) == 1
+    assert not _select.probe("r2", "broken", "fp32").ok  # a failure in both says nothing about one
+    _select.probe("r2", "broken", "fp32", None, (True,))
+    assert counted_probe.count(("broken", "fp32")) == 2
 
 
 def test_resetting_the_backend_cache_forgets_probes(counted_probe: list[tuple[str, str]]) -> None:
@@ -341,3 +352,33 @@ def test_real_native_rungs_train(rung_name: str) -> None:
     if rung_name == "native-stock":
         assert out.info["engine"].startswith("faiss.contrib.e_means")
         assert out.info["emeans_rocm_version"] is None
+
+
+class _DeferredCallError(Exception):
+    """Like torch.cuda.DeferredCudaCallError: a plain Exception subclass, not a RuntimeError."""
+
+
+def test_any_gpu_start_up_failure_means_no_usable_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Cuda:
+        @staticmethod
+        def current_device() -> int:
+            raise _DeferredCallError("queued seed call failed")
+
+    class _Torch:
+        __version__ = "2.14.0"
+        version = type("v", (), {"hip": None, "cuda": "13.0"})()
+        cuda = _Cuda()
+
+    env = _select._torch_environment(_Torch(), True, False)
+    assert env.gpu_available is False
+    assert env.mismatch_reason == "PyTorch could not initialise the GPU: _DeferredCallError: queued seed call failed"
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_select, "detect_environment", lambda: env)
+    assert _backend.gpu_usable() is False
+    assert _backend.no_gpu_message().endswith("_DeferredCallError: queued seed call failed")
+
+    def explode() -> _select.EnvInfo:
+        raise _DeferredCallError("boom")
+
+    monkeypatch.setattr(_select, "detect_environment", explode)
+    assert _backend.gpu_usable() is False  # never raises

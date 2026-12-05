@@ -330,12 +330,17 @@ def test_the_duplicate_check_follows_gpu_selection(monkeypatch: pytest.MonkeyPat
     from emeans_core import _backend, _select
 
     monkeypatch.setattr(_backend, "gpu_available", lambda: True)
-    broken = _select.EnvInfo(torch_importable=True, gpu_available=False, is_rocm=False, emeans_rocm=False)
+    reason = "PyTorch could not initialise the GPU: RuntimeError: driver mismatch"
+    broken = _select.EnvInfo(
+        torch_importable=True, gpu_available=False, is_rocm=False, emeans_rocm=False, mismatch_reason=reason
+    )
     monkeypatch.setattr(_select, "detect_environment", lambda: broken)
     x = blobs(4, 30)
     assert dedup(x, threshold=0.9, exact=True, gpu_threshold=0).info["check_device"] == "cpu"
-    with pytest.raises(RuntimeError, match="no GPU is visible"):
+    with pytest.raises(RuntimeError, match="no usable GPU: PyTorch could not initialise the GPU"):
         dedup(x, threshold=0.9, exact=True, device="cuda")
+    fallback = dedup(x, threshold=0.9, exact=True, device="cuda", cpu_fallback=True).info
+    assert fallback["check_fallback_reason"] == f"no usable GPU: {reason}"
 
 
 def test_empty_input_reports_the_always_present_keys() -> None:

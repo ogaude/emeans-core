@@ -29,7 +29,7 @@ class BlockSimilarities:
         x: ``(n, d)`` rows (unit norm for cosine similarities); copied to FP32.
         threshold: The similarity callers test against; GPU cells at or above
             ``threshold - margin`` are made exact when products may run in reduced precision.
-        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` when no GPU is visible).
+        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` naming the reason when no GPU is usable).
         verify: Force the reduced-precision recomputation on or off; ``None`` reads the host's
             torch settings (``fp32_matmul_reduced``).
 
@@ -57,7 +57,7 @@ class BlockSimilarities:
         self.reduced = False
         if device == "cuda":
             if not _backend.gpu_usable():
-                msg = "device='cuda' was requested but no usable GPU is visible to torch"
+                msg = _backend.no_gpu_message()
                 raise RuntimeError(msg)
             self.torch = _backend._torch()
             self.reduced = _backend.fp32_matmul_reduced(self.torch) if verify is None else bool(verify)

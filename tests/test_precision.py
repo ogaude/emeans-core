@@ -181,3 +181,5 @@ def test_real_fp16_nearest_matches_fp32_away_from_ties(m: int) -> None:
     clear = sims[:, 0] - sims[:, 1] > 1e-2  # nearest centroid not a near-tie at float16 resolution
     assert np.array_equal(half[clear, 0], exact[clear, 0])
     assert (half[:, 0] == exact[:, 0]).mean() > 0.99
+    rows = list(x[:500])  # a list of rows works like the matrix, as on the other paths
+    assert np.array_equal(nearest_centroids(rows, c, m, device="cuda", precision="fp16"), half[:500])

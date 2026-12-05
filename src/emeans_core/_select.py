@@ -252,6 +252,15 @@ def detect_environment() -> EnvInfo:
     return env
 
 
+def no_gpu_detail(env: EnvInfo) -> str:
+    """Why ``env`` has no usable GPU, for errors and fallback reasons."""
+    if env.mismatch_reason is not None:
+        return env.mismatch_reason
+    if not env.torch_importable and not _backend._find_spec("torch"):
+        return "PyTorch is not installed"
+    return "no GPU visible to PyTorch"
+
+
 def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInfo:
     version = getattr(torch, "version", None)
     hip_version = getattr(version, "hip", None)
@@ -266,7 +275,7 @@ def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInf
             else:
                 major, minor = torch.cuda.get_device_capability(current)
                 arch = f"sm_{major}{minor}"
-        except (OSError, RuntimeError) as error:
+        except Exception as error:  # any start-up failure (DeferredCudaCallError...): not usable
             available = False
             init_error = f"PyTorch could not initialise the GPU: {type(error).__name__}: {error}"
     amd_node, nvidia_node = _device_nodes()
@@ -403,11 +412,16 @@ def probe(
 
     Probes of one key run one at a time; different keys don't wait for each other. A failure that
     mentions running out of memory or a busy device is not remembered, and torch's
-    ``OutOfMemoryError`` propagates (never remembered).
+    ``OutOfMemoryError`` propagates (never remembered). A remembered pass in both modes answers
+    a question about one mode without probing again.
     """
     key = (rung_name, engine, assignment_backend, precision, modes)
+    both = (rung_name, engine, assignment_backend, precision, BOTH_MODES)
     with _probe_lock:
         cached = _probe_cache.get(key)
+        if cached is None and set(modes) <= set(BOTH_MODES):
+            passed = _probe_cache.get(both)
+            cached = passed if passed is not None and passed.ok else None
         if cached is not None:
             return cached
         key_lock = _probe_key_locks.setdefault(key, threading.Lock())
@@ -539,12 +553,7 @@ def select_backend(
         return CPU
     env = detect_environment()
     if not env.gpu_available:
-        if env.mismatch_reason is not None:
-            detail = env.mismatch_reason
-        elif not env.torch_importable and not _backend._find_spec("torch"):
-            detail = "PyTorch is not installed"
-        else:
-            detail = "no GPU visible to PyTorch"
+        detail = no_gpu_detail(env)
         if device == "cuda":
             msg = f"device='cuda' was requested but no GPU is visible to torch: {detail}"
             raise RuntimeError(msg)

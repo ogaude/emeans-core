@@ -133,8 +133,8 @@ def test_exact_top_slices_count_the_centroids(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_fp16_chunks_count_the_dimension() -> None:
-    assert _backend._fp16_chunk_rows(1024, 100) * (6 * 1024 + 2 * 100) <= 1e9
-    assert _backend._fp16_chunk_rows(8, 10) * (6 * 8 + 2 * 10) <= 1e9
+    assert _backend._fp16_chunk_rows(1024, 100) * (2 * 1024 + 2 * 100) <= 1e9
+    assert _backend._fp16_chunk_rows(8, 10) * (2 * 8 + 2 * 10) <= 1e9
     assert _backend._fp16_chunk_rows(1 << 20, 1 << 20) == 1024  # never fewer than 1024 rows
 
 

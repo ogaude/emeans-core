@@ -239,12 +239,28 @@ def gpu_available() -> bool:
 def gpu_usable() -> bool:
     """Whether a GPU can be used: torch sees one (``gpu_available``) and could start it (GPU
     selection's ``detect_environment``). Every explicit GPU path checks this, so a GPU that torch
-    reports but cannot initialise gives the same clear error everywhere."""
-    if not gpu_available():
-        return False
-    from emeans_core._select import detect_environment  # lazy: _select imports this module
+    reports but cannot initialise gives the same clear error everywhere. Never raises."""
+    try:
+        if not gpu_available():
+            return False
+        from emeans_core._select import detect_environment  # lazy: _select imports this module
 
-    return detect_environment().gpu_available
+        return detect_environment().gpu_available
+    except Exception as error:  # a check must not break the caller: no usable GPU
+        logger.debug("GPU check failed: %s", error)
+        return False
+
+
+def no_gpu_message() -> str:
+    """The ``device='cuda'`` error when ``gpu_usable()`` is false, with the reason GPU selection
+    found (a torch build for the other vendor, a GPU that could not start...)."""
+    try:
+        from emeans_core._select import detect_environment, no_gpu_detail
+
+        detail = no_gpu_detail(detect_environment())
+    except Exception:
+        detail = "no GPU visible to PyTorch"
+    return f"device='cuda' was requested but no usable GPU: {detail}"
 
 
 def gpu_engine(engine: str | None = None) -> Any:
@@ -951,19 +967,20 @@ def nearest_centroids(
 
 
 def _fp16_chunk_rows(d: int, k: int) -> int:
-    """Rows per chunk of ``_nearest_centroids_fp16``: float32 rows (4d bytes), their float16 copy
-    (2d) and float16 scores (2k) take about 1 GB, and at least 1024 rows."""
-    return max(1024, int(1e9 // (6 * d + 2 * k)))
+    """Rows per chunk of ``_nearest_centroids_fp16``: on the GPU, the float16 rows (2d bytes; torch
+    converts on the host before the copy) and float16 scores (2k) take about 1 GB, and at least
+    1024 rows."""
+    return max(1024, int(1e9 // (2 * d + 2 * k)))
 
 
 def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
     """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
     ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. A chunk holds about 1 GB on the GPU:
-    its float32 rows, their float16 copy and the float16 scores."""
+    its float16 rows and float16 scores. ``x`` may be any sequence of rows."""
     torch = _torch()
     c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda", torch.float16)
     out = np.empty((len(x), m), dtype=np.int64)
-    step = _fp16_chunk_rows(x.shape[1], len(centroids))
+    step = _fp16_chunk_rows(c.shape[1], len(centroids))  # from the centroids: x may be a list of rows
     for begin in range(0, len(x), step):
         rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + step], dtype=np.float32))
         scores = rows.to("cuda", torch.float16) @ c.T

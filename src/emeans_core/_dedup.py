@@ -496,7 +496,8 @@ def _by_type(
     """Run the check once per type, on the rows (and reference rows) of that type only.
 
     Rows are grouped once, and each type runs on a compact copy of its own rows (vectors and
-    probes, in keep order), so the work per type follows its size, not the input's."""
+    probes, in keep order) with the clusters it touches renumbered from 0, so the work per type
+    follows its own rows and clusters, not the input's."""
     assert s.types is not None
     n = len(s.types)
     in_types = np.asarray([str(t) for t in s.types], dtype=object)
@@ -523,7 +524,14 @@ def _by_type(
             ref_idx = np.sort(ref_by[lo:hi])
             rx, rl = ref_x[ref_idx], ref_labels[ref_idx]
         local = np.arange(len(rows), dtype=np.int64)
-        sub_a, sub_s = run(unit[rows], local, probes[rows], rx, rl)
+        ps = probes[rows]
+        # Renumber the clusters this type touches 0..c-1 (order kept), so work follows the type's
+        # own clusters, not the whole clustering.
+        touched = np.unique(ps if rl is None else np.concatenate([ps.ravel(), rl]))
+        ps = np.searchsorted(touched, ps).astype(probes.dtype)
+        if rl is not None:
+            rl = np.searchsorted(touched, rl)
+        sub_a, sub_s = run(unit[rows], local, ps, rx, rl)
         mapped = sub_a.copy()
         kept_rows = mapped >= 0
         mapped[kept_rows] = rows[mapped[kept_rows]]  # the type's local index -> the input's
@@ -543,12 +551,12 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
         if _backend.gpu_usable():
             info["check_device"] = "gpu"
             return
+        msg = _backend.no_gpu_message()
         if not s.cpu_fallback:  # None means False with device="cuda", as in fit
-            msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
             raise RuntimeError(msg)
-        _backend.warn_once("dedup-no-gpu", "device='cuda' but no GPU is visible; the duplicate check runs on the CPU")
+        _backend.warn_once("dedup-no-gpu", "%s; the duplicate check runs on the CPU", msg)
         info["check_device"] = "cpu"
-        info["check_fallback_reason"] = "no GPU visible to torch"
+        info["check_fallback_reason"] = msg.removeprefix("device='cuda' was requested but ")
     elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:
