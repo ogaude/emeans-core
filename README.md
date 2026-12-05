@@ -46,6 +46,27 @@ faiss.
 faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**. GPU
 tests skip themselves when torch sees no GPU.
 
+### Dependency versions
+
+`numpy>=2.0,<3` and `faiss-cpu>=1.16.0,<2` are the only dependencies, capped below their next
+major version on purpose:
+
+- **faiss-cpu.** The CPU engine is `faiss.contrib.e_means`, a contrib module that this package
+  imports by path, with `faiss.knn` and faiss's OpenMP thread controls. Contrib modules sit
+  outside faiss's core API, and a major release is where a module path or a constructor
+  argument would change. Under the cap, an incompatible faiss can't arrive with a routine
+  `pip install -U`. The floor, 1.16.0, is the faiss release the parity baseline was recorded with.
+- **numpy.** Results are meant to be reproducible for a given seed. The parity test compares
+  centroids, labels and duplicate decisions bit for bit with emeans-langchain 0.1.1, and its
+  baseline is strict only under the numpy and faiss versions it was recorded with. numpy does not
+  promise the same random streams or rounding across releases, and a major release is the most
+  likely to change them, so a new major is adopted only after the test suite and the parity
+  comparison have run against it.
+- **The cost.** A cap can hold back an application that wants the new major. When numpy 3 or
+  faiss 2 ships, the cap is raised in a release once the tests pass against it, with the
+  CHANGELOG noting any change of results. The integrations set floors only and inherit these
+  caps through emeans-core.
+
 ## Examples
 
 ### Near-duplicate rows of a matrix
@@ -175,7 +196,7 @@ private.
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
-| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
+| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, each row's score against its centroid (`scores`: inner product when spherical, else squared distance), backend, precision, and a run report in `info` (see [Run report](#run-report)) |
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize, *, normalize_dtype=np.float32, ids=None)`, `l2_normalize(x, *, dtype=np.float32, ids=None)`, `as_matrix(vectors, *, ids=None)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise). `dtype=np.float64` computes the norm in float64 before the FP32 cast (emeans-haystack's steps, bit for bit); `ids` makes errors name document ids |

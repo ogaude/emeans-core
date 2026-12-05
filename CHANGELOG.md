@@ -50,6 +50,9 @@ nothing is removed.
   recipe). Spherical runs need emeans-rocm; stock faiss trains them in fp32 with a warning.
 - `nearest_centroids(precision="fp16")`: float16 scores on the GPU (`metric="ip"`), repeated
   argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
+- `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
+  as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
+- README: a "Dependency versions" section on why `numpy<3` and `faiss-cpu<2` are capped.
 - `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
   scores and int64 labels.
