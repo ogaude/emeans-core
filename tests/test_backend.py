@@ -272,3 +272,28 @@ def test_emeans_core_imports_faiss_before_torch(monkeypatch: pytest.MonkeyPatch)
     _backend._torch()
     assert imported == ["torch"]  # nothing to gain from faiss now
     _backend.reset_backend_cache()
+
+
+_ORDER_SCRIPT = """
+import hashlib, sys, warnings
+import numpy as np
+from emeans_core import _backend
+warnings.simplefilter("ignore")
+x = np.random.default_rng(0).standard_normal((100_000, 384)).astype(np.float32)
+x /= np.linalg.norm(x, axis=1, keepdims=True)
+if sys.argv[1] == "gpu-first":
+    _backend.fit(x[:20_000], 141, spherical=True, seed=1, device="gpu")  # emeans-core loads torch
+fit = _backend.fit(x, 316, spherical=True, seed=1234, device="cpu")
+print(hashlib.sha256(fit.centroids.tobytes()).hexdigest())
+"""
+
+
+@pytest.mark.gpu
+def test_cpu_fits_after_emeans_core_loads_torch_match_a_torch_free_process() -> None:
+    """With torch loaded before faiss, faiss's threads summed in another order and multithreaded CPU
+    fits gave other centroids (seen at this size with 0.2.0's earlier import order)."""
+    runs = [
+        subprocess.run([sys.executable, "-c", _ORDER_SCRIPT, mode], capture_output=True, text=True, check=True)
+        for mode in ("none", "gpu-first")
+    ]
+    assert runs[0].stdout.strip() == runs[1].stdout.strip()

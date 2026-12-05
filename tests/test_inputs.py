@@ -89,3 +89,24 @@ def test_values_beyond_float32_raise_value_error_without_warning() -> None:
             make_assigner(x[:4].astype(np.float32), spherical=True).assign(x)
         with pytest.raises(ValueError, match=r"\[5\]"):
             fit(x, 4, spherical=True)
+
+
+def test_nonfinite_rows_finds_every_bad_row_and_only_those() -> None:
+    from emeans_core._backend import nonfinite_rows
+
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((70_000, 33)).astype(np.float32)  # crosses the 65,536-row chunk
+    bad = {0: np.nan, 65_535: np.inf, 65_536: -np.inf, 69_999: np.nan}
+    for row, value in bad.items():
+        x[row, row % 33] = value
+    x[100, :2] = [np.inf, -np.inf]  # sums to NaN
+    x[200, :] = 3e38  # finite values whose sum overflows: not reported
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert nonfinite_rows(x).tolist() == sorted([*bad, 100])
+        assert nonfinite_rows(x[:, :0]).tolist() == []
+        assert nonfinite_rows(np.asfortranarray(x[:1000])).tolist() == [0, 100]
+        with pytest.raises(ValueError, match=r"\[0, 100, 65535\]"):
+            fit(x[:65_536], 4, spherical=False)
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):  # offsets: rows counted across chunks
+        nearest_centroids(x[65_535:65_540], x[1:3])
