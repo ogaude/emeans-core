@@ -52,6 +52,8 @@ nothing is removed.
   argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
+- Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
+  and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
   process (fresh processes alternating with an older source tree), the rung probe alone and the
   memory check. On an RX 9060 XT: about 0.24 s on the first fit, nothing measurable afterwards.

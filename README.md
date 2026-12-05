@@ -235,7 +235,13 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
   blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
   clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
-  the check ran.
+  the check ran. Measured on one machine (synthetic rows, threshold 0.92; see
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): at 20,000 rows
+  `exact=True` was faster than the default blocking (0.61 s against 1.40 s on the CPU at d=384,
+  81 ms against 322 ms on an RX 9060 XT), because clustering costs more than it saves there; at
+  50,000 rows blocking was faster (1.04 s against 3.55 s on the CPU, 261 ms against 354 ms on the
+  GPU) and found 99.9 to 100% of the exact drops. Exact components took 5.7 s (CPU) and 0.39 s
+  (GPU) at 50,000 × 384.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
   similar enough, so every drop has its kept row at or above the threshold.
   `grouping="components"` (emeans-lightrag's entity grouping) connects every pair at or above the
