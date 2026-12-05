@@ -296,3 +296,27 @@ def test_real_memory_estimate_is_reported() -> None:
     )
     if _backend.emeans_rocm_usable():
         assert tiny.backend == "cpu" and tiny.info["fallback_code"] == "gpu_memory"
+
+
+def _check_scores(out: object, x: np.ndarray, spherical: bool, atol: float) -> None:
+    c = out.centroids[out.labels]  # type: ignore[attr-defined]
+    want = (x * c).sum(axis=1) if spherical else ((x - c) ** 2).sum(axis=1)
+    scores = out.scores  # type: ignore[attr-defined]
+    assert scores is not None and scores.dtype == np.float32 and scores.shape == (len(x),)
+    np.testing.assert_allclose(scores, want, atol=atol)
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+def test_fit_keeps_the_assignment_scores(spherical: bool) -> None:
+    x = blobs(4, 50, dim=16, spread=0.3)
+    out = fit(x, 4, spherical=spherical, device="cpu", max_points_per_centroid=20 if spherical else None)
+    _check_scores(out, x, spherical, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("spherical", [True, False])
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_real_gpu_fit_keeps_fp32_assignment_scores(spherical: bool, precision: str) -> None:
+    x = blobs(8, 400, dim=32, spread=0.2)
+    out = fit(x, 8, spherical=spherical, device="cuda", precision=precision)
+    _check_scores(out, x, spherical, atol=1e-4)  # FP32 even when training ran in bf16

@@ -267,6 +267,10 @@ class FitOutput:
     """Precision clustering ran in (always ``"fp32"`` on CPU)."""
     info: dict[str, Any] = field(default_factory=dict)
     """Run report: every key of ``INFO_KEYS`` (documented in the README's "Run report")."""
+    scores: np.ndarray | None = None
+    """float32 score of each row against its centroid, from the same FP32 assignment as ``labels``:
+    the inner product with ``spherical=True`` (the cosine similarity for unit rows), otherwise the
+    squared Euclidean distance. Shape ``(n,)``."""
 
 
 INFO_KEYS: tuple[str, ...] = (
@@ -609,7 +613,7 @@ def _fit_cpu(
         train_ns = time.perf_counter_ns() - start
         centroids = np.ascontiguousarray(centroids, dtype=np.float32)
         start = time.perf_counter_ns()
-        _, labels = em.assign(x)
+        scores, labels = em.assign(x)
         assign_ns = time.perf_counter_ns() - start
     info = _base_info(n, k, unused_threshold, max_points_per_centroid)
     info.update(_engine_report(em, nepochs))
@@ -624,7 +628,9 @@ def _fit_cpu(
             "assignment_backend": recipe.get("assignment_backend", recipe.get("backend")),
         }
     )
-    return FitOutput(centroids, np.asarray(labels, dtype=np.int64), "cpu", "fp32", info)
+    return FitOutput(
+        centroids, np.asarray(labels, dtype=np.int64), "cpu", "fp32", info, np.asarray(scores, dtype=np.float32)
+    )
 
 
 @contextlib.contextmanager
@@ -735,7 +741,7 @@ def _fit_gpu(
         report = _engine_report(em, nepochs)
         recipe = report["recipe"]
         start = time.perf_counter_ns()
-        labels = gpu_assign(
+        scores, labels = gpu_assign_scored(
             centroids_np,
             x,
             spherical=spherical,
@@ -767,7 +773,7 @@ def _fit_gpu(
                 "memory_estimate_bytes": estimate,
             }
         )
-        return FitOutput(centroids_np, labels, "gpu", used, info)
+        return FitOutput(centroids_np, labels, "gpu", used, info, scores)
     finally:
         del x_gpu, init_gpu, em
         with contextlib.suppress(Exception):
@@ -834,6 +840,29 @@ def gpu_assign(
     engine: str | None = None,
 ) -> np.ndarray:
     """FP32 nearest-centroid labels on the GPU (reduced precision is never used for labels)."""
+    return gpu_assign_scored(
+        centroids,
+        x,
+        spherical=spherical,
+        chunk=chunk,
+        unused=unused,
+        assignment_backend=assignment_backend,
+        engine=engine,
+    )[1]
+
+
+def gpu_assign_scored(
+    centroids: np.ndarray,
+    x: np.ndarray,
+    *,
+    spherical: bool,
+    chunk: int = 65536,
+    unused: float | None = None,
+    assignment_backend: str | None = None,
+    engine: str | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(scores, labels)`` of an FP32 nearest-centroid assignment on the GPU: float32 inner products
+    (spherical) or squared distances, and int64 labels."""
     torch = _torch()
     module = gpu_engine(engine)
     k, d = centroids.shape
@@ -846,17 +875,20 @@ def gpu_assign(
 
     reduced = fp32_matmul_reduced(torch)
     out = np.empty(len(x), dtype=np.int64)
+    scores = np.empty(len(x), dtype=np.float32)
     for begin in range(0, len(x), chunk):
         part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
         rows = torch.from_numpy(part).to("cuda")
         if reduced:  # the engine's native path would follow the host's TF32 setting: rank exactly
-            _, ids = _assign.exact_top(torch, rows, c, 1, spherical=spherical, centroids_np=c_np, rows_np=part)
+            top, ids = _assign.exact_top(torch, rows, c, 1, spherical=spherical, centroids_np=c_np, rows_np=part)
             out[begin : begin + len(part)] = ids[:, 0]
+            scores[begin : begin + len(part)] = top[:, 0]
         else:
-            _, labels = em.assign(rows)
+            score, labels = em.assign(rows)
             out[begin : begin + len(part)] = labels.cpu().numpy().astype(np.int64)
+            scores[begin : begin + len(part)] = score.float().cpu().numpy()
         del rows
-    return out
+    return scores, out
 
 
 def nearest_centroids(

@@ -45,6 +45,15 @@ uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 ```
 
+The `selection` workload measures what GPU selection adds to a first GPU fit; it alternates fresh
+processes between this tree and an older one in the same environment:
+
+```bash
+git worktree add /tmp/core-0.1.1 v0.1.1
+uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
+    --baseline-src /tmp/core-0.1.1/src selection
+```
+
 GPU selection (`tests/test_select.py`) is tested with simulated environments for every rung; on a
 real GPU only the rungs that apply there run (on AMD with emeans-rocm: `rocm-triton`, `native`,
 `native-stock`). No NVIDIA GPU is used in testing so far, so a change to the NVIDIA rungs needs

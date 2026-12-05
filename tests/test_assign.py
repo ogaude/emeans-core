@@ -123,6 +123,9 @@ def test_real_labels_stay_fp32_under_tf32(tf32_on: object) -> None:
     assert (near == ref).all(axis=1).mean() > 0.9999
     fitted = _backend.gpu_assign(c, x, spherical=True)
     assert (fitted == ref[:, 0]).mean() > 0.9999
+    scores, scored = _backend.gpu_assign_scored(c, x, spherical=True)
+    assert np.array_equal(scored, fitted)
+    np.testing.assert_allclose(scores, (x * c[scored]).sum(axis=1), atol=1e-5)  # FP32, not TF32
     out = blobs(4, 50, dim=16)
     assert len(
         make_assigner(out[:4], spherical=True, backend=select_backend(device="cuda", n=10, k=2)).assign(out)[1]
