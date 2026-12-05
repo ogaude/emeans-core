@@ -45,6 +45,10 @@ uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 ```
 
+The `dedup-modes` workload times `dedup`'s exact and components modes at 20,000 and 50,000 rows;
+run it once with `--device cpu` in an environment without torch (importing torch first slows CPU
+work) and once with `--device cuda`.
+
 The `selection` workload measures what GPU selection adds to a first GPU fit; it alternates fresh
 processes between this tree and an older one in the same environment:
 

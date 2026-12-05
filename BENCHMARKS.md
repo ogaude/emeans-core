@@ -107,6 +107,12 @@ Same synthetic data, GPU, FP32. *Exact* compares every row with every earlier ke
 | 1,000,000 | 768 | 151.89 s, 99.6% | 6.17 s, 93.7%, 94.0% | 7.18 s, 97.8%, 98.2% | 7.76 s, 98.8%, 99.1% |
 | 1,000,000 | 1024 | 183.38 s, 99.6% | 7.78 s, 95.3%, 95.7% | 9.00 s, 98.4%, 98.8% | 9.55 s, 99.0%, 99.4% |
 
+## Dedup modes: exact and components (0.2.0)
+
+`dedup` on synthetic rows (10% noisy copies, cosine about 0.94-0.995 to their original; threshold 0.92) at emeans-dify's sizes: the default blocked leader rule, `exact=True`, and `grouping="components"`, blocked and exact. Recall and precision are against the known copies; the share is the blocked mode's share of the exact mode's drops (same grouping). CPU timings come from a CPU-only run, GPU timings from a GPU run (`check` is where the duplicate check ran).
+
+- no results yet
+
 ## Backend: CPU against GPU, first call, threads
 
 e-means fit alone (`_backend.fit`, fp32, spherical, `k = round(sqrt(n))`, default `init` and `nepochs`), warm process. This is what the `device="auto"` threshold (`n * k >= 1e6`) is chosen from. Up to `n * k = 1e7` the defaults seed with k-means++ and run 20 epochs, above it e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000.
@@ -242,6 +248,7 @@ uv sync --group bench --inexact  # keeps a GPU torch build installed
 python benchmarks/run.py --alias <your-host-alias> --device cpu all
 # on a GPU machine (ROCm or CUDA torch installed):
 python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend
+python benchmarks/run.py --alias <alias> --device cpu dedup-modes  # then --device cuda on a GPU machine
 git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree
 python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection
 python benchmarks/report.py

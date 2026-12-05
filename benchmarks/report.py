@@ -421,6 +421,46 @@ def init_quality(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+def dedup_modes(records: list[dict[str, Any]]) -> list[str]:
+    """dedup's modes (0.2.0): exact at any size and connected-pairs grouping."""
+    rows = [r for r in records if r.get("workload") == "dedup-modes"]
+    out = [
+        "## Dedup modes: exact and components (0.2.0)",
+        "",
+        "`dedup` on synthetic rows (10% noisy copies, cosine about 0.94-0.995 to their original; "
+        "threshold 0.92) at emeans-dify's sizes: the default blocked leader rule, `exact=True`, and "
+        '`grouping="components"`, blocked and exact. Recall and precision are against the known copies; '
+        "the share is the blocked mode's share of the exact mode's drops (same grouping). CPU timings "
+        "come from a CPU-only run, GPU timings from a GPU run (`check` is where the duplicate check ran).",
+        "",
+    ]
+    if not rows:
+        return [*out, "- no results yet"]
+    out += [*_platforms(rows), ""]
+    out += [
+        "| n | d | device | mode | time | check | drops | recall | precision | share of exact drops |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    order = {
+        name: i
+        for i, name in enumerate(("blocked leader (default)", "exact leader", "blocked components", "exact components"))
+    }
+    keys = sorted(
+        {(r["params"]["n"], r["params"]["d"], r["params"]["device"], r["params"]["mode"]) for r in rows},
+        key=lambda t: (t[0], t[1], t[2], order.get(t[3], 9)),
+    )
+    for n, d, device, mode in keys:
+        record = _latest(rows, n=n, d=d, device=device, mode=mode)
+        q = (record or {}).get("quality", {})
+        share = q.get("share_of_exact_drops")
+        out.append(
+            f"| {n:,} | {d} | {device} | {mode} | {_ms(record)} | {q.get('check_device', '?')} | "
+            f"{q.get('drops', '?')} | {_pct(q.get('recall'))} | {_pct(q.get('precision'))} | "
+            f"{_pct(share) if share is not None else '—'} |"
+        )
+    return out
+
+
 def selection(records: list[dict[str, Any]]) -> list[str]:
     """What GPU selection (0.2.0) adds to a GPU run: the rung probe and the memory check."""
     ok = [r for r in records if str(r.get("workload", "")).startswith("selection-") and r.get("status") == "ok"]
@@ -484,7 +524,7 @@ def render(records: list[dict[str, Any]]) -> str:
         PROVENANCE,
         METHODOLOGY,
     ]
-    for section in (dedup_synth, dedup_tradeoff, backend, selection, init_quality):
+    for section in (dedup_synth, dedup_tradeoff, dedup_modes, backend, selection, init_quality):
         lines += [*section(records), ""]
     lines += [
         "## Reproduce",
@@ -494,6 +534,7 @@ def render(records: list[dict[str, Any]]) -> str:
         "python benchmarks/run.py --alias <your-host-alias> --device cpu all",
         "# on a GPU machine (ROCm or CUDA torch installed):",
         "python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend",
+        "python benchmarks/run.py --alias <alias> --device cpu dedup-modes  # then --device cuda on a GPU machine",
         "git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree",
         "python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection",
         "python benchmarks/report.py",
