@@ -525,6 +525,10 @@ def main(argv: list[str] | None = None) -> int:
     args.neighbors = [int(v) for v in args.neighbors.split(",")]
     args.out = args.out or harness.default_output(args.alias)
     manifest = collect_env(args.alias, include_gpu=args.device == "cuda")
+    import emeans_core
+
+    # The code that runs, which may be a source tree on PYTHONPATH rather than the installed package.
+    manifest.setdefault("packages", {})["emeans-core"] = emeans_core.__version__
     manifest["run_started_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     workloads = WORKLOADS if "all" in args.workloads else tuple(args.workloads)
     runners = {
