@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "emeans-core"
-version = "0.1.1"
+version = "0.2.0"
 description = "Framework-free e-means clustering backend and near-duplicate removal shared by the emeans-* integrations (CPU, optional ROCm/CUDA GPU)"
 readme = "README.md"
 license = "MIT"
