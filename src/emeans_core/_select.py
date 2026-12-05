@@ -151,8 +151,9 @@ class GpuRung(Protocol):
         ...
 
     def usable(self, env: EnvInfo) -> str | None:
-        """``None`` when the rung can run in ``env``, otherwise the reason it cannot. Raising counts
-        as a reason with ``device="auto"`` (the next rung is tried) and propagates with ``"cuda"``."""
+        """``None`` when the rung can run in ``env``, otherwise the reason it cannot. Raising (here or
+        in an optional ``applies``) counts as a reason with ``device="auto"`` (the next rung is
+        tried) and propagates with ``"cuda"``."""
         ...
 
 
@@ -258,11 +259,12 @@ def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInf
     device_name = arch = init_error = None
     if available:
         try:
-            device_name = str(torch.cuda.get_device_name(0))
+            current = torch.cuda.current_device()  # the GPU fits run on, as their reports name it
+            device_name = str(torch.cuda.get_device_name(current))
             if hip_version is not None:
-                arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", None)
+                arch = getattr(torch.cuda.get_device_properties(current), "gcnArchName", None)
             else:
-                major, minor = torch.cuda.get_device_capability(0)
+                major, minor = torch.cuda.get_device_capability(current)
                 arch = f"sm_{major}{minor}"
         except (OSError, RuntimeError) as error:
             available = False
@@ -303,8 +305,9 @@ class ProbeResult:
     reason: str | None
 
 
-ProbeFn = Callable[[str, str, str], ProbeResult]
-"""``(rung name, assignment backend, precision) -> ProbeResult``."""
+ProbeFn = Callable[[str, str, str, str | None], ProbeResult]
+"""``(rung name, assignment backend, precision, engine) -> ProbeResult`` (``engine``: ``None`` for
+the default engine, ``"faiss"`` for stock faiss)."""
 
 PROBE_ROWS, PROBE_DIM, PROBE_K = 1024, 64, 16
 _TRANSIENT_MARKERS = ("out of memory", "busy")
@@ -526,7 +529,7 @@ def select_backend(
     ``default_rungs()``), each checked by a small probe fit cached per process. With ``"auto"``, no
     usable GPU gives the CPU with ``fallback_code`` and ``fallback_reason`` (``"no_gpu"``: no GPU
     visible to torch; ``"no_gpu_backend"``: a GPU is visible but no rung is usable), and a GPU
-    out-of-memory error during a probe, or any error raised by a rung's ``usable``, counts as that
+    out-of-memory error during a probe, or any error raised by a rung's ``applies`` or ``usable``, counts as that
     rung failing (out of memory is not cached). With ``"cuda"``, both raise ``RuntimeError`` (errors
     from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
     warnings, for a caller that already logged them in the same run.
@@ -553,9 +556,9 @@ def select_backend(
     oom: list[str] = []
     for rung in rungs if rungs is not None else default_rungs():
         applies = getattr(rung, "applies", None)
-        if applies is not None and not applies(env):
-            continue
         try:
+            if applies is not None and not applies(env):
+                continue
             reason = rung.usable(env)
         except Exception as error:
             if device != "auto":
@@ -564,7 +567,7 @@ def select_backend(
                 reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
                 oom.append(rung.name)
             else:  # a custom rung's gate failing: that rung is unusable, the next one is tried
-                reason = f"usable() raised {type(error).__name__}: {error}"
+                reason = f"raised {type(error).__name__}: {error}"
         if reason is None:
             return _gpu_choice(rung, env, reasons, failed, oom, warn)
         reasons.append(f"{rung.name}: {reason}")

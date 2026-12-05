@@ -41,7 +41,7 @@ def nearest_centroids(
     if precision == "fp16" and (device != "cuda" or metric != "ip"):
         msg = "precision='fp16' needs device='cuda' and metric='ip'"
         raise ValueError(msg)
-    if device == "cuda" and metric == "ip" and not _backend.gpu_available():
+    if device == "cuda" and metric == "ip" and not _backend.gpu_usable():
         msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
         raise RuntimeError(msg)
     return _backend.nearest_centroids(

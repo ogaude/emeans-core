@@ -142,7 +142,10 @@ def test_a_raising_rung_is_skipped_under_auto_only() -> None:
     alone = [_FakeRung("custom", raises=ImportError("no module named gate"))]
     choice = select_backend(n=10, k=2, gpu_threshold=0, rungs=alone, warn=False)
     assert choice.fallback_code == "no_gpu_backend"
-    assert "custom: usable() raised ImportError: no module named gate" in (choice.fallback_reason or "")
+    assert "custom: raised ImportError: no module named gate" in (choice.fallback_reason or "")
+    broken_gate = [_FakeRung("gate", raises=None), _FakeRung("small")]
+    broken_gate[0].applies = lambda env: 1 / 0  # type: ignore[method-assign,assignment,return-value]
+    assert select_backend(n=10, k=2, gpu_threshold=0, rungs=broken_gate).name == "small"
     with pytest.raises(ImportError, match="no module named gate"):
         select_backend(device="cuda", n=10, k=2, rungs=other)
 

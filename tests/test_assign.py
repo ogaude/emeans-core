@@ -112,6 +112,26 @@ def test_exact_top_ranks_in_bounded_slices(monkeypatch: pytest.MonkeyPatch, sphe
     np.testing.assert_array_equal(sliced[0], whole[0])
 
 
+def test_exact_top_slices_count_the_centroids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many centroids in a small dimension: the (rows, k) coarse product bounds the slice."""
+    torch = pytest.importorskip("torch")
+    x, c = _unit(600, 4, 10), _unit(300, 4, 11)
+    seen: list[int] = []
+    slice_fn = _assign._exact_top_slice
+
+    def counting(torch_: object, rows: object, *args: object, **kwargs: object) -> object:
+        seen.append(len(rows))  # type: ignore[arg-type]
+        return slice_fn(torch_, rows, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_assign, "_exact_top_slice", counting)
+    monkeypatch.setattr(_assign, "EXACT_BYTES", 4 * 300 * 100)  # 100 rows of k=300 scores
+    _, ids = _assign.exact_top(
+        torch, torch.from_numpy(x), torch.from_numpy(c), 1, spherical=True, centroids_np=c, rows_np=x
+    )
+    assert max(seen) == 100 and sum(seen) == 600
+    assert (ids[:, 0] == _reference(x, c, True)).mean() > 0.999
+
+
 def test_fp16_chunks_count_the_dimension() -> None:
     assert _backend._fp16_chunk_rows(1024, 100) * (6 * 1024 + 2 * 100) <= 1e9
     assert _backend._fp16_chunk_rows(8, 10) * (6 * 8 + 2 * 10) <= 1e9

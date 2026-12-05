@@ -336,3 +336,28 @@ def test_the_duplicate_check_follows_gpu_selection(monkeypatch: pytest.MonkeyPat
     assert dedup(x, threshold=0.9, exact=True, gpu_threshold=0).info["check_device"] == "cpu"
     with pytest.raises(RuntimeError, match="no GPU is visible"):
         dedup(x, threshold=0.9, exact=True, device="cuda")
+
+
+def test_empty_input_reports_the_always_present_keys() -> None:
+    info = dedup(np.zeros((0, 8), np.float32), grouping="components").info
+    assert info == {"check_device": "cpu", "grouping": "components", "neighbor_clusters": 0}
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_a_failed_gpu_check_reports_the_cpu(monkeypatch: pytest.MonkeyPatch, grouping: str) -> None:
+    """The GPU check fails (here: no torch to run it) and the CPU redoes it: check_device says so."""
+    from emeans_core import _backend, _select
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    ok = _select.EnvInfo(torch_importable=True, gpu_available=True, is_rocm=False, emeans_rocm=False)
+    monkeypatch.setattr(_select, "detect_environment", lambda: ok)
+
+    def broken() -> object:
+        raise RuntimeError("GPU lost")
+
+    monkeypatch.setattr(_backend, "_torch", broken)
+    x = blobs(4, 30)
+    report = dedup(x, threshold=0.9, exact=True, device="cuda", grouping=grouping)
+    assert report.info["check_device"] == "cpu"
+    assert "GPU lost" in report.info["check_fallback_reason"]
+    assert report.kept == dedup(x, threshold=0.9, exact=True, device="cpu", grouping=grouping).kept

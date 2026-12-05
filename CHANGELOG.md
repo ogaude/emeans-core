@@ -85,7 +85,8 @@ nothing is removed.
   unless `cpu_fallback=True`.
 - `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
   every pair at or above the threshold within the blocking joins one group, which keeps its
-  earliest row; linear memory (union-find). Fuzz-tested against a pair loop.
+  earliest row; linear memory (union-find, blocks built batch by batch); every pair in a block is
+  compared. Fuzz-tested against a pair loop.
 - `dedup(types=...)` and `ReferenceVectors(types=...)`: type-aware checking (emeans-lightrag's
   same-type rule): rows are only compared with rows and references of their own type, in either
   grouping; tested equal to one run per type.

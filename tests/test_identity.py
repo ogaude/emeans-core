@@ -177,6 +177,9 @@ def test_fp32_matmul_reduced_without_torch(monkeypatch: pytest.MonkeyPatch) -> N
     assert fp32_matmul_reduced() is True
     monkeypatch.setenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0")
     assert fp32_matmul_reduced() is False
+    for ignored in ("false", "off", "true", "2"):  # torch honours "1" only
+        monkeypatch.setenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", ignored)
+        assert fp32_matmul_reduced() is False
 
 
 def test_fp32_matmul_reduced_reads_a_loaded_torch(monkeypatch: pytest.MonkeyPatch) -> None:

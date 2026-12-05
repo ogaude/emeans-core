@@ -186,8 +186,9 @@ def _torch() -> Any:
 
 
 def tf32_override() -> bool:
-    """Whether ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` forces TF32 in cuBLAS whatever torch's flags say."""
-    return os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "").strip() not in ("", "0")
+    """Whether ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` forces TF32 in cuBLAS whatever torch's flags say
+    (torch honours the value ``"1"`` only)."""
+    return os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "").strip() == "1"
 
 
 def fp32_matmul_reduced(torch: Any) -> bool:
@@ -233,6 +234,17 @@ def gpu_available() -> bool:
                 warn_once("torch-broken", "torch is installed but failed to load (%s); using the CPU backend", error)
         _cache["gpu_available"] = available
         return available
+
+
+def gpu_usable() -> bool:
+    """Whether a GPU can be used: torch sees one (``gpu_available``) and could start it (GPU
+    selection's ``detect_environment``). Every explicit GPU path checks this, so a GPU that torch
+    reports but cannot initialise gives the same clear error everywhere."""
+    if not gpu_available():
+        return False
+    from emeans_core._select import detect_environment  # lazy: _select imports this module
+
+    return detect_environment().gpu_available
 
 
 def gpu_engine(engine: str | None = None) -> Any:

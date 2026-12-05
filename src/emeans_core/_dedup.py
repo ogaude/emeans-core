@@ -324,7 +324,8 @@ def dedup(
         msg = f"ids has {len(ids)} entries for {len(raw)} rows"
         raise ValueError(msg)
     if len(raw) == 0:
-        return DedupReport([], [], [], 0, "none")
+        empty = {"check_device": "cpu", "grouping": grouping, "neighbor_clusters": 0}
+        return DedupReport([], [], [], 0, "none", empty)
     given = None if blocking is None else _check_blocking(blocking, raw.shape)
     if types is not None:
         if len(types) != len(raw):
@@ -485,12 +486,17 @@ def _block(
 
 def _by_type(
     s: _Settings,
+    unit: np.ndarray,
+    probes: np.ndarray,
     order: np.ndarray,
     ref_x: np.ndarray | None,
     ref_labels: np.ndarray | None,
     run: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Run the check once per type, on the rows (and reference rows) of that type only."""
+    """Run the check once per type, on the rows (and reference rows) of that type only.
+
+    Rows are grouped once, and each type runs on a compact copy of its own rows (vectors and
+    probes, in keep order), so the work per type follows its size, not the input's."""
     assert s.types is not None
     n = len(s.types)
     in_types = np.asarray([str(t) for t in s.types], dtype=object)
@@ -502,27 +508,29 @@ def _by_type(
     )
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)
-    for t in sorted(set(in_types[order].tolist())):
-        rows = order[in_types[order] == t]
+    names, codes = np.unique(in_types[order].astype(str), return_inverse=True)
+    by_type = np.argsort(codes, kind="stable")  # keeps keep order within a type
+    bounds = np.searchsorted(codes[by_type], np.arange(len(names) + 1))
+    ref_names = ref_types.astype(str) if len(ref_types) else np.zeros(0, dtype=str)
+    ref_by = np.argsort(ref_names, kind="stable")
+    ref_sorted = ref_names[ref_by]
+    for code, t in enumerate(names):
+        rows = order[by_type[bounds[code] : bounds[code + 1]]]
         rx = rl = None
         ref_idx = np.zeros(0, dtype=np.int64)
         if ref_x is not None and ref_labels is not None and len(ref_types):
-            ref_idx = np.flatnonzero(ref_types == t)
+            lo, hi = np.searchsorted(ref_sorted, t, "left"), np.searchsorted(ref_sorted, t, "right")
+            ref_idx = np.sort(ref_by[lo:hi])
             rx, rl = ref_x[ref_idx], ref_labels[ref_idx]
-        sub_a, sub_s = run(rows, rx, rl)
-        refs = sub_a[rows] <= -2
-        mapped = sub_a[rows].copy()
+        local = np.arange(len(rows), dtype=np.int64)
+        sub_a, sub_s = run(unit[rows], local, probes[rows], rx, rl)
+        mapped = sub_a.copy()
+        kept_rows = mapped >= 0
+        mapped[kept_rows] = rows[mapped[kept_rows]]  # the type's local index -> the input's
+        refs = mapped <= -2
         mapped[refs] = -(ref_idx[-mapped[refs] - 2] + 2)  # the type's reference index -> the global one
-        absorber[rows], score[rows] = mapped, sub_s[rows]
+        absorber[rows], score[rows] = mapped, sub_s
     return absorber, score
-
-
-def _gpu_usable() -> bool:
-    """GPU selection's answer (torch sees a GPU and could start it), so the duplicate check never
-    tries a GPU that clustering would refuse."""
-    from emeans_core._select import detect_environment  # lazy: _select imports _backend at load
-
-    return detect_environment().gpu_available
 
 
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
@@ -532,7 +540,7 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
     if s.backend is not None:
         info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
     elif s.device == "cuda":
-        if _gpu_usable():
+        if _backend.gpu_usable():
             info["check_device"] = "gpu"
             return
         if not s.cpu_fallback:  # None means False with device="cuda", as in fit
@@ -541,7 +549,7 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
         _backend.warn_once("dedup-no-gpu", "device='cuda' but no GPU is visible; the duplicate check runs on the CPU")
         info["check_device"] = "cpu"
         info["check_fallback_reason"] = "no GPU visible to torch"
-    elif s.device == "auto" and work >= s.gpu_threshold and _gpu_usable():
+    elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:
         info["check_device"] = "cpu"
@@ -639,13 +647,15 @@ def _analyse(
     info["check_device"] = check
     info["grouping"] = s.grouping
 
-    def run(rows: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    def run(
+        xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray]:
         if s.grouping == "components":
-            return components(unit, rows, probes, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info)
+            return components(xs, rows, ps, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info)
         return leader_dedup(
-            unit,
+            xs,
             rows,
-            probes,
+            ps,
             s.threshold,
             ref_x=rx,
             ref_labels=rl,
@@ -656,10 +666,12 @@ def _analyse(
         )
 
     if s.types is None:
-        sub_absorber, sub_score = run(order, ref_x, ref_labels)
+        sub_absorber, sub_score = run(unit, order, probes, ref_x, ref_labels)
     else:
-        sub_absorber, sub_score = _by_type(s, order, ref_x, ref_labels, run)
+        sub_absorber, sub_score = _by_type(s, unit, probes, order, ref_x, ref_labels, run)
         info["types"] = len(set(map(str, s.types)))
+    if check == "gpu" and info.get("check_fallback_reason"):
+        info["check_device"] = "cpu"  # the GPU check failed and the CPU redid it
     visited = np.zeros(n, dtype=bool)
     visited[order] = True
     absorber[visited] = sub_absorber[visited]

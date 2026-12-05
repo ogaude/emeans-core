@@ -23,8 +23,9 @@ EXTRA_CANDIDATES = 8
 """Candidates taken beyond the ``m`` needed before the exact ranking."""
 
 EXACT_BYTES = 1 << 28
-"""Bound on each ``(rows, candidates, d)`` float32 temporary of the exact ranking (256 MiB): rows
-are ranked in slices that fit it, whatever chunk the caller uploaded."""
+"""Bound on each float32 temporary of the exact ranking (256 MiB): the ``(rows, k)`` coarse
+products and the ``(rows, candidates, d)`` gathers. Rows are ranked in slices that fit it,
+whatever chunk the caller uploaded."""
 
 
 class Assigner(Protocol):
@@ -64,8 +65,9 @@ def exact_top(
     L2 distance (scores are squared distances). Ties go to the lowest centroid id. Rows are ranked
     in slices so that no temporary exceeds ``EXACT_BYTES``.
     """
-    t = min(c.shape[0], m + EXTRA_CANDIDATES)
-    step = max(1, EXACT_BYTES // (4 * t * max(1, c.shape[1])))
+    k, d = c.shape
+    t = min(k, m + EXTRA_CANDIDATES)
+    step = max(1, EXACT_BYTES // (4 * max(t * max(1, d), k)))
     if len(rows) <= step:
         return _exact_top_slice(torch, rows, c, m, spherical=spherical, centroids_np=centroids_np, rows_np=rows_np)
     parts = [

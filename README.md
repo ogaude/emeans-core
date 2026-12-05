@@ -256,8 +256,11 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   reference row, lowest index first, when the group has one; otherwise the earliest in keep
   order). Groups are transitive: in a chain a ~ b ~ c, c drops even when it is not similar to a,
   and its `score` is its highest similarity within the group, not its similarity to the kept
-  row. Memory stays linear in the rows (a union-find, no list of pairs), and the products run in
-  padded batches through `BlockSimilarities`. Pairs between reference rows are not compared, and
+  row. Memory stays linear in the rows (a union-find, no list of pairs, blocks built batch by
+  batch), and the products run in padded batches through `BlockSimilarities`. Time is not: unlike
+  the leader rule, which compares a duplicate with kept rows only, components compares every pair
+  in a block, so a cluster that cannot be split (a large pile of near-identical rows) or
+  `exact=True` costs every pair of its rows. Pairs between reference rows are not compared, and
   `tie_break` does not apply.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
   of the same type, in either grouping: the result is that of one `dedup` run per type, on a
@@ -359,7 +362,9 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with `device="cuda"`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
-  installed), and in `backend_info()` and `collect_env()` unless `include_gpu=False`. With
+  installed; for `dedup(exact=True)` the work is `n²`, so from about 1,000 rows at the default
+  threshold, and `n × k` for a given `blocking=`), and in `backend_info()` and `collect_env()`
+  unless `include_gpu=False`. With
   `device="cpu"` it does not.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
   (process-wide while it runs; deterministic fits in several threads are serialised, and the
@@ -398,8 +403,8 @@ before, and the memory check takes about 90 µs. Other GPUs and engines were not
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
 following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
-and optionally `engine` and `applies(env)`); with `device="auto"`, a `usable` that raises counts
-as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
+and optionally `engine` and `applies(env)`); with `device="auto"`, an `applies` or `usable` that
+raises counts as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
 the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
 missing device permissions, a broken torch install) is detected without importing torch where
 possible, logged once, and given in `fallback_reason`, in the `device="cuda"` error and in

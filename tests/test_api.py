@@ -114,7 +114,8 @@ def test_backend_info_without_gpu_query() -> None:
 
 
 def test_dedup_empty_and_basic() -> None:
-    assert dedup(np.zeros((0, 4), dtype=np.float32)) == DedupReport([], [], [], 0, "none")
+    empty = {"check_device": "cpu", "grouping": "leader", "neighbor_clusters": 0}
+    assert dedup(np.zeros((0, 4), dtype=np.float32)) == DedupReport([], [], [], 0, "none", empty)
     x = _rows(20)
     x[7] = x[3]
     report = dedup(x, device="cpu")
