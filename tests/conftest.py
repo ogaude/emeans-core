@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import pytest
 
-from emeans_core import _backend
+from emeans_core import _backend, _select
 
 
 def blobs(n_clusters: int, per: int, dim: int = 16, spread: float = 0.05, seed: int = 0) -> np.ndarray:
@@ -35,6 +37,22 @@ def near_duplicates(n_unique: int, dup_rate: float, dim: int, noise: float, seed
 @pytest.fixture(autouse=True)
 def _fresh_backend() -> None:
     _backend.reset_backend_cache()
+
+
+FAKE_ENV = _select.EnvInfo(
+    torch_importable=True, gpu_available=True, is_rocm=False, emeans_rocm=False, device_name="Fake GPU"
+)
+
+
+@pytest.fixture
+def fake_gpu(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A visible NVIDIA-like GPU whose probes pass; ``_backend._fit_gpu`` must be patched by the test."""
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_select, "detect_environment", lambda: FAKE_ENV)
+    monkeypatch.setattr(_select, "_run_probe", lambda *args: _select.ProbeResult(True, "auto", None))
+    _select.clear_probe_cache()
+    yield
+    _select.clear_probe_cache()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

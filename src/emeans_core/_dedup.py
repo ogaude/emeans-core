@@ -157,6 +157,7 @@ class _Settings:
     block_size: int
     cpu_fallback: bool | None = None
     unused_threshold: float | None = None
+    backend: Any = None
 
 
 def dedup(
@@ -181,6 +182,7 @@ def dedup(
     block_size: int = 1024,
     cpu_fallback: bool | None = None,
     unused_threshold: float | None = None,
+    backend: Any = None,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -217,6 +219,8 @@ def dedup(
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. Fallbacks are reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
+        backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
+            per run from ``device`` and ``gpu_threshold``).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -287,6 +291,7 @@ def dedup(
         block_size=block_size,
         cpu_fallback=cpu_fallback,
         unused_threshold=unused_threshold,
+        backend=backend,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -308,6 +313,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         init=s.init,
         cpu_fallback=s.cpu_fallback,
         unused_threshold=s.unused_threshold,
+        backend=s.backend,
     )
 
 

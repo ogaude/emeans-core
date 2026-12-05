@@ -1,0 +1,513 @@
+"""GPU backend selection: environment detection, the GPU ladder (rungs) and cached probe fits.
+
+Adapted from emeans-haystack 0.1.3. Nothing here imports torch at module import time; torch is
+imported only when it is installed and a GPU is considered.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import os
+import sys
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from emeans_core import _backend
+
+STOCK_ENGINE = "faiss"
+"""Names the stock ``faiss.contrib.e_means`` engine in ``Backend.engine`` and on rungs."""
+
+ROCM_TRITON_RUNG = "rocm-triton"
+STOCK_RUNG = "native-stock"
+
+
+@dataclass(frozen=True)
+class EnvInfo:
+    """What the environment offers, as ``select_backend`` and the rungs see it."""
+
+    torch_importable: bool
+    gpu_available: bool
+    is_rocm: bool
+    emeans_rocm: bool
+    """emeans-rocm installed, in the supported range, so the default GPU engine."""
+    device_name: str | None = None
+    torch_version: str | None = None
+    hip_version: str | None = None
+    cuda_version: str | None = None
+    arch: str | None = None
+    mismatch_reason: str | None = None
+    """Why a GPU that seems present cannot be used (wrong torch build, hidden device...), or ``None``."""
+
+
+@dataclass(frozen=True)
+class Backend:
+    """The backend chosen for a run by ``select_backend``; pass it to ``fit(backend=...)``."""
+
+    name: str
+    """``"cpu"``, or the name of the GPU rung (e.g. ``"rocm-triton"``, ``"native"``)."""
+    device_name: str
+    """``"cpu"``, or the GPU name torch reports."""
+    assignment_backend: str | None = None
+    """The e-means ``assignment_backend`` the GPU rung asks for; ``None`` for the CPU."""
+    engine: str | None = None
+    """GPU engine: ``None`` for the default (emeans-rocm when usable), ``"faiss"`` for the stock one."""
+    fallback_code: str | None = None
+    """For a CPU choice made although a GPU was considered: ``"no_gpu"`` or ``"no_gpu_backend"``."""
+    fallback_reason: str | None = None
+    """Why the CPU was chosen, or (GPU choice) why a preferred rung or engine was passed over."""
+
+    @property
+    def kind(self) -> str:
+        """``"cpu"`` or ``"gpu"``."""
+        return "cpu" if self.assignment_backend is None else "gpu"
+
+
+CPU = Backend("cpu", "cpu")
+
+
+class GpuRung(Protocol):
+    """One GPU backend option of the ladder ``select_backend`` tries in order.
+
+    A rung may also carry ``engine`` (``None`` or ``"faiss"``, read with ``getattr``) and
+    ``applies``, a callable taking the ``EnvInfo`` that returns ``False`` to skip the rung silently.
+    """
+
+    @property
+    def name(self) -> str:
+        """Short name, used in reports."""
+        ...
+
+    @property
+    def assignment_backend(self) -> str:
+        """The e-means ``assignment_backend`` this rung asks for (``"auto"``, ``"triton"``, ``"native"``...)."""
+        ...
+
+    def usable(self, env: EnvInfo) -> str | None:
+        """``None`` when the rung can run in ``env``, otherwise the reason it cannot."""
+        ...
+
+
+# ---------------------------------------------------------------------------- environment
+
+
+def _device_nodes() -> tuple[bool, bool]:
+    """``(amd_node, nvidia_node)``: whether a GPU device node exists, checked without torch."""
+    return os.path.exists("/dev/kfd"), os.path.exists("/dev/nvidia0") or os.path.exists("/dev/nvidiactl")
+
+
+def mismatch_reason(
+    *,
+    amd_node: bool,
+    nvidia_node: bool,
+    torch_version: str | None,
+    hip_version: str | None,
+    cuda_version: str | None,
+    gpu_available: bool,
+) -> str | None:
+    """Why a GPU is present but the installed torch build cannot use it, or ``None``."""
+    if gpu_available:
+        return None
+    if nvidia_node and not amd_node and hip_version is not None:
+        return f"NVIDIA GPU found but PyTorch {torch_version} is a ROCm build; install a CUDA build of PyTorch"
+    # NVIDIA first: an AMD APU or iGPU exposes /dev/kfd next to an NVIDIA dGPU even when ROCm does not support it.
+    if nvidia_node and cuda_version is None and hip_version is None:
+        return f"NVIDIA GPU found but PyTorch {torch_version} is a CPU-only build; install a CUDA build of PyTorch"
+    if amd_node and hip_version is None and not (nvidia_node and cuda_version is not None):
+        return (
+            f"AMD GPU found (/dev/kfd) but PyTorch {torch_version} is not a ROCm build; "
+            "if ROCm supports this GPU, install the ROCm build of PyTorch"
+        )
+    return None
+
+
+def _visible_devices_clause(name: str, value: str) -> str:
+    return f"{name}={value!r} is set and may hide it; unset it, or use device='cpu' to run on the CPU"
+
+
+def hidden_gpu_reason(
+    *,
+    amd_node: bool,
+    nvidia_node: bool,
+    torch_version: str | None,
+    hip_version: str | None,
+    cuda_version: str | None,
+    gpu_available: bool,
+    environ: Mapping[str, str],
+) -> str | None:
+    """Why a GPU is present and torch has the matching build but still sees no GPU, or ``None``."""
+    if gpu_available:
+        return None
+    if amd_node and hip_version is not None:
+        text = f"AMD GPU found (/dev/kfd) and PyTorch {torch_version} is a ROCm build, but PyTorch sees no GPU; "
+        for name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            if name in environ:
+                return text + _visible_devices_clause(name, environ[name])
+        return text + (
+            "check that the amdgpu driver is loaded and that this user can open /dev/kfd and /dev/dri "
+            "(render and video groups)"
+        )
+    if nvidia_node and cuda_version is not None:
+        text = f"NVIDIA GPU found and PyTorch {torch_version} is a CUDA {cuda_version} build, but PyTorch sees no GPU; "
+        if "CUDA_VISIBLE_DEVICES" in environ:
+            return text + _visible_devices_clause("CUDA_VISIBLE_DEVICES", environ["CUDA_VISIBLE_DEVICES"])
+        return text + (
+            f"check that the NVIDIA driver is loaded and supports CUDA {cuda_version}, "
+            "and that this user can open /dev/nvidia*"
+        )
+    return None
+
+
+def detect_environment() -> EnvInfo:
+    """Inspect the environment once per process (``reset_backend_cache`` forgets it).
+
+    torch is imported only when installed. GPU availability is ``gpu_available()``'s answer.
+    """
+    with _backend._lock:
+        cached = _backend._cache.get("env")
+    if cached is not None:
+        return cached  # type: ignore[no-any-return]
+    emeans_rocm = _backend.emeans_rocm_usable()
+    available = _backend.gpu_available()
+    env = EnvInfo(torch_importable=False, gpu_available=available, is_rocm=False, emeans_rocm=emeans_rocm)
+    if _backend._find_spec("torch"):
+        try:
+            torch = _backend._torch()
+        except Exception as error:  # installed but broken (e.g. missing shared libraries)
+            reason = f"PyTorch is installed but could not be imported: {type(error).__name__}: {error}"
+            env = EnvInfo(False, False, False, emeans_rocm, mismatch_reason=reason)
+        else:
+            env = _torch_environment(torch, available, emeans_rocm)
+    with _backend._lock:
+        _backend._cache["env"] = env
+    return env
+
+
+def _torch_environment(torch: Any, available: bool, emeans_rocm: bool) -> EnvInfo:
+    version = getattr(torch, "version", None)
+    hip_version = getattr(version, "hip", None)
+    cuda_version = getattr(version, "cuda", None)
+    device_name = arch = init_error = None
+    if available:
+        try:
+            device_name = str(torch.cuda.get_device_name(0))
+            if hip_version is not None:
+                arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", None)
+            else:
+                major, minor = torch.cuda.get_device_capability(0)
+                arch = f"sm_{major}{minor}"
+        except (OSError, RuntimeError) as error:
+            available = False
+            init_error = f"PyTorch could not initialise the GPU: {type(error).__name__}: {error}"
+    amd_node, nvidia_node = _device_nodes()
+    facts: dict[str, Any] = {
+        "amd_node": amd_node,
+        "nvidia_node": nvidia_node,
+        "torch_version": str(getattr(torch, "__version__", "?")),
+        "hip_version": hip_version,
+        "cuda_version": cuda_version,
+        "gpu_available": available,
+    }
+    mismatch = init_error or mismatch_reason(**facts) or hidden_gpu_reason(**facts, environ=os.environ)
+    return EnvInfo(
+        torch_importable=True,
+        gpu_available=available,
+        is_rocm=hip_version is not None,
+        emeans_rocm=emeans_rocm,
+        device_name=device_name,
+        torch_version=facts["torch_version"],
+        hip_version=hip_version,
+        cuda_version=cuda_version,
+        arch=arch,
+        mismatch_reason=mismatch,
+    )
+
+
+# ---------------------------------------------------------------------------- probes
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Outcome of the small training run that checks a GPU rung works."""
+
+    ok: bool
+    assignment_backend: str | None
+    reason: str | None
+
+
+ProbeFn = Callable[[str, str, str], ProbeResult]
+"""``(rung name, assignment backend, precision) -> ProbeResult``."""
+
+PROBE_ROWS, PROBE_DIM, PROBE_K = 1024, 64, 16
+_TRANSIENT_MARKERS = ("out of memory", "busy")
+_probe_cache: dict[tuple[str, str, str], ProbeResult] = {}
+_probe_lock = threading.Lock()  # guards the two dicts only; never held while a probe runs
+_probe_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
+
+
+def _is_transient_failure(reason: str | None) -> bool:
+    text = (reason or "").lower()
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def _is_out_of_memory(error: BaseException) -> bool:
+    """Whether ``error`` is torch's out-of-memory error, without importing torch."""
+    oom = getattr(sys.modules.get("torch"), "OutOfMemoryError", None)
+    return isinstance(oom, type) and isinstance(error, oom)
+
+
+def _run_probe(assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
+    """Train a tiny model in both spherical modes (e-means takes mode-dependent code paths)."""
+    torch = _backend._torch()
+    x = em = centroids = None
+    failed = True
+    try:
+        # Inside the try: a broken engine install is a probe failure, not a crash.
+        module = _backend.gpu_engine(engine)
+        label = ""
+        for spherical in (True, False):
+            generator = torch.Generator(device="cuda")
+            generator.manual_seed(0)
+            x = torch.randn(PROBE_ROWS, PROBE_DIM, device="cuda", generator=generator)
+            if spherical:
+                x = x / x.norm(dim=1, keepdim=True)
+            kwargs: dict[str, Any] = {
+                "nepochs": 1,
+                "seed": 0,
+                "spherical": spherical,
+                "capture_assignments": False,
+                "assignment_backend": assignment_backend,
+                "unused_threshold": _backend.unused_threshold(PROBE_DIM),
+            }
+            if precision == "fp32":
+                em = module.QuantizedEmeans(PROBE_DIM, PROBE_K, quantizer=None, **kwargs)
+            else:
+                em = module.Emeans(PROBE_DIM, PROBE_K, **kwargs)
+                if precision == "fp16":
+                    x = x.half()
+            centroids, _ = em.train(x)
+            if tuple(centroids.shape) != (PROBE_K, PROBE_DIM) or not bool(torch.isfinite(centroids).all()):
+                mode = "spherical" if spherical else "non-spherical"
+                return ProbeResult(False, None, f"the {mode} probe produced non-finite or misshapen centroids")
+            if spherical:
+                label = str((getattr(em, "recipe", None) or {}).get("assignment_backend", assignment_backend))
+        failed = False
+        return ProbeResult(True, label, None)
+    except Exception as error:
+        if _is_out_of_memory(error):
+            raise
+        return ProbeResult(False, None, f"{type(error).__name__}: {error}")
+    finally:
+        del x, em, centroids
+        if failed:  # a failed engine's traceback frames can keep GPU tensors alive in cycles
+            gc.collect()
+        with contextlib.suppress(Exception):  # best effort, never hides the probe's result
+            torch.cuda.empty_cache()
+
+
+def probe(rung_name: str, assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
+    """Run the probe once per process for each (rung, assignment backend, precision); remember it.
+
+    Probes of one key run one at a time; different keys don't wait for each other. A failure that
+    mentions running out of memory or a busy device is not remembered, and torch's
+    ``OutOfMemoryError`` propagates (never remembered).
+    """
+    key = (rung_name, assignment_backend, precision)
+    with _probe_lock:
+        cached = _probe_cache.get(key)
+        if cached is not None:
+            return cached
+        key_lock = _probe_key_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        with _probe_lock:
+            cached = _probe_cache.get(key)
+        if cached is not None:
+            return cached
+        result = _run_probe(assignment_backend, precision, engine)
+        if result.ok or not _is_transient_failure(result.reason):
+            with _probe_lock:
+                _probe_cache[key] = result
+    _backend.logger.debug("GPU probe of rung %s at %s: ok=%s (%s)", rung_name, precision, result.ok, result.reason)
+    return result
+
+
+def clear_probe_cache() -> None:
+    """Forget every remembered probe outcome (for tests, or after a driver change)."""
+    with _probe_lock:
+        _probe_cache.clear()
+
+
+# ---------------------------------------------------------------------------- rungs
+
+
+def _applies_always(_env: EnvInfo) -> bool:
+    return True
+
+
+@dataclass(frozen=True)
+class _Rung:
+    name: str
+    assignment_backend: str
+    gate: Callable[[EnvInfo], str | None]
+    probe_fn: Callable[[str, str, str, str | None], ProbeResult]
+    engine: str | None = None
+    applies: Callable[[EnvInfo], bool] = _applies_always
+
+    def usable(self, env: EnvInfo) -> str | None:
+        reason = self.gate(env)
+        if reason is not None:
+            return reason
+        result = self.probe_fn(self.name, self.assignment_backend, "fp32", self.engine)
+        return None if result.ok else result.reason
+
+
+def emeans_rocm_unsupported_reason() -> str | None:
+    """Why an installed emeans-rocm is not used, or ``None`` when it is usable or not installed."""
+    if not _backend._find_spec("emeans_rocm") or _backend.emeans_rocm_usable():
+        return None
+    low, high = _backend.EMEANS_ROCM_SUPPORTED
+    return (
+        f"emeans-rocm {_backend._dist_version('emeans-rocm')} is outside the supported range "
+        f">={'.'.join(map(str, low))},<{'.'.join(map(str, high))}; using the stock faiss e-means engine"
+    )
+
+
+def _needs_emeans_rocm(env: EnvInfo) -> str | None:
+    if env.is_rocm and env.emeans_rocm:
+        return None
+    return emeans_rocm_unsupported_reason() or "needs the emeans-rocm package on a ROCm build of PyTorch"
+
+
+def _needs_nvidia(env: EnvInfo) -> str | None:
+    return "needs an NVIDIA GPU" if env.is_rocm else None
+
+
+def _always(_env: EnvInfo) -> str | None:
+    return None
+
+
+def _emeans_rocm_is_engine(env: EnvInfo) -> bool:
+    return env.emeans_rocm
+
+
+def default_rungs() -> tuple[GpuRung, ...]:
+    """The GPU ladder in the order it is tried.
+
+    ``rocm-triton`` (emeans-rocm, ``assignment_backend="auto"``), ``nvidia-auto``,
+    ``nvidia-triton``, ``native`` (PyTorch kernels), all on the default engine, then
+    ``native-stock``: stock faiss e-means on the GPU, tried only when emeans-rocm is the default
+    engine, so a GPU on which every emeans-rocm rung fails still runs before the CPU. Each rung is
+    accepted once a small probe fit succeeds on it (cached per process). Filter or reorder the tuple,
+    or add your own ``GpuRung`` objects, and pass the result to ``select_backend(rungs=...)``.
+    """
+    return (
+        _Rung(ROCM_TRITON_RUNG, "auto", _needs_emeans_rocm, probe),
+        _Rung("nvidia-auto", "auto", _needs_nvidia, probe),
+        _Rung("nvidia-triton", "triton", _needs_nvidia, probe),
+        _Rung("native", "native", _always, probe),
+        _Rung(STOCK_RUNG, "native", _always, probe, engine=STOCK_ENGINE, applies=_emeans_rocm_is_engine),
+    )
+
+
+# ---------------------------------------------------------------------------- selection
+
+
+def select_backend(
+    *,
+    device: str = "auto",
+    n: int,
+    k: int,
+    gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
+    rungs: Sequence[GpuRung] | None = None,
+    warn: bool = True,
+) -> Backend:
+    """Pick the backend for a run of ``n`` rows into ``k`` clusters.
+
+    ``device="cpu"`` gives the CPU. ``"auto"`` considers a GPU only when ``n * k >= gpu_threshold``;
+    ``"cuda"`` always does. A GPU is chosen through the first usable rung of ``rungs`` (default:
+    ``default_rungs()``), each checked by a small probe fit cached per process. With ``"auto"``, no
+    usable GPU gives the CPU with ``fallback_code`` and ``fallback_reason`` (``"no_gpu"``: no GPU
+    visible to torch; ``"no_gpu_backend"``: a GPU is visible but no rung is usable), and a GPU
+    out-of-memory error during a probe counts as that rung failing (not cached). With ``"cuda"``,
+    both raise ``RuntimeError`` (out-of-memory propagates). ``warn=False`` silences the selection
+    warnings, for a caller that already logged them in the same run.
+    """
+    _backend.check_device(device)
+    if device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold):
+        return CPU
+    env = detect_environment()
+    if not env.gpu_available:
+        if env.mismatch_reason is not None:
+            detail = env.mismatch_reason
+        elif not env.torch_importable and not _backend._find_spec("torch"):
+            detail = "PyTorch is not installed"
+        else:
+            detail = "no GPU visible to PyTorch"
+        if device == "cuda":
+            msg = f"device='cuda' was requested but no GPU is visible to torch: {detail}"
+            raise RuntimeError(msg)
+        if warn and env.mismatch_reason is not None:
+            _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
+        return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"{detail}; used the CPU")
+    reasons: list[str] = []
+    failed: dict[str, str] = {}
+    oom: list[str] = []
+    for rung in rungs if rungs is not None else default_rungs():
+        applies = getattr(rung, "applies", None)
+        if applies is not None and not applies(env):
+            continue
+        try:
+            reason = rung.usable(env)
+        except Exception as error:
+            if device != "auto" or not _is_out_of_memory(error):
+                raise
+            reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
+            oom.append(rung.name)
+        if reason is None:
+            return _gpu_choice(rung, env, reasons, failed, oom, warn)
+        reasons.append(f"{rung.name}: {reason}")
+        failed[rung.name] = reason
+    detail = "; ".join(reasons) or "no GPU rung given"
+    if device == "cuda":
+        msg = f"device='cuda' was requested but no GPU backend is usable: {detail}"
+        raise RuntimeError(msg)
+    text = f"no GPU backend usable: {detail}"
+    if warn:
+        _backend.warn_once("select:" + text, "%s; using the CPU backend", text)
+    return Backend("cpu", "cpu", fallback_code="no_gpu_backend", fallback_reason=f"{text}; used the CPU")
+
+
+def _gpu_choice(
+    rung: GpuRung, env: EnvInfo, reasons: list[str], failed: dict[str, str], oom: list[str], warn: bool
+) -> Backend:
+    engine = getattr(rung, "engine", None)
+    note = None
+    if engine == STOCK_ENGINE and reasons:
+        note = (
+            f"no emeans-rocm GPU backend usable: {'; '.join(reasons)}; "
+            f"using the stock faiss e-means engine on the GPU ({rung.name})"
+        )
+    elif rung.assignment_backend == "native" and env.is_rocm and env.emeans_rocm and ROCM_TRITON_RUNG in failed:
+        note = (
+            f"emeans-rocm is installed but its Triton rung failed the GPU probe ({failed[ROCM_TRITON_RUNG]}); "
+            f"using native FP32 ({rung.name})"
+        )
+    if warn:
+        if oom:
+            _backend.warn_once(
+                f"probe-oom:{','.join(oom)}:{rung.name}",
+                "GPU probe ran out of memory on %s; using %s",
+                ", ".join(oom),
+                rung.name,
+            )
+        if note is not None:
+            _backend.warn_once("select:" + note, "%s", note)
+    return Backend(
+        rung.name,
+        env.device_name or "cuda",
+        assignment_backend=rung.assignment_backend,
+        engine=engine,
+        fallback_reason=note,
+    )

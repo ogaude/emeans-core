@@ -45,6 +45,11 @@ uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 ```
 
+GPU selection (`tests/test_select.py`) is tested with simulated environments for every rung; on a
+real GPU only the rungs that apply there run (on AMD with emeans-rocm: `rocm-triton`, `native`,
+`native-stock`). No NVIDIA GPU is used in testing so far, so a change to the NVIDIA rungs needs
+someone with one to run the GPU tests.
+
 Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line per run with the
 sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
 before the run you quote, so that the manifest's commit contains it, and close memory-hungry

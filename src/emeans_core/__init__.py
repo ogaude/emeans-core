@@ -18,6 +18,7 @@ from emeans_core._dedup import (
     match_external,
 )
 from emeans_core._info import backend_info, nearest_centroids
+from emeans_core._select import Backend, EnvInfo, GpuRung, clear_probe_cache, default_rungs, select_backend
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
 
@@ -25,24 +26,30 @@ __version__ = "0.1.1"
 
 __all__ = [
     "DEFAULT_GPU_THRESHOLD",
+    "Backend",
     "DedupReport",
     "DuplicateDrop",
     "EmbeddingCache",
+    "EnvInfo",
     "ExternalMatches",
     "FitOutput",
+    "GpuRung",
     "ReferenceVectors",
     "__version__",
     "as_matrix",
     "backend_info",
     "clamp_k",
+    "clear_probe_cache",
     "collect_env",
     "dedup",
+    "default_rungs",
     "fit",
     "l2_normalize",
     "match_external",
     "nearest_centroids",
     "prepare",
     "reset_backend_cache",
+    "select_backend",
     "warn_once",
 ]
 

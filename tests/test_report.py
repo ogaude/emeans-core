@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import Any
 
 import numpy as np
 import pytest
 
-from emeans_core import _backend, _dedup_core, dedup, fit
+from emeans_core import _backend, _dedup_core, _select, dedup, fit
 from tests.conftest import blobs, near_duplicates
 
 
@@ -57,8 +58,8 @@ def test_gpu_report_has_every_key() -> None:
     assert info["fallback_code"] is None
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_auto_fallback_is_reported(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     with caplog.at_level(logging.WARNING, logger="emeans_core"):
         out = fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0)
@@ -68,15 +69,15 @@ def test_auto_fallback_is_reported(monkeypatch: pytest.MonkeyPatch, caplog: pyte
     assert "falling back to the CPU backend" in caplog.text
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_cpu_fallback_false_raises_in_auto(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     with pytest.raises(RuntimeError, match="HIP error"):
         fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0, cpu_fallback=False)
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_cpu_fallback_true_allows_cuda_to_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     out = fit(blobs(2, 3), 2, spherical=True, device="cuda", cpu_fallback=True)
     assert out.info["fallback_code"] == "gpu_error"
@@ -140,6 +141,7 @@ def test_init_centroids_hook() -> None:
         fit(x, 6, spherical=True, device="cpu", _init_centroids=bad)
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_dedup_passes_the_options_and_reports_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
     report = dedup(x, num_clusters=10, device="cpu", unused_threshold=0.2)
@@ -147,7 +149,6 @@ def test_dedup_passes_the_options_and_reports_fallbacks(monkeypatch: pytest.Monk
     assert report.info["fallback_code"] is None
     with pytest.raises(ValueError, match="unused_threshold must be in"):
         dedup(x, num_clusters=10, device="cpu", unused_threshold=1.0)
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     fallen = dedup(x, num_clusters=10, device="auto", gpu_threshold=0)
     assert fallen.info["fallback_code"] == "gpu_error"
@@ -155,19 +156,19 @@ def test_dedup_passes_the_options_and_reports_fallbacks(monkeypatch: pytest.Monk
         dedup(x, num_clusters=10, device="auto", gpu_threshold=0, cpu_fallback=False)
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_dedup_resplit_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     """The first fit stays on the CPU (below the threshold); a re-split crosses it and falls back."""
     x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     calls: list[int] = []
-    resolve = _backend.resolve_device
+    select = _select.select_backend
 
-    def first_on_cpu(device: str, n: int, k: int, gpu_threshold: float) -> str:
-        calls.append(n)
-        return "cpu" if len(calls) == 1 else resolve(device, n, k, 0)
+    def first_on_cpu(**kwargs: Any) -> _select.Backend:
+        calls.append(kwargs["n"])
+        return _select.CPU if len(calls) == 1 else select(**{**kwargs, "gpu_threshold": 0})
 
-    monkeypatch.setattr(_backend, "resolve_device", first_on_cpu)
+    monkeypatch.setattr(_select, "select_backend", first_on_cpu)
     report = dedup(x, num_clusters=2, max_cluster_size=200, device="auto")
     assert report.info["resplits"] >= 1
     assert report.info["fallback_code"] == "gpu_error"

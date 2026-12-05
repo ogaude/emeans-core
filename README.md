@@ -151,8 +151,10 @@ failed and the CPU redid it).
 | `unused_threshold` | The revival threshold used |
 | `n_train` | Rows trained on (`n`, or the `max_points_per_centroid` subset) |
 | `train_ns`, `transfer_ns`, `assign_ns` | Training, host-to-GPU copy (GPU only) and labelling times, in nanoseconds |
-| `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` and `emeans_rocm_version` on GPU runs only) |
-| `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (none visible, or torch missing) or `"gpu_error"` (the GPU run raised), with a sentence |
+| `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` and `emeans_rocm_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
+| `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
+| `selection_note` | GPU runs: why a preferred rung or engine was passed over (e.g. the Triton rung failed its probe), else `None` |
+| `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no GPU visible to torch, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe) or `"gpu_error"` (the GPU run raised), with a sentence |
 
 Values read from e-means that are missing or of an unexpected type in another engine version are
 `None` rather than an error.
@@ -166,16 +168,18 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
-| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
+| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
+| `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)` (see [GPU selection](#gpu-selection)) |
+| `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU) |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
 | `EmbeddingCache(maxsize=10_000, namespace="")` | Thread-safe LRU cache of embeddings keyed by text |
-| `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the emeans-rocm range, the GPU threshold |
+| `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the GPU name, why a present GPU cannot be used (`gpu_problem`), the emeans-rocm range, the GPU threshold |
 | `collect_env(alias=None, *, include_gpu=True, project=None, project_file=None, extra_packages=())` | Sanitised platform manifest (also `python -m emeans_core.env`) |
 | `warn_once`, `reset_backend_cache`, `DEFAULT_GPU_THRESHOLD` | For integrations: one-time warnings on the `emeans_core` logger, test isolation, the default threshold |
 
@@ -237,12 +241,13 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
   e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. The
   active backend is logged once on the `emeans_core` logger.
-- `cpu_fallback` decides whether a run that would use a GPU may run on the CPU instead, when no
-  GPU is visible or the GPU run raises. The default (`None`) keeps the behaviour of 0.1: yes for
-  `device="auto"` (with a warning when the GPU run failed), no for `device="cuda"` (the error
-  propagates). `cpu_fallback=False` makes `"auto"` raise; `cpu_fallback=True` lets `"cuda"` fall
-  back. Every fallback is reported in `info["fallback_code"]` and `info["fallback_reason"]`, also
-  when `"auto"` found no GPU for a run at or above `gpu_threshold`.
+- `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
+  the GPU run raising, or, with `device="cuda"`, no usable GPU. The default (`None`) keeps the
+  behaviour of 0.1: yes for `device="auto"` (with a warning when the GPU run failed), no for
+  `device="cuda"` (the error propagates). `cpu_fallback=False` makes a failing GPU run raise under
+  `"auto"`; `cpu_fallback=True` lets `"cuda"` fall back. Under `"auto"`, a run without a usable
+  GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
+  `info["fallback_code"]` and `info["fallback_reason"]`.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity.
 - `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows
@@ -264,6 +269,39 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   previous setting is restored after each). GPU fits are not expected to match CPU fits bit for bit: tests
   compare them by partition agreement (ARI). GPU duplicate decisions are tested for exact
   equality with the reference loop.
+
+### GPU selection
+
+When a run may use a GPU, `select_backend` (called by `fit` and `dedup` unless you pass
+`backend=`) tries the rungs of a GPU ladder in order and takes the first usable one:
+
+| Rung | Engine | e-means `assignment_backend` | Tried when |
+|---|---|---|---|
+| `rocm-triton` | emeans-rocm | `"auto"` (Triton) | ROCm build of torch and emeans-rocm usable |
+| `nvidia-auto` | default | `"auto"` | not ROCm |
+| `nvidia-triton` | default | `"triton"` | not ROCm |
+| `native` | default | `"native"` (PyTorch kernels) | always |
+| `native-stock` | stock faiss | `"native"` | emeans-rocm is the default engine (so a GPU where every emeans-rocm rung fails still runs before the CPU) |
+
+"Default" is emeans-rocm when it is installed in the supported range, otherwise stock faiss
+e-means. A rung is accepted once a probe succeeds on it: a one-epoch fit of 1024 random rows of
+dimension 64 into 16 clusters, in both spherical modes, run once per process for each rung (and
+precision), its result cached. A probe failure that mentions running out of memory or a busy
+device is not cached. With `"auto"`, a probe running out of GPU memory counts as that rung
+failing. The probe covers neither every shape nor every mode, so a rung that passes it can still
+fail on real data; that goes through `cpu_fallback` like any GPU error. Without emeans-rocm, the
+first `"auto"` rungs pick what they do today, so results at default settings are those of 0.1.
+
+`select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
+following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
+and optionally `engine` and `applies(env)`). When torch sees no GPU although one seems present,
+the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
+missing device permissions, a broken torch install) is detected without importing torch where
+possible, logged once, and given in `fallback_reason`, in the `device="cuda"` error and in
+`backend_info()["gpu_problem"]`.
+
+The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
+run on an RX 9060 XT in the GPU tests.
 
 ## Benchmarks
 

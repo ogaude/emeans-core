@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from emeans_core import _backend
+from emeans_core import _backend, _select
 
 
 def nearest_centroids(
@@ -41,12 +41,17 @@ def backend_info(*, include_gpu: bool = True) -> dict[str, Any]:
     """Facts about the clustering backends, without running anything.
 
     ``include_gpu=True`` asks torch whether it sees a GPU, which imports torch when it is
-    installed; with ``False``, ``gpu_available`` is ``None``.
+    installed; with ``False``, ``gpu_available`` and ``gpu_problem`` are ``None``. ``gpu_problem``
+    explains why a GPU that seems present cannot be used (wrong torch build for the card,
+    ``*_VISIBLE_DEVICES`` hiding it, a broken torch install), or is ``None``.
     """
     low, high = _backend.EMEANS_ROCM_SUPPORTED
+    env = _select.detect_environment() if include_gpu else None
     return {
         "cpu_engine": f"faiss-cpu {_backend._dist_version('faiss-cpu') or '?'} NumpyEmeans",
-        "gpu_available": _backend.gpu_available() if include_gpu else None,
+        "gpu_available": env.gpu_available if env is not None else None,
+        "gpu_problem": env.mismatch_reason if env is not None else None,
+        "gpu_device": env.device_name if env is not None else None,
         "gpu_engine": _backend.gpu_engine_source(),
         "emeans_rocm_usable": _backend.emeans_rocm_usable(),
         "emeans_rocm_supported": f">={'.'.join(map(str, low))},<{'.'.join(map(str, high))}",
