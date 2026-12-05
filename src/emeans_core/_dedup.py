@@ -15,6 +15,7 @@ from typing import Any, Literal
 import numpy as np
 
 from emeans_core import _backend
+from emeans_core._blocks import components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, decode_ref, leader_dedup
 from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, where
 
@@ -161,6 +162,13 @@ class _Settings:
     gpu_memory_fraction: float = 1.0
     tie_break: str = "probe"
     ids: Sequence[Any] | None = None
+    exact: bool = False
+    cluster_size: int | None = None
+    blocking: tuple[np.ndarray, np.ndarray] | None = None
+    grouping: str = "leader"
+
+
+GROUPINGS: tuple[str, ...] = ("leader", "components")
 
 
 def dedup(
@@ -189,6 +197,10 @@ def dedup(
     gpu_memory_fraction: float = 1.0,
     tie_break: Literal["probe", "index"] = "probe",
     ids: Sequence[Any] | None = None,
+    exact: bool = False,
+    cluster_size: int | None = None,
+    blocking: tuple[Any, Any] | None = None,
+    grouping: Literal["leader", "components"] = "leader",
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -233,6 +245,18 @@ def dedup(
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
             ``keep="first"``, the lowest index: emeans-dify's rule). Which rows drop never changes.
         ids: One id per row; errors then name ids instead of row indexes.
+        exact: Compare every pair, whatever the size (no clustering; ``n * n`` similarities, in
+            blocks). The check runs on the GPU with ``device="cuda"``, a GPU ``backend``, or
+            ``device="auto"`` when torch sees a GPU and ``n * n >= gpu_threshold``.
+        cluster_size: Target rows per blocking cluster: ``num_clusters = round(n / cluster_size)``
+            (at least 1). Not with ``num_clusters``.
+        blocking: Precomputed ``(labels, centroids)``: each row's cluster id in ``[0, k)`` and the
+            ``(k, d)`` centroids, in the space clustering would use (normalised rows unless
+            ``normalize=False``). e-means and re-splitting are skipped; neighbour clusters come
+            from these centroids. The check device follows the ``exact`` rule with ``n * k``.
+        grouping: ``"leader"`` (default): a row drops when a kept earlier row is similar enough.
+            ``"components"``: every pair at or above ``threshold`` (within the blocking) joins one
+            group, which keeps its earliest row (a reference row first); see the README.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -266,6 +290,19 @@ def dedup(
     if tie_break not in TIE_BREAKS:
         msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
         raise ValueError(msg)
+    if grouping not in GROUPINGS:
+        msg = f"grouping must be one of {GROUPINGS}, got {grouping!r}"
+        raise ValueError(msg)
+    if cluster_size is not None:
+        if cluster_size < 1:
+            msg = f"cluster_size must be >= 1 or None, got {cluster_size}"
+            raise ValueError(msg)
+        if num_clusters is not None:
+            msg = "give num_clusters or cluster_size, not both"
+            raise ValueError(msg)
+    if sum((exact, blocking is not None, num_clusters is not None or cluster_size is not None)) > 1:
+        msg = "exact, blocking and num_clusters/cluster_size are alternatives: give one of them"
+        raise ValueError(msg)
 
     raw = x if isinstance(x, np.ndarray) else np.asarray(x, dtype=np.float32)
     if raw.ndim != 2:
@@ -276,6 +313,7 @@ def dedup(
         raise ValueError(msg)
     if len(raw) == 0:
         return DedupReport([], [], [], 0, "none")
+    given = None if blocking is None else _check_blocking(blocking, raw.shape)
     raw = np.ascontiguousarray(raw, dtype=np.float32)
     bad = np.concatenate(
         [c0 + np.flatnonzero(~np.isfinite(raw[c0 : c0 + _CHUNK]).all(axis=1)) for c0 in range(0, len(raw), _CHUNK)]
@@ -317,6 +355,10 @@ def dedup(
         gpu_memory_fraction=gpu_memory_fraction,
         tie_break=tie_break,
         ids=ids,
+        exact=exact,
+        cluster_size=cluster_size,
+        blocking=given,
+        grouping=grouping,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -348,11 +390,25 @@ def _block(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, dict[str, Any]]:
     """Return own-cluster labels, unit centroids, clustering-space centroids, backend name and info."""
     n, _d = unit.shape
-    if s.num_clusters is None and n <= s.max_cluster_size:
+    if s.exact or (
+        s.num_clusters is None and s.cluster_size is None and s.blocking is None and n <= s.max_cluster_size
+    ):
         mean = unit.mean(axis=0, keepdims=True)
-        return np.zeros(n, dtype=np.int64), mean, mean, "none", {"exact": True}
+        info0: dict[str, Any] = {"exact": True}
+        if s.exact:
+            info0["check_device"] = _check_device(s, float(n) * n)
+        return np.zeros(n, dtype=np.int64), mean, mean, "none", info0
+    if s.blocking is not None:
+        given_labels, given_space = s.blocking
+        norms = np.linalg.norm(given_space, axis=1, keepdims=True)
+        unit_c = np.ascontiguousarray(given_space / np.where(norms > 0, norms, 1), dtype=np.float32)
+        info0 = {"blocking": "given", "resplits": 0, "check_device": _check_device(s, float(n) * len(given_space))}
+        return given_labels.copy(), unit_c, given_space, "none", info0
     data = unit if s.normalize else raw
-    k = s.num_clusters if s.num_clusters is not None else max(1, round(math.sqrt(n)))
+    if s.cluster_size is not None:
+        k = max(1, round(n / s.cluster_size))
+    else:
+        k = s.num_clusters if s.num_clusters is not None else max(1, round(math.sqrt(n)))
     k = clamp_k(k, n, what="dedup")
     if k == 1:
         labels = np.zeros(n, dtype=np.int64)
@@ -397,6 +453,41 @@ def _block(
     norms = np.linalg.norm(space, axis=1, keepdims=True)
     centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
     return labels, centroids, space, backend, info
+
+
+def _check_device(s: _Settings, work: float) -> str:
+    """Where the duplicate check runs when no clustering chose a device (exact or given blocking)."""
+    if s.backend is not None:
+        return "gpu" if s.backend.assignment_backend is not None else "cpu"
+    if s.device == "cuda":
+        return "gpu"
+    if s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_available():
+        return "gpu"
+    return "cpu"
+
+
+def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        labels_in, centroids_in = blocking
+    except (TypeError, ValueError):
+        msg = "blocking must be a (labels, centroids) pair"
+        raise ValueError(msg) from None
+    labels = np.asarray(labels_in)
+    centroids = np.ascontiguousarray(centroids_in, dtype=np.float32)
+    n, d = shape
+    if centroids.ndim != 2 or centroids.shape[1] != d or len(centroids) == 0:
+        msg = f"blocking centroids must be a (k, {d}) matrix, got shape {centroids.shape}"
+        raise ValueError(msg)
+    if labels.shape != (n,) or not np.issubdtype(labels.dtype, np.integer):
+        msg = f"blocking labels must be {n} integer cluster ids"
+        raise ValueError(msg)
+    if n and (labels.min() < 0 or labels.max() >= len(centroids)):
+        msg = f"blocking labels must be in [0, {len(centroids)})"
+        raise ValueError(msg)
+    if not np.isfinite(centroids).all():
+        msg = "blocking centroids contain NaN or infinite values"
+        raise ValueError(msg)
+    return labels.astype(np.int64), centroids
 
 
 def _probes(s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str) -> np.ndarray:
@@ -463,18 +554,26 @@ def _analyse(
             drops.append(DuplicateDrop(int(i), float(sims[i]), reference_id=ids[i]))
         order = order[~matched[order]]
         absorber[matched] = -2  # placeholder: handled through store_match
-    sub_absorber, sub_score = leader_dedup(
-        unit,
-        order,
-        probes,
-        s.threshold,
-        ref_x=ref_x,
-        ref_labels=ref_labels,
-        block=s.block_size,
-        device="gpu" if backend == "gpu" else "cpu",
-        notes=info,
-        tie_break=s.tie_break,
-    )
+    check = info.get("check_device") or ("gpu" if backend == "gpu" else "cpu")
+    info["check_device"] = check
+    info["grouping"] = s.grouping
+    if s.grouping == "components":
+        sub_absorber, sub_score = components(
+            unit, order, probes, s.threshold, ref_x=ref_x, ref_labels=ref_labels, device=check, notes=info
+        )
+    else:
+        sub_absorber, sub_score = leader_dedup(
+            unit,
+            order,
+            probes,
+            s.threshold,
+            ref_x=ref_x,
+            ref_labels=ref_labels,
+            block=s.block_size,
+            device=check,
+            notes=info,
+            tie_break=s.tie_break,
+        )
     visited = np.zeros(n, dtype=bool)
     visited[order] = True
     absorber[visited] = sub_absorber[visited]

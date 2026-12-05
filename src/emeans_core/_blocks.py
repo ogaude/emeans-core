@@ -1,0 +1,308 @@
+"""Batched cosine similarities over padded index blocks, and connected-pairs grouping.
+
+``BlockSimilarities`` computes ``x[rows[b, r]] . x[cols[b, c]]`` for padded blocks of row indexes
+(``-1`` pads), on the CPU (numpy) or a torch GPU. When the host process lets torch run FP32
+products in reduced precision (TF32, bf16; see ``fp32_matmul_reduced``), every GPU similarity at or
+above ``threshold - margin`` is recomputed on the CPU, so the cells a caller keeps are FP32
+similarities. Adapted from emeans-lightrag's entity dedup.
+
+``components`` groups every pair of rows whose similarity reaches the threshold (within the
+blocking), with a union-find: memory stays linear in the rows, however many pairs there are.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from typing import Any
+
+import numpy as np
+
+from emeans_core import _backend
+
+KEPT = -1
+
+
+class BlockSimilarities:
+    """Cosine similarities of padded index blocks of ``x``, FP32 at and above ``threshold - margin``.
+
+    Args:
+        x: ``(n, d)`` rows (unit norm for cosine similarities); copied to FP32.
+        threshold: The similarity callers test against; GPU cells at or above
+            ``threshold - margin`` are made exact when products may run in reduced precision.
+        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` when no GPU is visible).
+        verify: Force the reduced-precision recomputation on or off; ``None`` reads the host's
+            torch settings (``fp32_matmul_reduced``).
+
+    ``x`` is uploaded whole when it takes at most ``whole_bytes`` or ``vram_share`` of the free GPU
+    memory; otherwise each block uploads only the rows it uses.
+    """
+
+    margin = 2e-2
+    whole_bytes = 64 << 20
+    vram_share = 0.25
+    _recompute_rows = 1 << 14
+
+    def __init__(self, x: np.ndarray, threshold: float, *, device: str = "cpu", verify: bool | None = None) -> None:
+        if device not in ("cpu", "cuda"):
+            msg = f"device must be 'cpu' or 'cuda', got {device!r}"
+            raise ValueError(msg)
+        self.x = np.ascontiguousarray(x, dtype=np.float32)
+        if self.x.ndim != 2:
+            msg = f"x must be a 2-D matrix, got shape {self.x.shape}"
+            raise ValueError(msg)
+        self.threshold = float(threshold)
+        self.device = device
+        self.torch: Any = None
+        self.whole: Any = None
+        self.reduced = False
+        if device == "cuda":
+            if not _backend.gpu_available():
+                msg = "device='cuda' was requested but torch sees no GPU"
+                raise RuntimeError(msg)
+            self.torch = _backend._torch()
+            self.reduced = _backend.fp32_matmul_reduced(self.torch) if verify is None else bool(verify)
+            if self._fits_whole():
+                self.whole = self.torch.from_numpy(self.x).to("cuda")
+
+    def _fits_whole(self) -> bool:
+        if self.x.nbytes <= self.whole_bytes:
+            return True
+        try:
+            free, _ = self.torch.cuda.mem_get_info()
+        except Exception:
+            return False
+        return bool(self.x.nbytes <= free * self.vram_share)
+
+    def _rows(self, idx: np.ndarray) -> Any:
+        torch = self.torch
+        if self.whole is not None:
+            return self.whole[torch.from_numpy(idx).to("cuda")]
+        uniq, inv = np.unique(idx, return_inverse=True)
+        part = torch.from_numpy(self.x[uniq]).to("cuda")
+        return part[torch.from_numpy(inv.reshape(idx.shape)).to("cuda")]
+
+    def _product(self, a: Any, b: Any) -> Any:
+        """The batched GPU product (separate so tests can emulate reduced precision)."""
+        return self.torch.bmm(a, b.transpose(1, 2))
+
+    def similarities(self, rows: np.ndarray, cols: np.ndarray) -> Any:
+        """``sims[b, r, c] = x[rows[b, r]] . x[cols[b, c]]``: a numpy array on the CPU, a torch
+        tensor on the GPU, shape ``(b, m, n)``.
+
+        Padding (``-1``) reads row 0, and those cells and the self-pairs (``rows == cols``) are left
+        out of the recomputation: callers mask them (``pairs`` does).
+        """
+        rows, cols = _check_blocks(rows, cols, len(self.x))
+        rc, cc = np.maximum(rows, 0), np.maximum(cols, 0)
+        if self.torch is None:
+            return np.matmul(self.x[rc], self.x[cc].transpose(0, 2, 1))
+        torch = self.torch
+        sims = self._product(self._rows(rc), self._rows(cc))
+        if self.reduced:
+            rt, ct = torch.from_numpy(rows).to("cuda"), torch.from_numpy(cols).to("cuda")
+            real = (rt >= 0)[:, :, None] & (ct >= 0)[:, None, :] & (rt[:, :, None] != ct[:, None, :])
+            near = torch.nonzero((sims >= self.threshold - self.margin) & real, as_tuple=True)
+            b, r, c = (t.cpu().numpy() for t in near)
+            exact = np.empty(b.size, dtype=np.float32)
+            for s in range(0, b.size, self._recompute_rows):
+                e = slice(s, s + self._recompute_rows)
+                exact[e] = np.einsum("ij,ij->i", self.x[rc[b[e], r[e]]], self.x[cc[b[e], c[e]]], dtype=np.float64)
+            sims[near] = torch.from_numpy(exact).to("cuda", sims.dtype)
+        return sims
+
+    def pairs(self, rows: np.ndarray, cols: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(i, j, sim)`` of the cells whose similarity is at least ``threshold``, padding and
+        self-pairs excluded: int64 row indexes of ``x`` and float32 similarities."""
+        rows, cols = _check_blocks(rows, cols, len(self.x))
+        sims = self.similarities(rows, cols)
+        if self.torch is None:
+            hit = (sims >= self.threshold) & (rows >= 0)[:, :, None] & (cols >= 0)[:, None, :]
+            b, r, c = np.nonzero(hit)
+            vals = sims[b, r, c]
+        else:
+            torch = self.torch
+            rt, ct = torch.from_numpy(rows).to("cuda"), torch.from_numpy(cols).to("cuda")
+            hit = (sims >= self.threshold) & (rt >= 0)[:, :, None] & (ct >= 0)[:, None, :]
+            b, r, c = (t.cpu().numpy() for t in torch.nonzero(hit, as_tuple=True))
+            vals = sims[hit].float().cpu().numpy()
+        i, j = rows[b, r], cols[b, c]
+        keep = i != j
+        return i[keep].astype(np.int64), j[keep].astype(np.int64), np.asarray(vals[keep], dtype=np.float32)
+
+
+def _check_blocks(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    rows, cols = np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
+    if rows.ndim != 2 or cols.ndim != 2 or len(rows) != len(cols):
+        msg = f"rows and cols must be (b, m) and (b, n) index blocks, got shapes {rows.shape} and {cols.shape}"
+        raise ValueError(msg)
+    for name, idx in (("rows", rows), ("cols", cols)):
+        if idx.size and (idx.min() < -1 or idx.max() >= n):
+            msg = f"{name} must hold row indexes in [0, {n}) or -1 for padding"
+            raise ValueError(msg)
+    return rows, cols
+
+
+# ---------------------------------------------------------------------------- padded groups
+
+
+def _pad(lists: Sequence[np.ndarray], width: int) -> np.ndarray:
+    out = np.full((len(lists), width), -1, dtype=np.int64)
+    for b, a in enumerate(lists):
+        out[b, : a.size] = a
+    return out
+
+
+def padded_groups(
+    home: Sequence[np.ndarray], visitors: Sequence[np.ndarray], d: int, max_elements: int = 1 << 22
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """(visitors, home) blocks padded with ``-1``: clusters sorted by size and packed into groups of
+    one padded shape while a block (and its gathered vectors) stays within ``max_elements``. A
+    cluster too big for one block is split into visitor chunks."""
+    blocks_h: list[np.ndarray] = []
+    blocks_v: list[np.ndarray] = []
+    for h, v in zip(home, visitors, strict=True):
+        if h.size == 0 or v.size == 0:
+            continue
+        step = max(1, min(max_elements // h.size, max_elements // (2 * d)))
+        for s0 in range(0, v.size, step):
+            blocks_h.append(h)
+            blocks_v.append(v[s0 : s0 + step])
+    sizes = [(h.size, v.size) for h, v in zip(blocks_h, blocks_v, strict=True)]
+    live = sorted(range(len(sizes)), key=lambda c: (sizes[c][1], sizes[c][0]))
+    start = 0
+    while start < len(live):
+        end = start + 1
+        vmax, hmax = sizes[live[start]][1], sizes[live[start]][0]
+        while end < len(live):
+            v2, h2 = max(vmax, sizes[live[end]][1]), max(hmax, sizes[live[end]][0])
+            count = end - start + 1
+            if count * v2 * h2 > max_elements or count * (v2 + h2) * d > max_elements:
+                break
+            vmax, hmax, end = v2, h2, end + 1
+        group = live[start:end]
+        start = end
+        yield _pad([blocks_v[c] for c in group], vmax), _pad([blocks_h[c] for c in group], hmax)
+
+
+# ---------------------------------------------------------------------------- components
+
+
+class _Forest:
+    """Union-find over row indexes, merged in vectorised batches of edges (roots hook under the
+    smallest root they share an edge with)."""
+
+    def __init__(self, n: int) -> None:
+        self.parent = np.arange(n, dtype=np.int64)
+
+    def find(self, idx: np.ndarray) -> np.ndarray:
+        root = self.parent[idx]
+        while True:
+            up = self.parent[root]
+            if np.array_equal(up, root):
+                break
+            root = up
+        self.parent[idx] = root
+        return np.asarray(root, dtype=np.int64)
+
+    def union(self, a: np.ndarray, b: np.ndarray) -> None:
+        while a.size:
+            ra, rb = self.find(a), self.find(b)
+            differ = ra != rb
+            if not differ.any():
+                return
+            a, b, ra, rb = a[differ], b[differ], ra[differ], rb[differ]
+            np.minimum.at(self.parent, np.maximum(ra, rb), np.minimum(ra, rb))
+
+
+def components(
+    x: np.ndarray,
+    order: np.ndarray,
+    probes: np.ndarray,
+    threshold: float,
+    *,
+    ref_x: np.ndarray | None = None,
+    ref_labels: np.ndarray | None = None,
+    device: str = "cpu",
+    max_elements: int = 1 << 22,
+    notes: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Connected-pairs grouping: ``(absorber, score)`` for every row of ``x``, as ``leader_dedup``
+    encodes them.
+
+    Rows in ``order`` are compared, cluster by cluster, with the rows filed in their probe clusters
+    (column 0 of ``probes`` is a row's own cluster) and with the reference rows filed there (by
+    ``ref_labels``). Every pair at or above ``threshold`` joins two rows into one group. A group
+    keeps its earliest member: a reference row (lowest index) if it has one, otherwise the earliest
+    row in ``order``; every other member drops, absorbed by that one, with its highest similarity
+    to any member of the group as its score (its similarity to the kept row can be lower, since
+    groups are transitive). Pairs between reference rows are not compared.
+    """
+    from emeans_core._dedup_core import TOL, encode_ref
+
+    n, d = x.shape
+    absorber = np.full(n, KEPT, dtype=np.int64)
+    score = np.zeros(n, dtype=np.float32)
+    if len(order) == 0:
+        return absorber, score
+    n_ref = 0 if ref_x is None or ref_labels is None else len(ref_x)
+    if n_ref:
+        assert ref_x is not None
+        assert ref_labels is not None
+        both = np.concatenate([np.asarray(ref_x, dtype=np.float32), x])
+        ref_own = np.asarray(ref_labels, dtype=np.int64)
+    else:
+        both, ref_own = x, np.zeros(0, dtype=np.int64)
+    rows = np.asarray(order, dtype=np.int64) + n_ref  # combined indexes: references first
+    own = probes[order, 0].astype(np.int64)
+    filed_rows = np.concatenate([np.arange(n_ref, dtype=np.int64), rows])
+    filed_lab = np.concatenate([ref_own, own])
+    k = int(max(filed_lab.max(initial=0), probes[order].max(initial=0))) + 1
+    srt = np.argsort(filed_lab, kind="stable")
+    bounds = np.searchsorted(filed_lab[srt], np.arange(k + 1))
+    home = [filed_rows[srt[bounds[c] : bounds[c + 1]]] for c in range(k)]
+    visits = probes[order].astype(np.int64)
+    keys = np.unique(visits.ravel() * (n + n_ref) + np.repeat(rows, visits.shape[1]))
+    v_lab, v_row = keys // (n + n_ref), keys % (n + n_ref)
+    vb = np.searchsorted(v_lab, np.arange(k + 1))
+    visitors = [v_row[vb[c] : vb[c + 1]] for c in range(k)]
+
+    cut = np.float32(threshold - TOL)
+    forest = _Forest(n + n_ref)
+    row_max = np.full(n + n_ref, -np.inf, dtype=np.float32)
+
+    def scan(sims: BlockSimilarities) -> None:
+        for vi, hi in padded_groups(home, visitors, d, max_elements):
+            i, j, s = sims.pairs(vi, hi)
+            if i.size == 0:
+                continue
+            forest.union(i, j)
+            np.maximum.at(row_max, i, s)
+            np.maximum.at(row_max, j, s)
+
+    if device == "gpu":
+        try:
+            scan(BlockSimilarities(both, float(cut), device="cuda"))
+        except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
+            _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
+            if notes is not None:
+                notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
+            forest = _Forest(n + n_ref)
+            row_max[:] = -np.inf
+            scan(BlockSimilarities(both, float(cut)))
+    else:
+        scan(BlockSimilarities(both, float(cut)))
+
+    members = np.concatenate([np.arange(n_ref, dtype=np.int64), rows])
+    roots = forest.find(members)
+    rank = np.arange(len(members), dtype=np.int64)  # references (by index), then keep order
+    lead_rank = np.full(n + n_ref, np.iinfo(np.int64).max, dtype=np.int64)
+    np.minimum.at(lead_rank, roots, rank)
+    leader = members[lead_rank[roots]]
+    inputs = slice(n_ref, None)
+    m_in, l_in = members[inputs], leader[inputs]
+    drop = (m_in != l_in) & np.isfinite(row_max[m_in])
+    i = m_in[drop] - n_ref
+    lead = l_in[drop]
+    absorber[i] = np.where(lead < n_ref, encode_ref(lead), lead - n_ref)
+    score[i] = np.clip(row_max[m_in[drop]], -1.0, 1.0)
+    return absorber, score

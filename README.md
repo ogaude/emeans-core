@@ -192,7 +192,7 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader")` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
@@ -200,6 +200,7 @@ private.
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize, *, normalize_dtype=np.float32, ids=None)`, `l2_normalize(x, *, dtype=np.float32, ids=None)`, `as_matrix(vectors, *, ids=None)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise). `dtype=np.float64` computes the norm in float64 before the FP32 cast (emeans-haystack's steps, bit for bit); `ids` makes errors name document ids |
+| `BlockSimilarities(x, threshold, *, device="cpu", verify=None)` | Cosine similarities of padded `(b, m)` × `(b, n)` index blocks of `x` (`-1` pads), on the CPU or the GPU, FP32 at and above `threshold - 0.02` even under TF32: `similarities(rows, cols)` (a numpy array or a torch tensor) and `pairs(rows, cols)` (`(i, j, sim)` at or above `threshold`, padding and self-pairs excluded) |
 | `fp32_matmul_reduced()` | Whether torch may run FP32 GPU matrix products in reduced precision (TF32) in this process; does not import torch, and honours `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` |
 | `make_assigner(centroids, *, spherical, backend=None)`, `Assigner` | A reusable nearest-centroid assigner for fixed centroids: `assign(x)` returns float32 scores (cosine, or squared L2 when not spherical) and int64 labels, on the CPU or on the GPU of a `select_backend` result |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU). `precision="fp16"` (GPU, `"ip"`): float16 scores for blocking, where near-ties may come out in another order |
@@ -228,6 +229,23 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   missed duplicate that is kept can then absorb rows that the exact rule would have kept.
   The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
   in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
+  Three alternatives to that default: `exact=True` compares every pair whatever the size (`n²`
+  similarities, in blocks, on the GPU with `device="cuda"`, a GPU `backend`, or `device="auto"`
+  when torch sees a GPU and `n² >= gpu_threshold`); `cluster_size` asks for clusters of about that
+  many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
+  blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
+  clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
+  the check ran.
+- **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
+  similar enough, so every drop has its kept row at or above the threshold.
+  `grouping="components"` (emeans-lightrag's entity grouping) connects every pair at or above the
+  threshold that the blocking compares, and each connected group keeps its earliest row (a
+  reference row, lowest index first, when the group has one; otherwise the earliest in keep
+  order). Groups are transitive: in a chain a ~ b ~ c, c drops even when it is not similar to a,
+  and its `score` is its highest similarity within the group, not its similarity to the kept
+  row. Memory stays linear in the rows (a union-find, no list of pairs), and the products run in
+  padded batches through `BlockSimilarities`. Pairs between reference rows are not compared, and
+  `tie_break` does not apply.
 - **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
   earlier in keep order, references first, so the fast path gives the result of a row-by-row
   reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on
@@ -240,7 +258,8 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   rows are resolved against kept rows only, which keeps their memory bounded (tested; their run
   time is not benchmarked).
 - **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
-  exact path, without clustering, stays on the CPU); the leader rule and input normalisation
+  small-input exact path, without clustering, stays on the CPU; `exact=True` and a given
+  `blocking` choose their own device, see Blocking); the leader rule and input normalisation
   always run on the CPU. If the host process has enabled reduced-precision matrix
   products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32`,
   `torch.set_float32_matmul_precision`, or torch >= 2.9's `fp32_precision` flags, global or
@@ -271,7 +290,8 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
-  e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. The
+  e-means runs; `dedup`'s small-input exact path (no clustering) runs on the CPU whatever `device` is
+  (`exact=True` follows `device`). The
   active backend is logged once on the `emeans_core` logger.
 - `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
   the GPU run raising, or, with `device="cuda"`, no usable GPU. The default (`None`) keeps the
