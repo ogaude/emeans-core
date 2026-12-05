@@ -174,10 +174,10 @@ private.
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
 | `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
-| `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)` (see [GPU selection](#gpu-selection)) |
+| `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
-| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU) |
+| `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU). `precision="fp16"` (GPU, `"ip"`): float16 scores for blocking, where near-ties may come out in another order |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
 | `EmbeddingCache(maxsize=10_000, namespace="")` | Thread-safe LRU cache of embeddings keyed by text |
 | `backend_info(*, include_gpu=True)` | CPU and GPU engines available, the GPU name, why a present GPU cannot be used (`gpu_problem`), the emeans-rocm range, the GPU threshold |
@@ -230,6 +230,7 @@ Integrations pin `emeans-core>=0.1,<0.2`.
 | Engine | faiss-cpu `NumpyEmeans` | `emeans_rocm` (Triton) | faiss `contrib.e_means` (torch) |
 | `precision="fp32"` | yes | yes | yes (untested here) |
 | `precision="bf16"` / `"fp16"` | falls back to fp32 (one warning) | yes | yes (untested here) |
+| `precision="bf16-centered"` | falls back to fp32 (one warning) | yes | `spherical=False` only (untested here) |
 | Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
@@ -257,7 +258,17 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
-  decision is an FP32 cosine similarity.
+  decision is an FP32 cosine similarity. `"bf16-centered"` trains on a BF16 cast of the rows minus
+  their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
+  a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
+  needs emeans-rocm: stock faiss centres Euclidean data only, and the run then trains in fp32 with
+  a warning. The GPU memory check is skipped for it (the estimate does not cover quantizers).
+- `Backend.supported_precisions()` says which precisions a backend can train in, so an
+  integration can choose one itself (for example bf16 when it is listed, fp32 otherwise). The CPU
+  and the `native` rungs answer `("fp32",)`. With emeans-rocm the answer comes from its
+  `supported()`, which reads device facts without running a kernel; with stock faiss it is a
+  static table (fp32 and fp16, bf16 when torch reports BF16 support). `probe=True` also trains a
+  small model per precision (cached per process) and keeps those that pass.
 - `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows
   otherwise; `nepochs=None` means 20 epochs for those small problems and 5 otherwise (e-means'
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md

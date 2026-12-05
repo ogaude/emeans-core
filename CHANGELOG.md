@@ -35,6 +35,15 @@ the minor version.
   `gpu_memory_fraction` (new `fit` and `dedup` argument, default 1.0) of the free GPU memory; over
   budget, the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`),
   otherwise it trains on the GPU anyway. `info["memory_estimate_bytes"]`.
+- `Backend.supported_precisions(*, spherical=True, probe=False)`: the training precisions a
+  backend can run. emeans-rocm answers through its `supported()` (no kernel launched); stock faiss
+  through a static table; `probe=True` keeps only those a small cached training probe passes. The
+  CPU and the `native` rungs answer `("fp32",)`.
+- `precision="bf16-centered"` for `fit` and `dedup`: a BF16 cast of the rows minus their mean
+  (fitted on the first 100,000 rows), for unit vectors in a narrow cone (emeans-dify's GPU
+  recipe). Spherical runs need emeans-rocm; stock faiss trains them in fp32 with a warning.
+- `nearest_centroids(precision="fp16")`: float16 scores on the GPU (`metric="ip"`), repeated
+  argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in

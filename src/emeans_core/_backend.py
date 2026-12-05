@@ -23,9 +23,11 @@ import numpy as np
 logger = logging.getLogger("emeans_core")
 
 Device = Literal["auto", "cpu", "cuda"]
-Precision = Literal["fp32", "bf16", "fp16"]
+Precision = Literal["fp32", "bf16", "fp16", "bf16-centered"]
 DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
-PRECISIONS: tuple[str, ...] = ("fp32", "bf16", "fp16")
+PRECISIONS: tuple[str, ...] = ("fp32", "bf16", "fp16", "bf16-centered")
+CENTER_SAMPLE_ROWS = 100_000
+"""Rows the ``"bf16-centered"`` cast is fitted on (the first ones), as emeans-dify does."""
 INITS: tuple[str, ...] = ("auto", "k-means++", "sample")
 
 # Same revival setting as emeans-haystack: mass-based revival at 0.1, none for d <= 2.
@@ -661,10 +663,20 @@ def _fit_gpu(
     memory_budget: tuple[float, bool] = (1.0, False),
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
-    (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``."""
+    (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``, and
+    ``"bf16-centered"`` through ``QuantizedEmeans`` with a BF16 ``CastQuantizer(center=True)`` fitted
+    on the first ``CENTER_SAMPLE_ROWS`` rows (emeans-dify's recipe)."""
     torch = _torch()
     module = gpu_engine(engine)
     n, d = x.shape
+    if precision == "bf16-centered" and spherical and not (engine is None and emeans_rocm_usable()):
+        warn_once(
+            "centered-spherical",
+            "precision 'bf16-centered' with spherical=True needs emeans-rocm (stock faiss centres "
+            "Euclidean data only); training in fp32",
+        )
+        precision = "fp32"
+    centered = precision == "bf16-centered"
     if precision == "fp16" and x.size and float(np.abs(x).max()) > float(np.finfo(np.float16).max):
         warn_once("fp16-range", "embeddings exceed the fp16 range; training in fp32")
         precision = "fp32"
@@ -681,12 +693,18 @@ def _fit_gpu(
         common["assignment_backend"] = assignment_backend
     if precision == "fp32":
         em = module.QuantizedEmeans(d, k, quantizer=None, **common)
+    elif centered:
+        em = None  # built once the cast is fitted on the uploaded rows
     else:
         em = module.Emeans(d, k, **common)
     x_gpu = init_gpu = None
     try:
-        estimate = _memory_check(
-            module, torch, em, n=n, k=k, precision=precision, budget=memory_budget, mpc=max_points_per_centroid
+        estimate = (
+            None
+            if centered
+            else _memory_check(
+                module, torch, em, n=n, k=k, precision=precision, budget=memory_budget, mpc=max_points_per_centroid
+            )
         )
         start = time.perf_counter_ns()
         x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to("cuda")
@@ -696,6 +714,11 @@ def _fit_gpu(
             init_gpu = torch.from_numpy(np.ascontiguousarray(init_centroids, dtype=np.float32)).to("cuda")
         torch.cuda.synchronize()
         transfer_ns = time.perf_counter_ns() - start
+        if centered:
+            cast = importlib.import_module(module.__name__ + ".quantizer").CastQuantizer(d, torch.bfloat16, center=True)
+            cast.train(x_gpu[:CENTER_SAMPLE_ROWS])
+            cast.to(x_gpu.device)
+            em = module.QuantizedEmeans(d, k, quantizer=cast, **common)
         with _deterministic(torch, deterministic):
             start = time.perf_counter_ns()
             centroids, _ = em.train(x_gpu, init_centroids=init_gpu)
@@ -716,6 +739,8 @@ def _fit_gpu(
         assign_ns = time.perf_counter_ns() - start
         used = str(recipe.get("representation", precision)).removeprefix("torch.")
         used = {"float32": "fp32", "bfloat16": "bf16", "float16": "fp16"}.get(used, used)
+        if centered:
+            used = "bf16-centered"
         label = recipe.get("assignment_backend")
         info = _base_info(n, k, unused_threshold, max_points_per_centroid)
         info.update(report)
@@ -826,10 +851,14 @@ def nearest_centroids(
     backend: str = "cpu",
     chunk: int = 16384,
     metric: Literal["ip", "l2"] = "ip",
+    precision: Literal["fp32", "fp16"] = "fp32",
 ) -> np.ndarray:
     """Return the ``m`` nearest centroids of every row, FP32: largest inner product (unit-norm rows)
-    or, with ``metric="l2"``, smallest Euclidean distance."""
+    or, with ``metric="l2"``, smallest Euclidean distance. ``precision="fp16"`` (GPU, ``"ip"``
+    only) scores in float16, for blocking where near-ties may swap."""
     m = max(1, min(m, len(centroids)))
+    if precision == "fp16":
+        return _nearest_centroids_fp16(x, centroids, m)
     if backend == "gpu" and metric == "ip":
         torch = _torch()
         c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
@@ -846,3 +875,25 @@ def nearest_centroids(
         metric=faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2,
     )
     return np.asarray(idx, dtype=np.int64)
+
+
+def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
+    """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
+    ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. Chunks hold about 1 GB of scores."""
+    torch = _torch()
+    c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda", torch.float16)
+    out = np.empty((len(x), m), dtype=np.int64)
+    step = max(1024, int(1e9 // (2 * len(centroids))))
+    for begin in range(0, len(x), step):
+        rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + step], dtype=np.float32))
+        scores = rows.to("cuda", torch.float16) @ c.T
+        if m <= 4:
+            picked = torch.empty((scores.shape[0], m), dtype=torch.int64, device=scores.device)
+            for j in range(m):
+                best = scores.argmax(dim=1)
+                picked[:, j] = best
+                scores.scatter_(1, best[:, None], float("-inf"))
+        else:
+            picked = torch.topk(scores, m, dim=1).indices
+        out[begin : begin + step] = picked.cpu().numpy()
+    return out

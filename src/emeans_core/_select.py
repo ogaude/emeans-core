@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import os
 import sys
 import threading
@@ -64,8 +65,72 @@ class Backend:
         """``"cpu"`` or ``"gpu"``."""
         return "cpu" if self.assignment_backend is None else "gpu"
 
+    def supported_precisions(self, *, spherical: bool = True, probe: bool = False) -> tuple[str, ...]:
+        """The training precisions this backend can run, in the order fp32, bf16, fp16, bf16-centered.
+
+        CPU: ``("fp32",)``. A GPU rung with ``assignment_backend="native"`` (``native``,
+        ``native-stock``): ``("fp32",)``, the FP32 fallback by contract. With emeans-rocm as the
+        engine, its ``supported()`` answers from device facts and installed software, without running
+        a kernel. With stock faiss, which has no such function, the answer is a static table (fp32
+        and fp16, bf16 when torch reports BF16 support, ``"bf16-centered"`` for ``spherical=False``
+        only): the weaker answer. ``probe=True`` also runs a small training probe per precision
+        (cached per process, like the rung probes) and keeps those that pass: the reliable answer,
+        at the cost of GPU work on the first call. Pick a precision from the result and pass it to
+        ``fit(precision=...)``; ``info`` and ``FitOutput.precision`` report what ran.
+        """
+        if self.assignment_backend is None or self.assignment_backend == "native":
+            return ("fp32",)
+        candidates = _static_precisions(self, spherical)
+        if not probe:
+            return candidates
+        kept = []
+        for name in candidates:
+            try:
+                result = _probe_precision(self.name, self.assignment_backend, name, self.engine)
+            except Exception as error:
+                if not _is_out_of_memory(error):
+                    raise
+                continue
+            if result.ok:
+                kept.append(name)
+        return tuple(kept)
+
 
 CPU = Backend("cpu", "cpu")
+
+_DTYPES = (("fp32", "float32"), ("bf16", "bfloat16"), ("fp16", "float16"), ("bf16-centered", "bfloat16"))
+
+
+def _bf16_device() -> bool:
+    try:
+        return bool(_backend._torch().cuda.is_bf16_supported())
+    except Exception:
+        return False
+
+
+def _static_precisions(backend: Backend, spherical: bool) -> tuple[str, ...]:
+    """The precision answer without running anything (see ``Backend.supported_precisions``)."""
+    module = _backend.gpu_engine(backend.engine)
+    rocm = backend.engine is None and _backend.emeans_rocm_usable()
+    supported = getattr(module, "supported", None) if rocm else None
+    out = []
+    for name, dtype in _DTYPES:
+        if supported is not None:
+            try:
+                which = supported("cuda", dtype, spherical=spherical, backend=backend.assignment_backend)
+            except Exception:
+                which = None
+            # CuTe has no FP32 bias term for spherical centred casts and refuses them.
+            ok = which is not None and not (name == "bf16-centered" and spherical and which == "cute")
+        elif name == "fp32" or name == "fp16":
+            ok = True
+        elif name == "bf16":
+            ok = _bf16_device()
+        else:  # stock faiss centres Euclidean data only
+            ok = not spherical and _bf16_device()
+        if ok:
+            out.append(name)
+    return tuple(out)
 
 
 class GpuRung(Protocol):
@@ -283,6 +348,13 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
             }
             if precision == "fp32":
                 em = module.QuantizedEmeans(PROBE_DIM, PROBE_K, quantizer=None, **kwargs)
+            elif precision == "bf16-centered":
+                cast = importlib.import_module(module.__name__ + ".quantizer").CastQuantizer(
+                    PROBE_DIM, torch.bfloat16, center=True
+                )
+                cast.train(x)
+                cast.to(x.device)
+                em = module.QuantizedEmeans(PROBE_DIM, PROBE_K, quantizer=cast, **kwargs)
             else:
                 em = module.Emeans(PROBE_DIM, PROBE_K, **kwargs)
                 if precision == "fp16":
@@ -331,6 +403,10 @@ def probe(rung_name: str, assignment_backend: str, precision: str, engine: str |
                 _probe_cache[key] = result
     _backend.logger.debug("GPU probe of rung %s at %s: ok=%s (%s)", rung_name, precision, result.ok, result.reason)
     return result
+
+
+def _probe_precision(rung_name: str, assignment_backend: str, precision: str, engine: str | None) -> ProbeResult:
+    return probe(rung_name, assignment_backend, precision, engine)
 
 
 def clear_probe_cache() -> None:
