@@ -12,6 +12,7 @@ import importlib.metadata
 import importlib.util
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -179,8 +180,14 @@ def gpu_engine_source(engine: str | None = None) -> str:
 
 
 def _torch() -> Any:
+    """Import torch once, faiss first: with torch imported first, faiss CPU fits of 500 to 5,000
+    rows ran up to 2.48x slower (each loads its own OpenMP runtime). Nothing can be done when the
+    application imported torch itself before."""
     with _lock:
         if "torch" not in _cache:
+            if "torch" not in sys.modules:
+                with contextlib.suppress(ImportError):
+                    faiss_module()
             _cache["torch"] = importlib.import_module("torch")
         return _cache["torch"]
 

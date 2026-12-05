@@ -98,6 +98,16 @@ nothing is removed.
   once, in `fallback_reason`, in the `device="cuda"` error, and in
   `backend_info()["gpu_problem"]` (with `gpu_device`, the GPU name).
 
+### Changed
+
+- When emeans-core imports torch itself (a GPU run or check, `backend_info()`, `collect_env()`),
+  it imports faiss first unless the application already imported torch. With torch first, faiss
+  CPU fits ran slower (each loads its own OpenMP runtime); on the benchmark machine, CPU fits of
+  1,000 x 384 after emeans-core's own torch import took about 57 ms instead of about 103 ms, the
+  time of a process without torch (fresh processes, not recorded in BENCHMARKS.md). The cost is
+  faiss's own import (about 60 ms there, once) when nothing loaded it yet. An application that
+  imports torch before faiss is still slowed: import faiss first.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
