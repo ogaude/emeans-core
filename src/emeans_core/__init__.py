@@ -23,7 +23,7 @@ from emeans_core._select import Backend, EnvInfo, GpuRung, clear_probe_cache, de
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "DEFAULT_GPU_THRESHOLD",

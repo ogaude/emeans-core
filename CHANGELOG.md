@@ -7,14 +7,20 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+Additions requested by the integrations (emeans-haystack, emeans-dify, emeans-lightrag). Results at
+default settings are those of 0.1.1 (the parity test against emeans-langchain 0.1.1 still passes);
+nothing is removed.
+
 ### Added
 
-- `fit(cpu_fallback=...)`: whether a run that would use a GPU may run on the CPU when no GPU is
-  visible or the GPU run raises. The default keeps 0.1's behaviour (yes for `device="auto"`, no
-  for `device="cuda"`); `False` makes `"auto"` raise, `True` lets `"cuda"` fall back. `dedup`
-  takes it too.
-- Fallbacks are reported: `info["fallback_code"]` (`"no_gpu"`, `"gpu_error"`) and
-  `info["fallback_reason"]`; `DedupReport.info["check_fallback_reason"]` when the GPU duplicate
+- `fit(cpu_fallback=...)`: whether a run that would use a GPU may run on the CPU when the GPU
+  is missing, unusable or fails. The default keeps 0.1's behaviour (yes for `device="auto"`, no
+  for `device="cuda"`); `True` lets `"cuda"` fall back; `False` makes a failing GPU run under
+  `"auto"` raise (a machine without a GPU still runs `"auto"` on the CPU). `dedup` takes it too.
+- Fallbacks are reported: `info["fallback_code"]` (`"no_gpu"`, `"no_gpu_backend"`,
+  `"gpu_memory"`, `"gpu_error"`) and `info["fallback_reason"]`; `DedupReport.info["check_fallback_reason"]` when the GPU duplicate
   check failed and the CPU redid it.
 - A complete run report in `FitOutput.info`, the same keys on every run (see the README's "Run
   report"): `backend_detail`, `device_name`, `assign_ns`, `recipe`, `alpha0`, `n_splits`,
@@ -107,6 +113,7 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ogaude/emeans-core/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ogaude/emeans-core/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ogaude/emeans-core/releases/tag/v0.1.0
