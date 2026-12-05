@@ -304,7 +304,7 @@ class FitOutput:
     precision: str
     """Precision clustering ran in (always ``"fp32"`` on CPU)."""
     info: dict[str, Any] = field(default_factory=dict)
-    """Run report: every key of ``INFO_KEYS`` (documented in the README's "Run report")."""
+    """Run report: every key of ``INFO_KEYS`` (documented in API.md, "Run report")."""
     scores: np.ndarray | None = None
     """float32 score of each row against its centroid, from the same FP32 assignment as ``labels``:
     the inner product with ``spherical=True`` (the cosine similarity for unit rows), otherwise the

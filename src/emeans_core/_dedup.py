@@ -56,7 +56,8 @@ class DuplicateDrop:
 
     index: int
     score: float
-    """FP32 cosine similarity to the absorber."""
+    """FP32 cosine similarity to the absorber; with ``grouping="components"``, the row's highest
+    similarity to any member of its group (groups are transitive)."""
     kept_index: int | None = None
     """Index of the kept input document that absorbs it, or ``None`` for a reference match."""
     reference_id: str | None = None

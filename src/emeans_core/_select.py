@@ -58,7 +58,8 @@ class Backend:
     fallback_code: str | None = None
     """For a CPU choice made although a GPU was considered: ``"no_gpu"`` or ``"no_gpu_backend"``."""
     fallback_reason: str | None = None
-    """Why the CPU was chosen, or (GPU choice) why a preferred rung or engine was passed over."""
+    """Why the CPU was chosen. For a GPU choice, set only when the stock faiss engine ran because
+    the emeans-rocm rungs failed, or a native rung ran because ``rocm-triton`` failed on ROCm."""
 
     @property
     def kind(self) -> str:

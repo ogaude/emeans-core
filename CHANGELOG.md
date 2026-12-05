@@ -61,6 +61,9 @@ nothing is removed.
   process (fresh processes alternating with an older source tree), the rung probe alone and the
   memory check. On an RX 9060 XT: about 0.23 s on the first fit, nothing measurable afterwards.
 - README: a "Dependency versions" section on why `numpy<3` and `faiss-cpu<2` are capped.
+- `API.md`: the API reference (every public name, signature, parameter, result field, `info` key
+  and error), checked against the code by `tests/test_api_doc.py`. The README keeps the guide and
+  links to it; its API and run report tables moved there.
 - `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
   nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
   scores and int64 labels.
