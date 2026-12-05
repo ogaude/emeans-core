@@ -1,0 +1,163 @@
+"""Backend.supported_precisions, precision="bf16-centered", and float16 nearest centroids."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import numpy as np
+import pytest
+from sklearn.metrics import adjusted_rand_score
+
+from emeans_core import Backend, _backend, _select, default_rungs, fit, nearest_centroids, select_backend
+from tests.conftest import blobs
+
+TRITON = Backend("rocm-triton", "Fake AMD", assignment_backend="auto")
+
+
+class _RocmModule:
+    """An emeans-rocm-like engine module whose supported() answers from a table."""
+
+    def __init__(self, answers: dict[str, str | None]) -> None:
+        self.answers = answers
+        self.asked: list[tuple[str, bool, str]] = []
+
+    def supported(self, device: str, dtype: str, *, spherical: bool, backend: str) -> str | None:
+        self.asked.append((dtype, spherical, backend))
+        return self.answers.get(dtype)
+
+
+def _engine(monkeypatch: pytest.MonkeyPatch, module: Any, *, rocm: bool) -> None:
+    monkeypatch.setattr(_backend, "gpu_engine", lambda engine=None: module)
+    monkeypatch.setattr(_backend, "emeans_rocm_usable", lambda: rocm)
+
+
+def test_cpu_and_native_backends_are_fp32_only() -> None:
+    assert _select.CPU.supported_precisions() == ("fp32",)
+    native = Backend("native", "gpu", assignment_backend="native")
+    assert native.supported_precisions(probe=True) == ("fp32",)
+
+
+def test_emeans_rocm_answers_from_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _RocmModule({"float32": "triton", "bfloat16": "triton", "float16": None})
+    _engine(monkeypatch, module, rocm=True)
+    assert TRITON.supported_precisions() == ("fp32", "bf16", "bf16-centered")
+    assert {a[2] for a in module.asked} == {"auto"}  # the rung's assignment backend is what is asked
+
+
+def test_cute_refuses_spherical_centred_casts(monkeypatch: pytest.MonkeyPatch) -> None:
+    _engine(monkeypatch, _RocmModule({"float32": "cute", "bfloat16": "cute", "float16": "cute"}), rocm=True)
+    assert TRITON.supported_precisions(spherical=True) == ("fp32", "bf16", "fp16")
+    assert TRITON.supported_precisions(spherical=False) == ("fp32", "bf16", "fp16", "bf16-centered")
+
+
+@pytest.mark.parametrize("bf16", [True, False])
+def test_stock_faiss_uses_the_static_table(monkeypatch: pytest.MonkeyPatch, bf16: bool) -> None:
+    _engine(monkeypatch, object(), rocm=False)
+    monkeypatch.setattr(_select, "_bf16_device", lambda: bf16)
+    nvidia = Backend("nvidia-auto", "gpu", assignment_backend="auto")
+    if bf16:
+        assert nvidia.supported_precisions(spherical=True) == ("fp32", "bf16", "fp16")
+        assert nvidia.supported_precisions(spherical=False) == ("fp32", "bf16", "fp16", "bf16-centered")
+    else:
+        assert nvidia.supported_precisions(spherical=False) == ("fp32", "fp16")
+
+
+def test_probe_keeps_only_the_precisions_that_train(monkeypatch: pytest.MonkeyPatch) -> None:
+    _engine(monkeypatch, _RocmModule(dict.fromkeys(("float32", "bfloat16", "float16"), "triton")), rocm=True)
+    tried: list[str] = []
+
+    def fake(name: str, assignment: str, precision: str, engine: str | None) -> _select.ProbeResult:
+        tried.append(precision)
+        return _select.ProbeResult(precision != "fp16", assignment, None)
+
+    monkeypatch.setattr(_select, "_probe_precision", fake)
+    assert TRITON.supported_precisions(probe=True) == ("fp32", "bf16", "bf16-centered")
+    assert tried == ["fp32", "bf16", "fp16", "bf16-centered"]
+
+
+def test_bf16_centered_on_the_cpu_runs_fp32_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        out = fit(blobs(3, 20), 3, spherical=True, device="cpu", precision="bf16-centered")
+    assert out.precision == "fp32"
+    assert "'bf16-centered' is not available on the CPU backend" in caplog.text
+
+
+def test_fp16_nearest_needs_the_gpu_and_inner_product() -> None:
+    x = blobs(3, 10)
+    with pytest.raises(ValueError, match="needs device='cuda'"):
+        nearest_centroids(x, x[:3], 2, precision="fp16")
+    with pytest.raises(ValueError, match="needs device='cuda'"):
+        nearest_centroids(x, x[:3], 2, device="cuda", metric="l2", precision="fp16")
+    with pytest.raises(ValueError, match="precision must be"):
+        nearest_centroids(x, x[:3], 2, precision="bf16")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- real GPU
+
+
+@pytest.mark.gpu
+def test_real_precision_answers() -> None:
+    choice = select_backend(device="cuda", n=10, k=2)
+    static = choice.supported_precisions()
+    assert static[0] == "fp32"
+    probed = choice.supported_precisions(probe=True)
+    assert set(probed) <= set(static)
+    if choice.name == "rocm-triton":
+        assert static == ("fp32", "bf16", "fp16", "bf16-centered")
+    native = select_backend(device="cuda", n=10, k=2, rungs=[r for r in default_rungs() if r.name == "native"])
+    assert native.supported_precisions() == ("fp32",)
+
+
+def _tight_cone(n: int, d: int, k: int, seed: int) -> np.ndarray:
+    """Unit vectors in a narrow cone around one direction, in k sub-groups (where a plain BF16 cast
+    loses resolution and centring helps, emeans-dify's reason for it)."""
+    rng = np.random.default_rng(seed)
+    axis = rng.standard_normal(d)
+    axis /= np.linalg.norm(axis)
+    centres = axis + 0.05 * rng.standard_normal((k, d))
+    x = np.repeat(centres, n // k, axis=0) + 0.01 * rng.standard_normal((n // k * k, d))
+    return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
+
+
+@pytest.mark.gpu
+def test_real_bf16_centered_trains_and_tracks_fp32() -> None:
+    choice = select_backend(device="cuda", n=10, k=2)
+    if "bf16-centered" not in choice.supported_precisions():
+        pytest.skip("bf16-centered not supported on this GPU backend")
+    x = _tight_cone(8000, 64, 16, seed=0)
+    fp32 = fit(x, 16, spherical=True, device="cuda", seed=3)
+    centered = fit(x, 16, spherical=True, device="cuda", seed=3, precision="bf16-centered")
+    assert centered.precision == "bf16-centered"
+    assert centered.info["memory_estimate_bytes"] is None  # the estimate does not cover quantizers
+    assert adjusted_rand_score(fp32.labels, centered.labels) >= 0.9
+
+
+@pytest.mark.gpu
+def test_real_stock_engine_refuses_spherical_centred_casts(caplog: pytest.LogCaptureFixture) -> None:
+    stock = [r for r in default_rungs() if r.name == "native-stock"]
+    env = _select.detect_environment()
+    if not stock[0].applies(env):  # type: ignore[attr-defined]
+        pytest.skip("native-stock does not apply here")
+    choice = select_backend(device="cuda", n=10, k=2, rungs=stock)
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, backend=choice, precision="bf16-centered")
+    assert out.precision == "fp32"
+    assert "needs emeans-rocm" in caplog.text
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [1, 3, 6])
+def test_real_fp16_nearest_matches_fp32_away_from_ties(m: int) -> None:
+    rng = np.random.default_rng(m)
+    x = rng.standard_normal((20000, 64)).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    c = rng.standard_normal((300, 64)).astype(np.float32)
+    c /= np.linalg.norm(c, axis=1, keepdims=True)
+    exact = nearest_centroids(x, c, m)
+    half = nearest_centroids(x, c, m, device="cuda", precision="fp16")
+    assert half.shape == exact.shape
+    sims = np.sort(x @ c.T, axis=1)[:, ::-1]
+    clear = sims[:, 0] - sims[:, 1] > 1e-2  # nearest centroid not a near-tie at float16 resolution
+    assert np.array_equal(half[clear, 0], exact[clear, 0])
+    assert (half[:, 0] == exact[:, 0]).mean() > 0.99

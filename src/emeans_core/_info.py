@@ -16,14 +16,18 @@ def nearest_centroids(
     *,
     metric: Literal["ip", "l2"] = "ip",
     device: Literal["cpu", "cuda"] = "cpu",
+    precision: Literal["fp32", "fp16"] = "fp32",
 ) -> np.ndarray:
     """Return the ``m`` nearest centroids of every row as an int64 array, nearest first.
 
     The result is ``(n, m')`` with ``m'`` = ``m`` clamped to ``[1, len(centroids)]``.
 
-    FP32 throughout. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
+    FP32 by default. ``metric="ip"``: largest inner product (rank by cosine for unit-norm rows);
     ``metric="l2"``: smallest Euclidean distance. ``device="cuda"`` runs ``"ip"`` on the GPU
     through torch (``RuntimeError`` when torch sees no GPU); ``"l2"`` always runs on the CPU (faiss).
+    ``precision="fp16"`` (``device="cuda"`` and ``"ip"`` only) scores in float16: much faster on
+    large inputs, but rows whose nearest centroids are near-ties can get them in another order or
+    get another one. Meant for blocking, where the pairs are checked again in FP32.
     """
     if device not in ("cpu", "cuda"):
         msg = f"device must be 'cpu' or 'cuda', got {device!r}"
@@ -31,10 +35,18 @@ def nearest_centroids(
     if metric not in ("ip", "l2"):
         msg = f"metric must be 'ip' or 'l2', got {metric!r}"
         raise ValueError(msg)
+    if precision not in ("fp32", "fp16"):
+        msg = f"precision must be 'fp32' or 'fp16', got {precision!r}"
+        raise ValueError(msg)
+    if precision == "fp16" and (device != "cuda" or metric != "ip"):
+        msg = "precision='fp16' needs device='cuda' and metric='ip'"
+        raise ValueError(msg)
     if device == "cuda" and metric == "ip" and not _backend.gpu_available():
         msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
         raise RuntimeError(msg)
-    return _backend.nearest_centroids(x, centroids, m, backend="gpu" if device == "cuda" else "cpu", metric=metric)
+    return _backend.nearest_centroids(
+        x, centroids, m, backend="gpu" if device == "cuda" else "cpu", metric=metric, precision=precision
+    )
 
 
 def backend_info(*, include_gpu: bool = True) -> dict[str, Any]:

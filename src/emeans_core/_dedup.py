@@ -174,7 +174,7 @@ def dedup(
     external: ExternalMatches | None = None,
     normalize: bool = True,
     device: Literal["auto", "cpu", "cuda"] = "auto",
-    precision: Literal["fp32", "bf16", "fp16"] = "fp32",
+    precision: Literal["fp32", "bf16", "fp16", "bf16-centered"] = "fp32",
     nepochs: float | None = None,
     init: Literal["auto", "k-means++", "sample"] = "auto",
     seed: int = 1234,
