@@ -52,6 +52,10 @@ nothing is removed.
   argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
+- Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without
+  torch). Figures moved by a few percent either way, quality columns unchanged.
+- Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
+  and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
   process (fresh processes alternating with an older source tree), the rung probe alone and the
   memory check. On an RX 9060 XT: about 0.24 s on the first fit, nothing measurable afterwards.
@@ -80,6 +84,9 @@ nothing is removed.
 - `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
   every pair at or above the threshold within the blocking joins one group, which keeps its
   earliest row; linear memory (union-find). Fuzz-tested against a pair loop.
+- `dedup(types=...)` and `ReferenceVectors(types=...)`: type-aware checking (emeans-lightrag's
+  same-type rule): rows are only compared with rows and references of their own type, in either
+  grouping; tested equal to one run per type.
 - `BlockSimilarities`: cosine similarities of padded index blocks on the CPU or a torch GPU, FP32
   at and above `threshold - 0.02` under TF32/bf16 products; `similarities()` and `pairs()`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong

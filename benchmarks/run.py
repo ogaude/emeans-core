@@ -37,7 +37,7 @@ import harness
 from emeans_core import _backend, dedup
 from emeans_core.env import collect_env
 
-WORKLOADS = ("dedup-synth", "backend", "init", "selection")
+WORKLOADS = ("dedup-synth", "backend", "init", "selection", "dedup-modes")
 DEDUP_DEFAULTS = {
     name: p.default
     for name, p in inspect.signature(dedup).parameters.items()
@@ -222,6 +222,54 @@ def run_dedup_synth(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
                     _record(args, manifest, "dedup-synth", params=params, quality=quality, status="ok", **measured)
                 except Exception as error:  # record failures (e.g. out of memory) instead of hiding them
                     _record(args, manifest, "dedup-synth", params=params, status="error", error=_err(error))
+            del data
+            gc.collect()
+
+
+DEDUP_MODES = {
+    "blocked leader (default)": {},
+    "exact leader": {"exact": True},
+    "blocked components": {"grouping": "components"},
+    "exact components": {"exact": True, "grouping": "components"},
+}
+
+
+def run_dedup_modes(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
+    """``dedup``'s modes at emeans-dify's sizes on ``--device``: the default blocked leader rule,
+    ``exact=True``, and ``grouping="components"`` blocked and exact. Synthetic rows with known
+    duplicates; the blocked modes also report their share of the exact mode's drops."""
+    for n in args.mode_sizes:
+        for d in args.mode_dims:
+            gc.collect()
+            data = bench_data.synthetic(n, d, dup_rate=args.dup_rate, seed=args.seed)
+            exact_drops: dict[str, set[int]] = {}
+            for mode in ("exact leader", "blocked leader (default)", "exact components", "blocked components"):
+                settings = {"device": args.device, "seed": args.seed, **DEDUP_MODES[mode]}
+                params = _dedup_params(
+                    settings, n, d, dup_rate=args.dup_rate, noise_scale=list(data.noise), data_seed=args.seed
+                )
+                params["mode"] = mode
+                params["generator"] = "synthetic-v1: gaussian unit rows + noisy copies"
+                try:
+                    report, measured = harness.measure(
+                        lambda settings=settings, x=data.x: dedup(x, **settings),
+                        device=args.device,
+                        warmup=args.warmup,
+                        repeats=args.repeats,
+                    )
+                    quality = _dedup_synthetic_quality(report, data.group)
+                    quality["check_device"] = report.info.get("check_device")
+                    quality["backend_used"] = report.backend
+                    ours = {drop.index for drop in report.drops}
+                    grouping = "components" if "components" in mode else "leader"
+                    if mode.startswith("exact"):
+                        exact_drops[grouping] = ours
+                    elif grouping in exact_drops:
+                        base = exact_drops[grouping]
+                        quality["share_of_exact_drops"] = len(ours & base) / len(base) if base else 1.0
+                    _record(args, manifest, "dedup-modes", params=params, quality=quality, status="ok", **measured)
+                except Exception as error:
+                    _record(args, manifest, "dedup-modes", params=params, status="error", error=_err(error))
             del data
             gc.collect()
 
@@ -511,6 +559,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--baseline-src", type=Path, default=None, help="selection: an older emeans_core src/ tree to alternate with"
     )
+    parser.add_argument("--mode-sizes", default="20000,50000", help="dedup-modes row counts")
+    parser.add_argument("--mode-dims", default="384,1024", help="dedup-modes dimensions")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
@@ -523,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     args.sizes = [int(v) for v in args.sizes.split(",")]
     args.dims = [int(v) for v in args.dims.split(",")]
     args.neighbors = [int(v) for v in args.neighbors.split(",")]
+    args.mode_sizes = [int(v) for v in args.mode_sizes.split(",")]
+    args.mode_dims = [int(v) for v in args.mode_dims.split(",")]
     args.out = args.out or harness.default_output(args.alias)
     manifest = collect_env(args.alias, include_gpu=args.device == "cuda")
     import emeans_core
@@ -536,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         "backend": run_backend,
         "init": run_init,
         "selection": run_selection,
+        "dedup-modes": run_dedup_modes,
     }
     failed = 0
     for workload in workloads:

@@ -192,9 +192,9 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader")` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
-| `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
+| `ReferenceVectors(vectors, ids, types=None)` | Already-indexed vectors to check new rows against (`types` for `dedup(types=...)`) |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
 | `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, each row's score against its centroid (`scores`: inner product when spherical, else squared distance), backend, precision, and a run report in `info` (see [Run report](#run-report)) |
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
@@ -235,7 +235,13 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
   blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
   clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
-  the check ran.
+  the check ran. Measured on one machine (synthetic rows, threshold 0.92; see
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): at 20,000 rows
+  `exact=True` was faster than the default blocking (0.61 s against 1.40 s on the CPU at d=384,
+  81 ms against 322 ms on an RX 9060 XT), because clustering costs more than it saves there; at
+  50,000 rows blocking was faster (1.04 s against 3.55 s on the CPU, 261 ms against 354 ms on the
+  GPU) and found 99.9 to 100% of the exact drops. Exact components took 5.7 s (CPU) and 0.39 s
+  (GPU) at 50,000 × 384.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
   similar enough, so every drop has its kept row at or above the threshold.
   `grouping="components"` (emeans-lightrag's entity grouping) connects every pair at or above the
@@ -246,6 +252,11 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   row. Memory stays linear in the rows (a union-find, no list of pairs), and the products run in
   padded batches through `BlockSimilarities`. Pairs between reference rows are not compared, and
   `tie_break` does not apply.
+- **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
+  of the same type, in either grouping: the result is that of one `dedup` run per type, on a
+  clustering of all the rows. With `reference`, give the reference vectors their types too
+  (`ReferenceVectors(vectors, ids, types=...)`). Rows matched by `match_external` are not checked
+  against types.
 - **Ties** between equal similarities go to the earlier probed cluster, then to the row filed
   earlier in keep order, references first, so the fast path gives the result of a row-by-row
   reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on
@@ -286,7 +297,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
   only at `n × k = 1e3`; against a process that had not imported torch the CPU was also faster at 1.1e4 for
   d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
-  cost (torch import, GPU initialisation, about 1.6 s here) that the threshold is meant to pay
+  cost (torch import, GPU initialisation and GPU selection, about 1.8 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
@@ -388,8 +399,10 @@ run on an RX 9060 XT in the GPU tests.
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and
 1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
-seeding defaults, each with its platform manifest. Those results were recorded by
-emeans-langchain on the code that moved here; the file says which runs.
+seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
+each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05;
+the earlier runs (emeans-langchain's, on the code that moved here) stay in
+`benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports
 
