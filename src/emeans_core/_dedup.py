@@ -158,6 +158,7 @@ class _Settings:
     cpu_fallback: bool | None = None
     unused_threshold: float | None = None
     backend: Any = None
+    gpu_memory_fraction: float = 1.0
 
 
 def dedup(
@@ -183,6 +184,7 @@ def dedup(
     cpu_fallback: bool | None = None,
     unused_threshold: float | None = None,
     backend: Any = None,
+    gpu_memory_fraction: float = 1.0,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -221,6 +223,7 @@ def dedup(
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).
+        gpu_memory_fraction: Share of the free GPU memory a clustering run may need (see ``fit``).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -245,6 +248,9 @@ def dedup(
     _backend.check_precision(precision)
     if unused_threshold is not None:
         _backend.resolve_unused_threshold(unused_threshold, 3)  # validates the range only
+    if not 0.0 < float(gpu_memory_fraction) <= 1.0:
+        msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
+        raise ValueError(msg)
     if init not in _backend.INITS:
         msg = f"init must be one of {_backend.INITS}, got {init!r}"
         raise ValueError(msg)
@@ -292,6 +298,7 @@ def dedup(
         cpu_fallback=cpu_fallback,
         unused_threshold=unused_threshold,
         backend=backend,
+        gpu_memory_fraction=gpu_memory_fraction,
     )
     return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
 
@@ -314,6 +321,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         cpu_fallback=s.cpu_fallback,
         unused_threshold=s.unused_threshold,
         backend=s.backend,
+        gpu_memory_fraction=s.gpu_memory_fraction,
     )
 
 

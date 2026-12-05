@@ -282,12 +282,28 @@ INFO_KEYS: tuple[str, ...] = (
     "emeans_rocm_version",
     "rung",
     "selection_note",
+    "memory_estimate_bytes",
     "fallback_code",
     "fallback_reason",
 )
 """Keys of ``FitOutput.info``, present on every run (``None`` when a value does not apply)."""
 
-FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_error")
+FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gpu_error")
+
+
+class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the user sees
+    """Raised inside ``_fit_gpu`` before the upload when the memory estimate exceeds the budget."""
+
+    def __init__(self, reason: str, estimate: int) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.estimate = estimate
+
+
+def _gib(size: float) -> str:
+    return f"{size / 2**30:.2f} GiB"
+
+
 """Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 _BACKEND_DETAIL = {"native": "gpu-pytorch", "triton": "gpu-triton", "cute": "gpu-cute"}
@@ -402,6 +418,7 @@ def fit(
     unused_threshold: float | None = None,
     max_points_per_centroid: int | None = None,
     backend: Any = None,
+    gpu_memory_fraction: float = 1.0,
     _init_centroids: np.ndarray | None = None,
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
@@ -420,7 +437,11 @@ def fit(
     ``info["fallback_reason"]``. ``unused_threshold``: e-means' revival threshold, ``None`` for the
     default (0.1, or 0 when ``d <= 2``), 0 turns revival off. ``max_points_per_centroid``: train on
     a random subset of ``max_points_per_centroid * k`` rows when ``n`` is larger (labels still cover
-    every row; ``info["n_train"]`` says how many rows trained). ``_init_centroids`` (private, for
+    every row; ``info["n_train"]`` says how many rows trained). ``gpu_memory_fraction``: when the
+    GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
+    whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
+    allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway; the estimate
+    is reported in ``info["memory_estimate_bytes"]``. ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``.
     """
     check_precision(precision)
@@ -430,6 +451,9 @@ def fit(
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
     threshold = resolve_unused_threshold(unused_threshold, d)
+    if not 0.0 < float(gpu_memory_fraction) <= 1.0:
+        msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
+        raise ValueError(msg)
     if max_points_per_centroid is not None and (
         isinstance(max_points_per_centroid, bool)
         or int(max_points_per_centroid) != max_points_per_centroid
@@ -438,6 +462,7 @@ def fit(
         msg = f"max_points_per_centroid must be a positive integer or None, got {max_points_per_centroid!r}"
         raise ValueError(msg)
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
+    memory_estimate: int | None = None
     if backend is None:
         from emeans_core._select import select_backend
 
@@ -491,8 +516,13 @@ def fit(
                 deterministic=deterministic,
                 assignment_backend=backend.assignment_backend,
                 engine=backend.engine,
+                memory_budget=(float(gpu_memory_fraction), allow_cpu),
                 **options,
             )
+        except _GpuMemoryRefused as refused:
+            warn_once("gpu-memory:" + refused.reason, "%s", refused.reason)
+            fallback = ("gpu_memory", refused.reason)
+            memory_estimate = refused.estimate
         except Exception as error:
             if not allow_cpu:
                 raise
@@ -509,6 +539,7 @@ def fit(
         )
     out = _fit_cpu(x, k, **options)
     out.info["init"] = init_label
+    out.info["memory_estimate_bytes"] = memory_estimate
     if fallback is not None:
         out.info["fallback_code"], out.info["fallback_reason"] = fallback
     return out
@@ -627,6 +658,7 @@ def _fit_gpu(
     max_points_per_centroid: int | None = None,
     assignment_backend: str | None = None,
     engine: str | None = None,
+    memory_budget: tuple[float, bool] = (1.0, False),
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
     (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``."""
@@ -653,6 +685,9 @@ def _fit_gpu(
         em = module.Emeans(d, k, **common)
     x_gpu = init_gpu = None
     try:
+        estimate = _memory_check(
+            module, torch, em, n=n, k=k, precision=precision, budget=memory_budget, mpc=max_points_per_centroid
+        )
         start = time.perf_counter_ns()
         x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to("cuda")
         if precision == "fp16":
@@ -697,6 +732,7 @@ def _fit_gpu(
                 "emeans_rocm_version": (
                     _dist_version("emeans-rocm") if engine is None and emeans_rocm_usable() else None
                 ),
+                "memory_estimate_bytes": estimate,
             }
         )
         return FitOutput(centroids_np, labels, "gpu", used, info)
@@ -704,6 +740,48 @@ def _fit_gpu(
         del x_gpu, init_gpu, em
         with contextlib.suppress(Exception):
             torch.cuda.empty_cache()
+
+
+def _memory_check(
+    module: Any,
+    torch: Any,
+    em: Any,
+    *,
+    n: int,
+    k: int,
+    precision: str,
+    budget: tuple[float, bool],
+    mpc: int | None,
+) -> int | None:
+    """Compare the engine's training-memory estimate with the free GPU memory.
+
+    Returns the estimate, or ``None`` when the engine has no ``memory_estimate`` (stock faiss), when
+    training runs on a subset (the estimate does not cover the subset copy), or when the estimate
+    fails: the check never breaks a fit that would have run. Raises ``_GpuMemoryRefused`` when the
+    estimate exceeds the budget and the CPU is allowed.
+    """
+    estimate_fn = getattr(module, "memory_estimate", None)
+    if estimate_fn is None or n_train(n, k, mpc) < n:
+        return None
+    fraction, allow_cpu = budget
+    try:
+        # The fp16 path briefly holds the float32 copy and the half copy, which the estimate does not count.
+        estimate = int(estimate_fn(em, n, torch.float16 if precision == "fp16" else torch.float32, "cuda"))
+        free = int(torch.cuda.mem_get_info()[0])
+    except Exception as error:
+        logger.debug("GPU memory estimate unavailable: %s", error)
+        return None
+    limit = fraction * free
+    if estimate <= limit:
+        logger.debug("GPU memory estimate for training %s, free %s", _gib(estimate), _gib(free))
+        return estimate
+    detail = (
+        f"GPU memory estimate for training ({_gib(estimate)}) exceeds {fraction:g} of free GPU memory ({_gib(free)})"
+    )
+    if allow_cpu:
+        raise _GpuMemoryRefused(f"{detail}; used the CPU", estimate)
+    logger.info("%s; training on the GPU anyway (the CPU fallback is off)", detail)
+    return estimate
 
 
 def _device_name(torch: Any) -> str:

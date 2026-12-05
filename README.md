@@ -154,7 +154,8 @@ failed and the CPU redid it).
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` and `emeans_rocm_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: why a preferred rung or engine was passed over (e.g. the Triton rung failed its probe), else `None` |
-| `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no GPU visible to torch, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe) or `"gpu_error"` (the GPU run raised), with a sentence |
+| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, or when no GPU was tried) |
+| `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no GPU visible to torch, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget) or `"gpu_error"` (the GPU run raised), with a sentence |
 
 Values read from e-means that are missing or of an unexpected type in another engine version are
 `None` rather than an error.
@@ -168,11 +169,11 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
-| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
+| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)` (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
@@ -248,6 +249,13 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   `"auto"`; `cpu_fallback=True` lets `"cuda"` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
+- Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
+  memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory,
+  the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
+  warning), and otherwise trains on the GPU anyway (logged at info level). The estimate is
+  reported in `info["memory_estimate_bytes"]`. There is no check with stock faiss (no estimate),
+  nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
+  a failing estimate never stops a run.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity.
 - `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows

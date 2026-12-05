@@ -210,3 +210,89 @@ def test_deterministic_fits_in_threads_restore_the_torch_setting() -> None:
         t.join()
     assert not errors
     assert torch.are_deterministic_algorithms_enabled() == before
+
+
+class _EstimatingEngine:
+    """A GPU engine module that only answers memory_estimate (the fit stops before training)."""
+
+    def __init__(self, estimate: int) -> None:
+        self.estimate = estimate
+        self.calls = 0
+
+    def memory_estimate(self, em: object, n: int, dtype: object, device: str) -> int:
+        self.calls += 1
+        return self.estimate
+
+
+def _memory_check(estimate: int, free: int, fraction: float, allow_cpu: bool, mpc: int | None = None) -> int | None:
+    torch = type("torch", (), {"float16": "f16", "float32": "f32"})()
+    torch.cuda = type("cuda", (), {"mem_get_info": staticmethod(lambda: (free, 2 * free))})()
+    engine = _EstimatingEngine(estimate)
+    return _backend._memory_check(
+        engine, torch, object(), n=1000, k=10, precision="fp32", budget=(fraction, allow_cpu), mpc=mpc
+    )
+
+
+def test_memory_check_within_budget_reports_the_estimate() -> None:
+    assert _memory_check(estimate=400, free=1000, fraction=1.0, allow_cpu=True) == 400
+    assert _memory_check(estimate=400, free=1000, fraction=0.5, allow_cpu=True) == 400
+
+
+def test_memory_check_over_budget_refuses_only_when_the_cpu_is_allowed(caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(_backend._GpuMemoryRefused) as refused:
+        _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=True)
+    assert refused.value.estimate == 600
+    assert "exceeds 0.5 of free GPU memory" in refused.value.reason
+    with caplog.at_level(logging.INFO, logger="emeans_core"):
+        assert _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=False) == 600
+    assert "training on the GPU anyway" in caplog.text
+
+
+def test_memory_check_is_skipped_without_an_estimate_or_on_a_subset() -> None:
+    assert _memory_check(estimate=10**12, free=1000, fraction=1.0, allow_cpu=True, mpc=50) is None  # subset
+    torch = type("torch", (), {"float32": "f32"})()
+    assert (
+        _backend._memory_check(object(), torch, object(), n=10, k=2, precision="fp32", budget=(1.0, True), mpc=None)
+        is None
+    )
+
+    class Failing:
+        def memory_estimate(self, *args: object) -> int:
+            raise RuntimeError("not supported")
+
+    assert (
+        _backend._memory_check(Failing(), torch, object(), n=10, k=2, precision="fp32", budget=(1.0, True), mpc=None)
+        is None
+    )
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_memory_refusal_runs_on_the_cpu_and_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        assert kwargs["memory_budget"] == (0.5, True)
+        raise _backend._GpuMemoryRefused("GPU memory estimate for training (9.00 GiB) exceeds ...; used the CPU", 9)
+
+    monkeypatch.setattr(_backend, "_fit_gpu", refuse)
+    out = fit(blobs(2, 3), 2, spherical=True, gpu_threshold=0, gpu_memory_fraction=0.5)
+    assert out.backend == "cpu"
+    assert out.info["fallback_code"] == "gpu_memory"
+    assert out.info["memory_estimate_bytes"] == 9
+    for bad in (0.0, 1.5, -1):
+        with pytest.raises(ValueError, match="gpu_memory_fraction"):
+            fit(blobs(2, 3), 2, spherical=True, gpu_memory_fraction=bad)
+    with pytest.raises(ValueError, match="gpu_memory_fraction"):
+        dedup(blobs(2, 3), gpu_memory_fraction=0)
+
+
+@pytest.mark.gpu
+def test_real_memory_estimate_is_reported() -> None:
+    out = fit(blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, device="cuda")
+    if _backend.emeans_rocm_usable():
+        assert isinstance(out.info["memory_estimate_bytes"], int) and out.info["memory_estimate_bytes"] > 0
+    else:  # stock faiss has no memory_estimate
+        assert out.info["memory_estimate_bytes"] is None
+    tiny = fit(
+        blobs(8, 100, dim=32, spread=0.2), 8, spherical=True, device="auto", gpu_threshold=0, gpu_memory_fraction=1e-9
+    )
+    if _backend.emeans_rocm_usable():
+        assert tiny.backend == "cpu" and tiny.info["fallback_code"] == "gpu_memory"
