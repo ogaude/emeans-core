@@ -139,6 +139,7 @@ class _CpuAssigner:
 
     def assign(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         x = np.ascontiguousarray(x, dtype=np.float32)
+        _backend.check_rows(x, self._em.centroids.shape[1], what="x")
         with _backend.cpu_threads_for(float(x.size) * len(self._em.centroids)):
             score, labels = self._em.assign(x)
         return np.asarray(score, dtype=np.float32), np.asarray(labels, dtype=np.int64)
@@ -163,6 +164,7 @@ class _GpuAssigner:
 
     def assign(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         x = np.ascontiguousarray(x, dtype=np.float32)
+        _backend.check_rows(x, self._centroids.shape[1], what="x")
         scores = np.empty(len(x), dtype=np.float32)
         labels = np.empty(len(x), dtype=np.int64)
         reduced = reduced_precision()

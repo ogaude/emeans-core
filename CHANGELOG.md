@@ -106,8 +106,8 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - When emeans-core imports torch itself (a GPU run or check, `backend_info()`, `collect_env()`),
   it imports faiss first unless the application already imported torch. With torch first, faiss
   CPU fits ran slower (each loads its own OpenMP runtime); on the benchmark machine, CPU fits of
-  1,000 x 384 after emeans-core's own torch import took about 57 ms instead of about 103 ms, the
-  time of a process without torch (fresh processes, not recorded in BENCHMARKS.md). The cost is
+  1,000 x 384 after emeans-core's own torch import took about 57 ms, the time of a process without
+  torch, instead of about 103 ms (fresh processes, not recorded in BENCHMARKS.md). The cost is
   faiss's own import (about 60 ms there, once) when nothing loaded it yet. An application that
   imports torch before faiss is still slowed: import faiss first.
 
@@ -120,6 +120,24 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   call an AMD GPU `"cuda"`), with one `FutureWarning` per process on an AMD GPU; from 0.3 it will
   mean an NVIDIA GPU only. Integrations passing `"cuda"` should move to `"gpu"`. Error messages
   now name the device asked for (`device='gpu' was requested but ...`).
+
+### Fixed
+
+- `match_external` rejects candidate vectors with NaN or infinite values (`ValueError`): a NaN
+  candidate won the comparison and hid a real match, so a duplicate was kept.
+- `fit`, `nearest_centroids` and `make_assigner(...).assign` reject NaN or infinite values, and
+  rows whose dimension differs from the centroids, with a `ValueError` naming the first rows. `fit`
+  failed with an unrelated engine error, and the other two returned label -1, which picks the last
+  centroid when used as an index. The check streams through the rows (about 0.1 s for 1,000,000 x
+  384 and 0.33 s for 1,000,000 x 1024 on the benchmark machine); `dedup` does not repeat it.
+- `dedup` on a small input (compared without clustering) with a GPU `device` now checks that GPU
+  like every other path: without a usable GPU of that kind it raises unless `cpu_fallback=True`
+  (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
+- `dedup(external=...)` of the wrong type raises `ValueError` instead of `AttributeError`.
+- `EmbeddingCache.get_many` returns copies: editing a returned vector changed the cache.
+- The `device="cuda"` deprecation warning points at the caller's code, and under `-W error` it
+  raises on every call rather than once.
+- The source distribution includes `API.md`, which `tests/test_api_doc.py` reads.
 
 ## [0.1.1] - 2026-12-05
 

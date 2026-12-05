@@ -28,7 +28,8 @@ def nearest_centroids(
     when no GPU of that kind is usable); ``"l2"`` always runs on the CPU (faiss).
     ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: much faster on
     large inputs, but rows whose nearest centroids are near-ties can get them in another order or
-    get another one. Meant for blocking, where the pairs are checked again in FP32.
+    get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
+    centroids must be finite and of the same dimension (``ValueError`` otherwise).
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
@@ -43,6 +44,11 @@ def nearest_centroids(
     if precision == "fp16" and (not gpu or metric != "ip"):
         msg = "precision='fp16' needs a GPU device and metric='ip'"
         raise ValueError(msg)
+    _backend.check_rows(centroids, None, what="centroids")
+    if len(centroids) == 0:
+        msg = "centroids must not be empty"
+        raise ValueError(msg)
+    _backend.check_rows(x, len(centroids[0]), what="x")
     if gpu and metric == "ip":
         problem = _backend.gpu_problem(device)
         if problem is not None:
@@ -56,7 +62,7 @@ def backend_info(*, include_gpu: bool = True) -> dict[str, Any]:
     """Facts about the clustering backends, without running anything.
 
     ``include_gpu=True`` asks torch whether it sees a GPU, which imports torch when it is
-    installed; with ``False``, ``gpu_available`` and ``gpu_problem`` are ``None``. ``gpu_problem``
+    installed; with ``False``, ``gpu_available``, ``gpu_problem`` and ``gpu_device`` are ``None``. ``gpu_problem``
     explains why a GPU that seems present cannot be used (wrong torch build for the card,
     ``*_VISIBLE_DEVICES`` hiding it, a broken torch install), or is ``None``.
     """

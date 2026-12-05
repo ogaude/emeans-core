@@ -29,7 +29,8 @@ class BlockSimilarities:
         x: ``(n, d)`` rows (unit norm for cosine similarities); copied to FP32.
         threshold: The similarity callers test against; GPU cells at or above
             ``threshold - margin`` are made exact when products may run in reduced precision.
-        device: ``"cpu"`` (numpy) or ``"cuda"`` (torch; ``RuntimeError`` naming the reason when no GPU is usable).
+        device: ``"cpu"`` (numpy) or a GPU device, ``"gpu"``, ``"rocm"`` or ``"cuda"`` (torch;
+            ``RuntimeError`` naming the reason when no GPU of that kind is usable).
         verify: Force the reduced-precision recomputation on or off; ``None`` reads the host's
             torch settings (``fp32_matmul_reduced``).
 

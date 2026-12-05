@@ -41,7 +41,8 @@ Wherever a function takes `device`:
 | `"cuda"` | In 0.2, any GPU, as in torch, whose ROCm builds also call an AMD GPU `"cuda"`. On an AMD GPU it is deprecated: it still works, with one `FutureWarning` per process. From 0.3 it means an NVIDIA GPU only |
 
 "A GPU device" below means `"gpu"`, `"rocm"` or `"cuda"`. An Intel GPU (torch's `"xpu"`) is not
-supported: it gets the CPU. NVIDIA GPUs go through upstream faiss e-means and are not tested on
+supported and counts as no GPU: `"auto"` uses the CPU, a GPU device raises unless
+`cpu_fallback=True`. NVIDIA GPUs go through upstream faiss e-means and are not tested on
 real hardware here (see the README).
 
 ## Duplicate checks
@@ -100,8 +101,10 @@ Where the check runs: after clustering, on the device clustering used. With `exa
 `blocking=` (no clustering), on the GPU with a GPU device, a GPU `backend`, or `device="auto"`
 when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `gpu_threshold`.
 An input compared exactly only because it is small (at most `max_cluster_size` rows, without
-`exact=True`), or split into a single cluster, is checked on the CPU whatever `device` and
-`backend` say, and a GPU device does not raise for it (as in 0.1). A GPU check that fails once
+`exact=True`), or a single cluster of at most `max_cluster_size` rows, is compared on the CPU,
+faster at that size than starting a GPU. A GPU device is still checked for it: without a usable
+GPU of that kind it raises unless `cpu_fallback=True` (in 0.1 it was ignored). A single cluster
+larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`.
 
 Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `block_size` or
@@ -109,13 +112,13 @@ Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `blo
 `device`, `precision`, `init`, `tie_break` or `grouping`; `keep="longest"` without `lengths`;
 `gpu_memory_fraction` outside `(0, 1]`; `unused_threshold` outside `[0, 1)`; both `num_clusters`
 and `cluster_size`, or more than one of `exact`, `blocking` and a cluster count; a `reference`
-that is not `ReferenceVectors`; a matrix that is not 2-D, NaN or infinite values, or all-zero
+that is not `ReferenceVectors`, or an `external` that is not `ExternalMatches`; a matrix that is not 2-D, NaN or infinite values, or all-zero
 rows, in `x` or the references (naming rows or `ids`); `ids`, `lengths`, `types` or `external` of
 the wrong length; reference `types` and `ids` of different lengths; `types` without reference
 types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
-a GPU device when no GPU of that kind is usable and `cpu_fallback` is not `True`, with the reason
-(for example a torch build for the other vendor, a GPU torch reports but cannot start, or an
-NVIDIA GPU with `device="rocm"`).
+a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe, and
+`cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
+GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`).
 
 An empty `x` returns an empty report.
 
@@ -180,8 +183,8 @@ returned for it), by FP32 cosine similarity. Row `i` matches when its best simil
 the earlier candidate. `x` holds raw finite rows (normalised here). Returns
 [`ExternalMatches`](#externalmatches), to pass to `dedup(external=...)`. Raises `ValueError` when
 the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count,
-when a candidate's dimension differs, for NaN or infinite rows, and for all-zero rows or
-candidate vectors.
+when a candidate's dimension differs, for NaN or infinite values in rows or candidate vectors,
+and for all-zero rows or candidate vectors.
 
 ### `ExternalMatches`
 
@@ -222,8 +225,9 @@ training used.
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
-`max_points_per_centroid` that is not a positive integer. `RuntimeError` for a GPU device
-without a usable GPU of that kind when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
+`max_points_per_centroid` that is not a positive integer, or NaN or infinite values in `x`
+(naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
+when no GPU rung passes its probe, when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
 allowed raises its own error.
 
 ### `FitOutput`
@@ -261,7 +265,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
 | `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, with `precision="bf16-centered"`, or when no GPU was tried) |
-| `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
+| `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
 
 ### `nearest_centroids`
@@ -277,8 +281,9 @@ always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enable
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
 one; meant for blocking, where pairs are checked again in FP32. `x` may be any sequence of rows.
-Raises `ValueError` for an unknown `device`, `metric` or `precision`, or `"fp16"` without
-a GPU device and `"ip"`; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is
+Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
+a GPU device and `"ip"`, empty centroids, NaN or infinite values in `x` or the centroids, or rows
+whose dimension differs from the centroids'; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is
 usable.
 
 ### `make_assigner`
@@ -296,7 +301,8 @@ non-2-D or non-finite centroids.
 
 The protocol `make_assigner` returns. `assign(x)` returns `(scores, labels)` for each row:
 float32 scores (cosine similarity when spherical, for unit rows; otherwise squared L2 distance)
-and int64 centroid ids, from an FP32 assignment. When the host lets torch run FP32 products in
+and int64 centroid ids, from an FP32 assignment. Rows with NaN or infinite values, or of another
+dimension than the centroids, raise `ValueError`. When the host lets torch run FP32 products in
 reduced precision (TF32), the GPU assigner ranks candidates again exactly.
 
 ## GPU selection
@@ -478,7 +484,7 @@ Thread-safe LRU cache of embeddings keyed by text, for one embedding model (also
 `get_many(texts)` returns each text's cached vector or `None`; `put_many(texts, vectors)` stores
 vectors (one per text, else `ValueError`), evicting the least recently used beyond `maxsize`;
 `clear()` empties it and resets the `hits` and `misses` counters; `len(cache)` is the number of
-entries. Vectors come back as lists of floats. `maxsize` below 1 raises `ValueError`. In memory
+entries. Vectors come back as new lists of floats (editing one does not change the cache). `maxsize` below 1 raises `ValueError`. In memory
 only.
 
 ### `backend_info`

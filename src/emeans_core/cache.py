@@ -47,7 +47,7 @@ class EmbeddingCache:
                 else:
                     self._data.move_to_end(key)
                     self.hits += 1
-                out.append(vector)
+                out.append(None if vector is None else list(vector))  # a copy: callers may edit it
         return out
 
     def put_many(self, texts: Sequence[str], vectors: Sequence[Sequence[float]]) -> None:

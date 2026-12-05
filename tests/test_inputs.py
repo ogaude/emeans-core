@@ -1,0 +1,68 @@
+"""Non-finite and malformed inputs raise ValueError in every public entry point."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from emeans_core import EmbeddingCache, dedup, fit, make_assigner, match_external, nearest_centroids, prepare
+from tests.conftest import blobs
+
+
+def _with_nan(x: np.ndarray, row: int = 3) -> np.ndarray:
+    y = x.copy()
+    y[row, 1] = np.nan
+    return y
+
+
+def test_match_external_rejects_non_finite_candidates() -> None:
+    # A NaN candidate used to win argmax and hide a real match (similarity 0.99995).
+    x = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    candidates = [np.array([[1.0, 0.01, 0.0], [np.nan, 0.0, 0.0]], dtype=np.float32)]
+    with pytest.raises(ValueError, match=r"row 0 has candidate vectors with NaN or infinite values at \[1\]"):
+        match_external(x, candidates, [["a", "b"]], 0.9)
+
+
+def test_fit_rejects_non_finite_rows() -> None:
+    x = prepare(blobs(4, 25), True)
+    with pytest.raises(ValueError, match=r"x contains NaN or infinite values at row\(s\) \[3\]"):
+        fit(_with_nan(x), 4, spherical=True)
+    x[7, 0] = np.inf
+    with pytest.raises(ValueError, match=r"\[7\]"):
+        fit(x, 4, spherical=False, init="sample")
+
+
+def test_nearest_centroids_rejects_non_finite_or_mismatched_inputs() -> None:
+    x = prepare(blobs(4, 25), True)
+    with pytest.raises(ValueError, match=r"x contains NaN.*\[3\]"):
+        nearest_centroids(_with_nan(x), x[:4])
+    with pytest.raises(ValueError, match="centroids contains NaN"):
+        nearest_centroids(x, _with_nan(x[:4], row=0))
+    with pytest.raises(ValueError, match="dimension"):
+        nearest_centroids(x[:, :-1], x[:4], metric="l2")
+    rows = [list(r) for r in _with_nan(x)]  # a sequence of rows is checked too
+    with pytest.raises(ValueError, match=r"\[3\]"):
+        nearest_centroids(rows, x[:4])
+
+
+def test_assigner_rejects_non_finite_or_mismatched_rows() -> None:
+    x = prepare(blobs(4, 25), True)
+    assigner = make_assigner(x[:4], spherical=True)
+    with pytest.raises(ValueError, match=r"x contains NaN.*\[3\]"):
+        assigner.assign(_with_nan(x))
+    with pytest.raises(ValueError, match="dimension"):
+        assigner.assign(x[:, :-1])
+
+
+def test_dedup_rejects_a_wrong_external() -> None:
+    with pytest.raises(ValueError, match="external must be ExternalMatches"):
+        dedup(blobs(2, 5), external=[1, 2])  # type: ignore[arg-type]
+
+
+def test_cache_returns_copies() -> None:
+    cache = EmbeddingCache()
+    cache.put_many(["a"], [[1.0, 2.0]])
+    got = cache.get_many(["a"])[0]
+    assert got is not None
+    got[0] = 99.0
+    assert cache.get_many(["a"])[0] == [1.0, 2.0]

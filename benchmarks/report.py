@@ -25,8 +25,8 @@ NEIGHBOURS = (0, 1, 2)
 METHODOLOGY = """\
 ## Methodology
 
-- **Timing**: `time.perf_counter_ns`; warm-up runs are excluded, then at least 5 timed repeats.
-  Tables show the median, with p95 / min / stdev in the raw JSONL.
+- **Timing**: `time.perf_counter_ns`; warm-up runs are excluded, then at least 5 timed repeats,
+  except where a section says otherwise. Tables show the median, with p95 / min / stdev in the raw JSONL.
 - **GPU**: the GPU is synchronised before a timer stops. *End-to-end* includes host-to-device
   transfer and the duplicate check (its similarity products on the GPU, the leader rule on the
   CPU); *compute* is e-means training alone as measured by
@@ -56,10 +56,11 @@ defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backen
 emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent either way; the
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
-The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory,
-over 13 GiB) were slow in the first pass while the machine was short of free memory
-(10.0 s against 8.2 s at d=1024, training time unchanged; timing 0.1.1 and 0.2.0 alternately gave
-the same times for both). They were repeated with more free memory (the d=1024 case at commit
+The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory:
+about 10.8 and 13.6 GiB) were slow in the first pass while the machine was short of free memory
+(at d=1024, 10.7 s, then 10.0 s on a first retry, against 8.2 s in the 0.1 run; training time
+unchanged; timing 0.1.1 and 0.2.0 alternately gave the same times for both). They were repeated
+with more free memory (the d=1024 case at commit
 `d5523da`, same code) and the tables show those runs; the slow records stay in the file.
 """
 

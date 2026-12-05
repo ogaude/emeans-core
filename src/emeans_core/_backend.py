@@ -15,6 +15,8 @@ import os
 import sys
 import threading
 import time
+import types
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -108,13 +110,22 @@ def _log_once(key: str, level: int, msg: str, *args: Any) -> None:
     logger.log(level, msg, *args)
 
 
-def first_time(key: str) -> bool:
-    """True the first time ``key`` is seen in this process (shares the one-time log keys)."""
+def warn_user_once(key: str, message: str, category: type[Warning]) -> None:
+    """Issue ``message`` once per process for ``key`` (shares the one-time log keys), attributed to
+    the first caller outside emeans-core so that warning filters on the user's module apply. The
+    key is marked only once the warning was issued: under ``-W error`` every call raises."""
     with _lock:
         if key in _logged:
-            return False
+            return
+    package = os.path.dirname(os.path.abspath(__file__))
+    level = 2
+    frame: types.FrameType | None = sys._getframe(1)
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(package + os.sep):
+        frame = frame.f_back
+        level += 1
+    warnings.warn(message, category, stacklevel=level)
+    with _lock:
         _logged.add(key)
-        return True
 
 
 def warn_once(key: str, msg: str, *args: Any) -> None:
@@ -309,7 +320,8 @@ def gpu_engine(engine: str | None = None) -> Any:
 
 
 def reset_backend_cache() -> None:
-    """Forget loaded engines, one-time log keys and remembered GPU probe outcomes (for tests)."""
+    """Forget loaded engines, one-time log keys, the detected environment and GPU availability, and
+    remembered GPU probe outcomes (for tests, or after a driver change)."""
     with _lock:
         _cache.clear()
         _logged.clear()
@@ -448,6 +460,24 @@ def resolve_init(init: str, n: int, k: int) -> str:
     return init
 
 
+def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536) -> None:
+    """Raise ``ValueError`` unless ``x`` is a 2-D set of finite rows (of dimension ``d`` when given).
+
+    Streams through ``x`` in row chunks, so a sequence of rows is not copied whole and a matrix
+    needs no full-size temporary. A NaN would otherwise rank first or crash the engine."""
+    for begin in range(0, len(x), chunk):
+        part = np.asarray(x[begin : begin + chunk], dtype=np.float32)
+        if part.ndim != 2 or (d is not None and part.shape[1] != d):
+            want = f" of dimension {d}" if d is not None else ""
+            msg = f"{what} must be a 2-D matrix of rows{want}, got rows of shape {part.shape[1:]}"
+            raise ValueError(msg)
+        finite = np.isfinite(part).all(axis=1)
+        if not finite.all():
+            bad = (begin + np.flatnonzero(~finite)[:10]).tolist()
+            msg = f"{what} contains NaN or infinite values at row(s) {bad}"
+            raise ValueError(msg)
+
+
 def check_device(device: str) -> None:
     if device not in DEVICES:
         msg = f"device must be one of {DEVICES}, got {device!r}"
@@ -458,25 +488,6 @@ def check_precision(precision: str) -> None:
     if precision not in PRECISIONS:
         msg = f"precision must be one of {PRECISIONS}, got {precision!r}"
         raise ValueError(msg)
-
-
-def resolve_device(device: str, n: int, k: int, gpu_threshold: float) -> str:
-    """Return ``"cpu"`` or ``"gpu"`` for a run of ``n`` rows and ``k`` clusters."""
-    check_device(device)
-    if device == "cpu":
-        chosen = "cpu"
-    elif device in GPU_DEVICES:
-        problem = gpu_problem(device)
-        if problem is not None:
-            raise RuntimeError(problem)
-        chosen = "gpu"
-    else:
-        chosen = "gpu" if float(n) * float(k) >= gpu_threshold and gpu_available() else "cpu"
-    if chosen == "cpu":
-        _log_once("active:cpu", logging.INFO, "emeans-core backend: CPU e-means (faiss-cpu NumpyEmeans)")
-    else:
-        _log_once("active:gpu", logging.INFO, "emeans-core backend: GPU e-means (%s)", gpu_engine_source())
-    return chosen
 
 
 def fit(
@@ -497,6 +508,7 @@ def fit(
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
     _init_centroids: np.ndarray | None = None,
+    _checked: bool = False,
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
 
@@ -523,7 +535,9 @@ def fit(
     allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway; the estimate
     is reported in ``info["memory_estimate_bytes"]``. There is no check with
     ``precision="bf16-centered"`` (the estimate does not cover the centred cast). ``_init_centroids`` (private, for
-    benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``.
+    benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``. ``_checked`` (private):
+    the caller (``dedup``) already rejected NaN and infinite values. ``x`` with NaN or infinite
+    values raises ``ValueError``.
     """
     check_precision(precision)
     check_device(device)
@@ -531,6 +545,8 @@ def fit(
     if not 1 <= k <= n:
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
+    if not _checked:
+        check_rows(x, d, what="x")
     threshold = resolve_unused_threshold(unused_threshold, d)
     if not 0.0 < float(gpu_memory_fraction) <= 1.0:
         msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"

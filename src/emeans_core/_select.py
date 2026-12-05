@@ -12,7 +12,6 @@ import importlib
 import os
 import sys
 import threading
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -269,8 +268,8 @@ def vendor_problem(device: str, env: EnvInfo) -> str | None:
     ``FutureWarning`` (from 0.3 it asks for an NVIDIA GPU)."""
     if device == "rocm" and not env.is_rocm:
         return f"the GPU ({env.device_name or 'unknown'}) is not an AMD GPU under ROCm; use device='gpu' for any GPU"
-    if device == "cuda" and env.is_rocm and _backend.first_time("deprecated:cuda-on-rocm"):
-        warnings.warn(_backend.CUDA_ON_ROCM_WARNING, FutureWarning, stacklevel=4)
+    if device == "cuda" and env.is_rocm:
+        _backend.warn_user_once("deprecated:cuda-on-rocm", _backend.CUDA_ON_ROCM_WARNING, FutureWarning)
     return None
 
 
@@ -470,7 +469,8 @@ def _probe_precision(
 
 
 def clear_probe_cache() -> None:
-    """Forget every remembered probe outcome (for tests, or after a driver change)."""
+    """Forget every remembered probe outcome. The detected environment is kept: after a driver
+    change, ``reset_backend_cache()`` forgets both."""
     with _probe_lock:
         _probe_cache.clear()
 
