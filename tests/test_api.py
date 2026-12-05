@@ -49,6 +49,8 @@ EXPECTED = {
     "clear_probe_cache",
     "default_rungs",
     "select_backend",
+    "Assigner",
+    "make_assigner",
 }
 
 

@@ -44,6 +44,13 @@ the minor version.
   recipe). Spherical runs need emeans-rocm; stock faiss trains them in fp32 with a warning.
 - `nearest_centroids(precision="fp16")`: float16 scores on the GPU (`metric="ip"`), repeated
   argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
+- `make_assigner(centroids, *, spherical, backend=None)` and the `Assigner` protocol: a reusable
+  nearest-centroid assigner (CPU, or the GPU of a `select_backend` result) returning float32
+  scores and int64 labels.
+- GPU labels stay FP32 under a host's TF32 setting: GPU assignment, `make_assigner` and
+  `nearest_centroids(device="cuda")` rank the product's candidates again in exact FP32 when
+  reduced-precision products are enabled (falling back to the CPU for rows near a tie with a
+  centroid left out).
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in

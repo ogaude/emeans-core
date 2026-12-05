@@ -177,6 +177,7 @@ private.
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
+| `make_assigner(centroids, *, spherical, backend=None)`, `Assigner` | A reusable nearest-centroid assigner for fixed centroids: `assign(x)` returns float32 scores (cosine, or squared L2 when not spherical) and int64 labels, on the CPU or on the GPU of a `select_backend` result |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU). `precision="fp16"` (GPU, `"ip"`): float16 scores for blocking, where near-ties may come out in another order |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
 | `EmbeddingCache(maxsize=10_000, namespace="")` | Thread-safe LRU cache of embeddings keyed by text |
@@ -258,7 +259,11 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
-  decision is an FP32 cosine similarity. `"bf16-centered"` trains on a BF16 cast of the rows minus
+  decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
+  products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
+  `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and
+  `nearest_centroids(device="cuda")` then take candidates from the product and rank them again with
+  exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU. `"bf16-centered"` trains on a BF16 cast of the rows minus
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
   a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
   needs emeans-rocm: stock faiss centres Euclidean data only, and the run then trains in fp32 with
