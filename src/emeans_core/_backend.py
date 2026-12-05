@@ -833,12 +833,21 @@ def gpu_assign(
     revival = unused_threshold(d) if unused is None else unused
     extra = {} if assignment_backend is None else {"assignment_backend": assignment_backend}
     em = module.QuantizedEmeans(d, k, spherical=spherical, quantizer=None, unused_threshold=revival, **extra)
-    em.centroids = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
+    c_np = np.ascontiguousarray(centroids, dtype=np.float32)
+    em.centroids = c = torch.from_numpy(c_np).to("cuda")
+    from emeans_core import _assign
+
+    reduced = fp32_matmul_reduced(torch)
     out = np.empty(len(x), dtype=np.int64)
     for begin in range(0, len(x), chunk):
-        rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)).to("cuda")
-        _, labels = em.assign(rows)
-        out[begin : begin + chunk] = labels.cpu().numpy().astype(np.int64)
+        part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
+        rows = torch.from_numpy(part).to("cuda")
+        if reduced:  # the engine's native path would follow the host's TF32 setting: rank exactly
+            _, ids = _assign.exact_top(torch, rows, c, 1, spherical=spherical, centroids_np=c_np, rows_np=part)
+            out[begin : begin + len(part)] = ids[:, 0]
+        else:
+            _, labels = em.assign(rows)
+            out[begin : begin + len(part)] = labels.cpu().numpy().astype(np.int64)
         del rows
     return out
 
@@ -860,12 +869,21 @@ def nearest_centroids(
     if precision == "fp16":
         return _nearest_centroids_fp16(x, centroids, m)
     if backend == "gpu" and metric == "ip":
+        from emeans_core import _assign
+
         torch = _torch()
-        c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
+        c_np = np.ascontiguousarray(centroids, dtype=np.float32)
+        c = torch.from_numpy(c_np).to("cuda")
+        reduced = fp32_matmul_reduced(torch)
         out = np.empty((len(x), m), dtype=np.int64)
         for begin in range(0, len(x), chunk):
-            rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)).to("cuda")
-            out[begin : begin + chunk] = torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy()
+            part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
+            rows = torch.from_numpy(part).to("cuda")
+            if reduced:  # TF32 and the like: candidates from the product, ranked again in FP32
+                _, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
+                out[begin : begin + len(part)] = ids
+            else:
+                out[begin : begin + len(part)] = torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy()
         return out
     faiss = faiss_module()
     _, idx = faiss.knn(

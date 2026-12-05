@@ -8,6 +8,7 @@ may change in any release.
 
 from typing import Any
 
+from emeans_core._assign import Assigner, make_assigner
 from emeans_core._backend import DEFAULT_GPU_THRESHOLD, FitOutput, fit, reset_backend_cache, warn_once
 from emeans_core._dedup import (
     DedupReport,
@@ -26,6 +27,7 @@ __version__ = "0.1.1"
 
 __all__ = [
     "DEFAULT_GPU_THRESHOLD",
+    "Assigner",
     "Backend",
     "DedupReport",
     "DuplicateDrop",
@@ -45,6 +47,7 @@ __all__ = [
     "default_rungs",
     "fit",
     "l2_normalize",
+    "make_assigner",
     "match_external",
     "nearest_centroids",
     "prepare",
