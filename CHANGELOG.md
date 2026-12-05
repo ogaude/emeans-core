@@ -31,6 +31,10 @@ the minor version.
   `GpuRung` protocol and see an `EnvInfo`; `clear_probe_cache()` forgets the probes. `fit` and
   `dedup` select this way when no backend is given. `info["rung"]`, `info["selection_note"]`, and
   the fallback code `"no_gpu_backend"`.
+- GPU memory check: before a GPU run, emeans-rocm's `memory_estimate` is compared with
+  `gpu_memory_fraction` (new `fit` and `dedup` argument, default 1.0) of the free GPU memory; over
+  budget, the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`),
+  otherwise it trains on the GPU anyway. `info["memory_estimate_bytes"]`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in
