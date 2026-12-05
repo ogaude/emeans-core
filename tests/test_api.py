@@ -52,6 +52,7 @@ EXPECTED = {
     "Assigner",
     "make_assigner",
     "fp32_matmul_reduced",
+    "BlockSimilarities",
 }
 
 

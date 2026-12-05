@@ -72,6 +72,16 @@ nothing is removed.
 - Public `fp32_matmul_reduced()`: whether torch may run FP32 GPU products in reduced precision;
   it does not import torch. `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` now counts as reduced precision,
   also for emeans-core's own exact paths.
+- `dedup(exact=True)`: every pair compared whatever the size, on the GPU when `device="cuda"`, a
+  GPU `backend`, or `"auto"` with a visible GPU and `n² >= gpu_threshold` (emeans-dify's exact
+  mode). `dedup(cluster_size=...)`: clusters of about that many rows. `dedup(blocking=(labels,
+  centroids))`: a caller's blocking used as given. `info["check_device"]`, `info["grouping"]`,
+  `info["blocking"]`.
+- `dedup(grouping="components")`: connected-pairs grouping (emeans-lightrag's entity grouping):
+  every pair at or above the threshold within the blocking joins one group, which keeps its
+  earliest row; linear memory (union-find). Fuzz-tested against a pair loop.
+- `BlockSimilarities`: cosine similarities of padded index blocks on the CPU or a torch GPU, FP32
+  at and above `threshold - 0.02` under TF32/bf16 products; `similarities()` and `pairs()`.
 - Explanations when torch sees no GPU although one seems present (a torch build for the wrong
   vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
   once, in `fallback_reason`, in the `device="cuda"` error, and in
