@@ -34,6 +34,17 @@ import numpy as np
 
 # Timing fields vary run to run; everything else must match.
 _VOLATILE = {"train_ns", "transfer_ns"}
+# The ``info`` keys emeans-langchain 0.1.1 reported on the CPU (fit and dedup). Later keys are additions
+# with their own tests; parity compares these, so a changed value of any of them still fails.
+_COMPARED_INFO = {
+    "batch_size",
+    "engine",
+    "exact",
+    "init",
+    "neighbor_clusters",
+    "nepochs",
+    "resplits",
+}
 # Arrays larger than this are stored as a SHA-256 digest of their bytes, with dtype and shape.
 _HASH_ABOVE = 256 * 1024
 
@@ -105,6 +116,10 @@ def dense_pile(n: int, dim: int, seed: int) -> np.ndarray:
 # --------------------------------------------------------------------------- serialisation
 
 
+def _info(info: dict[str, Any]) -> dict[str, Any]:
+    return {str(k): _clean(v) for k, v in sorted(info.items()) if k in _COMPARED_INFO}
+
+
 def _clean(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): _clean(v) for k, v in sorted(value.items()) if k not in _VOLATILE}
@@ -122,7 +137,7 @@ def _report(report: Any) -> dict[str, Any]:
         "cluster_ids": list(report.cluster_ids),
         "num_clusters": report.num_clusters,
         "backend": report.backend,
-        "info": _clean(report.info),
+        "info": _info(report.info),
     }
 
 
@@ -183,7 +198,7 @@ def _fit_cases(backend: Any, vectors: Any) -> Iterator[tuple[str, Any]]:
         out = backend.fit(data, k, spherical=normalize, seed=seed, device="cpu", nepochs=nepochs, init=init)
         yield f"fit/{name}/centroids", out.centroids
         yield f"fit/{name}/labels", out.labels
-        yield f"fit/{name}/meta", _json({"backend": out.backend, "precision": out.precision, "info": _clean(out.info)})
+        yield f"fit/{name}/meta", _json({"backend": out.backend, "precision": out.precision, "info": _info(out.info)})
         for m in (1, 3):
             yield f"assign/{name}/ip{m}", backend.nearest_centroids(data, out.centroids, m)
         yield f"assign/{name}/l2", backend.nearest_centroids(x, out.centroids, 2, metric="l2")

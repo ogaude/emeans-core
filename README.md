@@ -125,6 +125,38 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 `fit` takes data already prepared: pass `spherical=True` for unit rows (cosine geometry),
 `False` for raw Euclidean k-means. Labels always come from an FP32 assignment.
 
+- `unused_threshold`: e-means' revival threshold for clusters that stop receiving rows. `None`
+  keeps the default (0.1, or 0 when `d <= 2`); any value in `[0, 1)` is accepted, and 0 turns
+  revival off. `dedup` takes it too.
+- `max_points_per_centroid`: train on a random subset of `max_points_per_centroid × k` rows when
+  `n` is larger; every row is still labelled, and `info["n_train"]` says how many rows trained.
+- `cpu_fallback`: see [Backends, precision and determinism](#backends-precision-and-determinism).
+
+### Run report
+
+`FitOutput.info` has every key below on every run (`None` when a value does not apply), and
+`DedupReport.info` carries the report of its clustering run plus its own keys (`exact`,
+`resplits`, `neighbor_clusters`, and `check_fallback_reason` when the GPU duplicate check
+failed and the CPU redid it).
+
+| Key | Value |
+|---|---|
+| `backend_detail` | `"cpu"`, or the GPU kernel family that ran: `"gpu-triton"`, `"gpu-pytorch"`, `"gpu-cute"` |
+| `device_name` | `"cpu"`, or the GPU name torch reports |
+| `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
+| `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
+| `init` | `"k-means++"`, `"sample"` (e-means' seeded rows) |
+| `nepochs`, `batch_size`, `alpha0`, `n_splits`, `imbalance` | e-means' recipe and final statistics |
+| `recipe` | e-means' full recipe (a dict) |
+| `unused_threshold` | The revival threshold used |
+| `n_train` | Rows trained on (`n`, or the `max_points_per_centroid` subset) |
+| `train_ns`, `transfer_ns`, `assign_ns` | Training, host-to-GPU copy (GPU only) and labelling times, in nanoseconds |
+| `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` and `emeans_rocm_version` on GPU runs only) |
+| `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (none visible, or torch missing) or `"gpu_error"` (the GPU run raised), with a sentence |
+
+Values read from e-means that are missing or of an unexpected type in another engine version are
+`None` rather than an error.
+
 ## API
 
 The public API is `emeans_core.__all__` (the names below and `__version__`), plus the
@@ -134,11 +166,11 @@ private.
 
 | Name | What it is |
 |---|---|
-| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
+| `dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None)` | Near-duplicate rows of an `(n, d)` matrix; returns a `DedupReport` |
 | `DedupReport`, `DuplicateDrop` | Kept rows, drops with scores and absorbers, cluster ids, backend, info |
 | `ReferenceVectors(vectors, ids)` | Already-indexed vectors to check new rows against |
 | `match_external(x, candidates, candidate_ids, threshold)`, `ExternalMatches` | Each row against its own external candidates (e.g. vector-store hits), same threshold rule; rows must be finite |
-| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto")`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, info |
+| `fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None)`, `FitOutput` | e-means on prepared data: centroids, labels, backend, precision, and a run report in `info` (see [Run report](#run-report)) |
 | `prepare(x, normalize)`, `l2_normalize(x)`, `as_matrix(vectors)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise) |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU) |
 | `clamp_k(k, n, *, what)` | Clamp a cluster count to `n`, with a warning |
@@ -203,9 +235,14 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
-  e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. If a
-  GPU fit fails under `"auto"`, the CPU runs it instead, with a warning. The active backend is
-  logged once on the `emeans_core` logger.
+  e-means runs; `dedup`'s exact path (no clustering) runs on the CPU whatever `device` is. The
+  active backend is logged once on the `emeans_core` logger.
+- `cpu_fallback` decides whether a run that would use a GPU may run on the CPU instead, when no
+  GPU is visible or the GPU run raises. The default (`None`) keeps the behaviour of 0.1: yes for
+  `device="auto"` (with a warning when the GPU run failed), no for `device="cuda"` (the error
+  propagates). `cpu_fallback=False` makes `"auto"` raise; `cpu_fallback=True` lets `"cuda"` fall
+  back. Every fallback is reported in `info["fallback_code"]` and `info["fallback_reason"]`, also
+  when `"auto"` found no GPU for a run at or above `gpu_threshold`.
 - `precision` only affects GPU training. Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity.
 - `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows
@@ -223,7 +260,8 @@ Integrations pin `emeans-core>=0.1,<0.2`.
   installed), and in `backend_info()` and `collect_env()` unless `include_gpu=False`. With
   `device="cpu"` it does not.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
-  (process-wide while it runs). GPU fits are not expected to match CPU fits bit for bit: tests
+  (process-wide while it runs; deterministic fits in several threads are serialised, and the
+  previous setting is restored after each). GPU fits are not expected to match CPU fits bit for bit: tests
   compare them by partition agreement (ARI). GPU duplicate decisions are tested for exact
   equality with the reference loop.
 

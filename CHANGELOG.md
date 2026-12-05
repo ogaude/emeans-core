@@ -7,6 +7,23 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `fit(cpu_fallback=...)`: whether a run that would use a GPU may run on the CPU when no GPU is
+  visible or the GPU run raises. The default keeps 0.1's behaviour (yes for `device="auto"`, no
+  for `device="cuda"`); `False` makes `"auto"` raise, `True` lets `"cuda"` fall back. `dedup`
+  takes it too.
+- Fallbacks are reported: `info["fallback_code"]` (`"no_gpu"`, `"gpu_error"`) and
+  `info["fallback_reason"]`; `DedupReport.info["check_fallback_reason"]` when the GPU duplicate
+  check failed and the CPU redid it.
+- A complete run report in `FitOutput.info`, the same keys on every run (see the README's "Run
+  report"): `backend_detail`, `device_name`, `assign_ns`, `recipe`, `alpha0`, `n_splits`,
+  `imbalance`, `unused_threshold`, `n_train`, `faiss_version`, `torch_version`,
+  `emeans_rocm_version`, besides the keys of 0.1, whose values are unchanged.
+- `fit(unused_threshold=...)` and `dedup(unused_threshold=...)`: e-means' revival threshold
+  (`None` keeps the default rule; 0 turns revival off).
+- `fit(max_points_per_centroid=...)`: train on a random subset of large inputs; `info["n_train"]`.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
