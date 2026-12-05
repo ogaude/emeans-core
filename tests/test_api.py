@@ -43,6 +43,12 @@ EXPECTED = {
     "prepare",
     "reset_backend_cache",
     "warn_once",
+    "Backend",
+    "EnvInfo",
+    "GpuRung",
+    "clear_probe_cache",
+    "default_rungs",
+    "select_backend",
 }
 
 

@@ -169,9 +169,9 @@ def emeans_rocm_usable() -> bool:
     return ok
 
 
-def gpu_engine_source() -> str:
-    """Label of the GPU e-means engine that would run (no import)."""
-    if emeans_rocm_usable():
+def gpu_engine_source(engine: str | None = None) -> str:
+    """Label of the GPU e-means engine that would run (no import); ``engine="faiss"``: the stock one."""
+    if engine is None and emeans_rocm_usable():
         return f"emeans-rocm {_dist_version('emeans-rocm') or '(source checkout)'}"
     return f"faiss.contrib.e_means (faiss {_dist_version('faiss-cpu') or _dist_version('faiss-gpu') or '?'})"
 
@@ -226,13 +226,15 @@ def gpu_available() -> bool:
         return available
 
 
-def gpu_engine() -> Any:
-    """Return the module providing GPU ``Emeans``/``QuantizedEmeans`` (emeans_rocm or stock faiss)."""
+def gpu_engine(engine: str | None = None) -> Any:
+    """Return the module providing GPU ``Emeans``/``QuantizedEmeans``: emeans_rocm when usable, else
+    stock faiss; ``engine="faiss"`` always gives stock faiss."""
+    key = f"gpu_engine:{engine}"
     with _lock:
-        if "gpu_engine" not in _cache:
-            name = "emeans_rocm" if emeans_rocm_usable() else "faiss.contrib.e_means"
-            _cache["gpu_engine"] = importlib.import_module(name)
-        return _cache["gpu_engine"]
+        if key not in _cache:
+            name = "emeans_rocm" if engine is None and emeans_rocm_usable() else "faiss.contrib.e_means"
+            _cache[key] = importlib.import_module(name)
+        return _cache[key]
 
 
 def reset_backend_cache() -> None:
@@ -278,12 +280,14 @@ INFO_KEYS: tuple[str, ...] = (
     "faiss_version",
     "torch_version",
     "emeans_rocm_version",
+    "rung",
+    "selection_note",
     "fallback_code",
     "fallback_reason",
 )
 """Keys of ``FitOutput.info``, present on every run (``None`` when a value does not apply)."""
 
-FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "gpu_error")
+FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_error")
 """Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 _BACKEND_DETAIL = {"native": "gpu-pytorch", "triton": "gpu-triton", "cute": "gpu-cute"}
@@ -397,6 +401,7 @@ def fit(
     cpu_fallback: bool | None = None,
     unused_threshold: float | None = None,
     max_points_per_centroid: int | None = None,
+    backend: Any = None,
     _init_centroids: np.ndarray | None = None,
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
@@ -406,9 +411,12 @@ def fit(
     otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
 
-    ``cpu_fallback``: whether a run that would use a GPU may run on the CPU instead, when no GPU is
-    visible or the GPU run raises; ``None`` means ``True`` for ``device="auto"`` and ``False`` for
-    ``device="cuda"``. A fallback is reported in ``info["fallback_code"]`` and
+    ``backend``: a ``Backend`` from ``select_backend``; ``None`` selects one here from ``device``,
+    ``n``, ``k`` and ``gpu_threshold`` (``device`` and ``gpu_threshold`` are ignored when it is given).
+    ``cpu_fallback``: whether a GPU problem may send the run to the CPU instead of raising: the GPU
+    run raising, or (``device="cuda"``) no usable GPU. ``None`` means ``True`` for ``device="auto"``
+    and ``False`` for ``device="cuda"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
+    whatever ``cpu_fallback`` is. Every fallback is reported in ``info["fallback_code"]`` and
     ``info["fallback_reason"]``. ``unused_threshold``: e-means' revival threshold, ``None`` for the
     default (0.1, or 0 when ``d <= 2``), 0 turns revival off. ``max_points_per_centroid``: train on
     a random subset of ``max_points_per_centroid * k`` rows when ``n`` is larger (labels still cover
@@ -430,14 +438,27 @@ def fit(
         msg = f"max_points_per_centroid must be a positive integer or None, got {max_points_per_centroid!r}"
         raise ValueError(msg)
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
+    if backend is None:
+        from emeans_core._select import select_backend
+
+        if device == "cuda" and allow_cpu:  # a usable GPU is wanted, the CPU accepted otherwise
+            backend = select_backend(device="auto", n=n, k=k, gpu_threshold=0.0)
+        else:
+            backend = select_backend(device=device, n=n, k=k, gpu_threshold=gpu_threshold)
     fallback: tuple[str, str] | None = None
-    if device == "cuda" and allow_cpu and not gpu_available():
-        chosen = "cpu"
-        fallback = ("no_gpu", _no_gpu_detail())
+    if backend.fallback_code is not None:
+        fallback = (backend.fallback_code, backend.fallback_reason or "")
+    chosen = "gpu" if backend.assignment_backend is not None else "cpu"
+    if chosen == "cpu":
+        _log_once("active:cpu", logging.INFO, "emeans-core backend: CPU e-means (faiss-cpu NumpyEmeans)")
     else:
-        chosen = resolve_device(device, n, k, gpu_threshold)
-        if chosen == "cpu" and device == "auto" and float(n) * float(k) >= gpu_threshold:
-            fallback = ("no_gpu", _no_gpu_detail())
+        _log_once(
+            f"active:gpu:{backend.name}",
+            logging.INFO,
+            "emeans-core backend: GPU e-means (%s, rung %s)",
+            gpu_engine_source(backend.engine),
+            backend.name,
+        )
     small = float(n) * float(k) <= KMEANS_PP_MAX_WORK
     if nepochs is None:
         nepochs = SMALL_NEPOCHS if small else 5.0
@@ -463,7 +484,15 @@ def fit(
     }
     if chosen == "gpu":
         try:
-            out = _fit_gpu(x, k, precision=precision, deterministic=deterministic, **options)
+            out = _fit_gpu(
+                x,
+                k,
+                precision=precision,
+                deterministic=deterministic,
+                assignment_backend=backend.assignment_backend,
+                engine=backend.engine,
+                **options,
+            )
         except Exception as error:
             if not allow_cpu:
                 raise
@@ -471,6 +500,8 @@ def fit(
             fallback = ("gpu_error", f"GPU e-means failed ({type(error).__name__}: {error}); used the CPU")
         else:
             out.info["init"] = init_label
+            out.info["rung"] = backend.name
+            out.info["selection_note"] = backend.fallback_reason
             return out
     if precision != "fp32":
         warn_once(
@@ -481,12 +512,6 @@ def fit(
     if fallback is not None:
         out.info["fallback_code"], out.info["fallback_reason"] = fallback
     return out
-
-
-def _no_gpu_detail() -> str:
-    if not _find_spec("torch"):
-        return "PyTorch is not installed; used the CPU"
-    return "no GPU visible to PyTorch; used the CPU"
 
 
 @contextlib.contextmanager
@@ -600,11 +625,13 @@ def _fit_gpu(
     init_centroids: np.ndarray | None = None,
     unused_threshold: float,
     max_points_per_centroid: int | None = None,
+    assignment_backend: str | None = None,
+    engine: str | None = None,
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
     (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``."""
     torch = _torch()
-    engine = gpu_engine()
+    module = gpu_engine(engine)
     n, d = x.shape
     if precision == "fp16" and x.size and float(np.abs(x).max()) > float(np.finfo(np.float16).max):
         warn_once("fp16-range", "embeddings exceed the fp16 range; training in fp32")
@@ -618,10 +645,12 @@ def _fit_gpu(
     }
     if max_points_per_centroid is not None:
         common["max_points_per_centroid"] = int(max_points_per_centroid)
+    if assignment_backend is not None:
+        common["assignment_backend"] = assignment_backend
     if precision == "fp32":
-        em = engine.QuantizedEmeans(d, k, quantizer=None, **common)
+        em = module.QuantizedEmeans(d, k, quantizer=None, **common)
     else:
-        em = engine.Emeans(d, k, **common)
+        em = module.Emeans(d, k, **common)
     x_gpu = init_gpu = None
     try:
         start = time.perf_counter_ns()
@@ -641,7 +670,14 @@ def _fit_gpu(
         report = _engine_report(em, nepochs)
         recipe = report["recipe"]
         start = time.perf_counter_ns()
-        labels = gpu_assign(centroids_np, x, spherical=spherical, unused=unused_threshold)
+        labels = gpu_assign(
+            centroids_np,
+            x,
+            spherical=spherical,
+            unused=unused_threshold,
+            assignment_backend=assignment_backend,
+            engine=engine,
+        )
         assign_ns = time.perf_counter_ns() - start
         used = str(recipe.get("representation", precision)).removeprefix("torch.")
         used = {"float32": "fp32", "bfloat16": "bf16", "float16": "fp16"}.get(used, used)
@@ -655,10 +691,12 @@ def _fit_gpu(
                 "assign_ns": assign_ns,
                 "backend_detail": _BACKEND_DETAIL.get(str(label), f"gpu-{label}") if label else "gpu",
                 "device_name": _device_name(torch),
-                "engine": gpu_engine_source(),
+                "engine": gpu_engine_source(engine),
                 "assignment_backend": label,
                 "torch_version": str(getattr(torch, "__version__", "")) or None,
-                "emeans_rocm_version": _dist_version("emeans-rocm") if emeans_rocm_usable() else None,
+                "emeans_rocm_version": (
+                    _dist_version("emeans-rocm") if engine is None and emeans_rocm_usable() else None
+                ),
             }
         )
         return FitOutput(centroids_np, labels, "gpu", used, info)
@@ -676,14 +714,22 @@ def _device_name(torch: Any) -> str:
 
 
 def gpu_assign(
-    centroids: np.ndarray, x: np.ndarray, *, spherical: bool, chunk: int = 65536, unused: float | None = None
+    centroids: np.ndarray,
+    x: np.ndarray,
+    *,
+    spherical: bool,
+    chunk: int = 65536,
+    unused: float | None = None,
+    assignment_backend: str | None = None,
+    engine: str | None = None,
 ) -> np.ndarray:
     """FP32 nearest-centroid labels on the GPU (reduced precision is never used for labels)."""
     torch = _torch()
-    engine = gpu_engine()
+    module = gpu_engine(engine)
     k, d = centroids.shape
     revival = unused_threshold(d) if unused is None else unused
-    em = engine.QuantizedEmeans(d, k, spherical=spherical, quantizer=None, unused_threshold=revival)
+    extra = {} if assignment_backend is None else {"assignment_backend": assignment_backend}
+    em = module.QuantizedEmeans(d, k, spherical=spherical, quantizer=None, unused_threshold=revival, **extra)
     em.centroids = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda")
     out = np.empty(len(x), dtype=np.int64)
     for begin in range(0, len(x), chunk):

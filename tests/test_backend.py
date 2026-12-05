@@ -100,10 +100,10 @@ def test_default_threshold_keeps_retrieval_sizes_on_cpu(monkeypatch: pytest.Monk
     assert _backend.resolve_device("auto", 10_000, 100, threshold) == "gpu"
 
 
+@pytest.mark.usefixtures("fake_gpu")
 def test_auto_falls_back_to_cpu_when_gpu_fit_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
 
     def broken(*args, **kwargs):
         raise RuntimeError("HIP error: invalid device function")

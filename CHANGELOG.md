@@ -23,6 +23,18 @@ the minor version.
 - `fit(unused_threshold=...)` and `dedup(unused_threshold=...)`: e-means' revival threshold
   (`None` keeps the default rule; 0 turns revival off).
 - `fit(max_points_per_centroid=...)`: train on a random subset of large inputs; `info["n_train"]`.
+- GPU selection: `select_backend()` returns a `Backend` for `fit(backend=...)` and
+  `dedup(backend=...)`, chosen through a GPU ladder (`default_rungs()`: `rocm-triton`,
+  `nvidia-auto`, `nvidia-triton`, `native`, then `native-stock`, stock faiss e-means on the GPU
+  when emeans-rocm is the default engine). Each rung is checked once per process by a small
+  cached probe fit; out-of-memory probe failures are not cached. Custom ladders follow the
+  `GpuRung` protocol and see an `EnvInfo`; `clear_probe_cache()` forgets the probes. `fit` and
+  `dedup` select this way when no backend is given. `info["rung"]`, `info["selection_note"]`, and
+  the fallback code `"no_gpu_backend"`.
+- Explanations when torch sees no GPU although one seems present (a torch build for the wrong
+  vendor or CPU-only, `*_VISIBLE_DEVICES`, device permissions, a broken torch install): logged
+  once, in `fallback_reason`, in the `device="cuda"` error, and in
+  `backend_info()["gpu_problem"]` (with `gpu_device`, the GPU name).
 
 ## [0.1.1] - 2026-12-05
 
