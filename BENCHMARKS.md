@@ -9,10 +9,12 @@ here, and are kept unchanged (their manifests name `emeans-langchain` and its co
 come from the runs at emeans-langchain commits `6aa2086` (dedup and backend) and `f06b40c`
 (seeding defaults). Between those commits and emeans-langchain 0.1.1 (`deb8517`), the code these
 workloads measure (`_backend.py`, `_dedup_core.py`, `_vectors.py`, and the dedup path of
-`dedup.py`) changed only in docstrings, and emeans-core 0.1.0 holds that same code. Earlier runs
-of emeans-langchain, made on older code, are not included. Since the move, two CPU-only runs of
-the backend workload were made with emeans-core itself (their manifests name its commit); the
-backend tables show the later one.
+`dedup.py`) changed only in docstrings, and emeans-core 0.1.0 holds that same code. emeans-core
+0.1.1 changes only how the GPU duplicate check reads torch's reduced-precision settings; under the
+default settings these runs used, it reads full FP32 as before, so the figures stand for 0.1.1.
+Earlier runs of emeans-langchain, made on older code, are not included. Since the move, two
+CPU-only runs of the backend workload were made with emeans-core itself (their manifests name
+its commit); the backend tables show the later one.
 
 ## Methodology
 
