@@ -297,7 +297,7 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
   only at `n × k = 1e3`; against a process that had not imported torch the CPU was also faster at 1.1e4 for
   d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
-  cost (torch import, GPU initialisation, about 1.6 s here) that the threshold is meant to pay
+  cost (torch import, GPU initialisation and GPU selection, about 1.8 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   `device="cuda"` forces the GPU (AMD GPUs too, as in torch) and raises if none is visible when
@@ -399,8 +399,10 @@ run on an RX 9060 XT in the GPU tests.
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and
 1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
-seeding defaults, each with its platform manifest. Those results were recorded by
-emeans-langchain on the code that moved here; the file says which runs.
+seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
+each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05;
+the earlier runs (emeans-langchain's, on the code that moved here) stay in
+`benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports
 

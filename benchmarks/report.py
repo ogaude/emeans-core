@@ -46,21 +46,22 @@ METHODOLOGY = """\
 PROVENANCE = """\
 ## Where these results come from
 
-The other records in `benchmarks/results/` were made by emeans-langchain before its core moved
-here, and are kept unchanged (their manifests name `emeans-langchain` and its commit). They
-come from the runs at emeans-langchain commits `6aa2086` (dedup and backend) and `f06b40c`
-(seeding defaults). Between those commits and emeans-langchain 0.1.1 (`deb8517`), the code these
-workloads measure (`_backend.py`, `_dedup_core.py`, `_vectors.py`, and the dedup path of
-`dedup.py`) changed only in docstrings, and emeans-core 0.1.0 holds that same code. emeans-core
-0.1.1 changes only how the GPU duplicate check reads torch's reduced-precision settings; under the
-default settings these runs used, it reads full FP32 as before, so the figures stand for 0.1.1.
-emeans-core 0.2.0 gives the same results at default settings, but its first GPU fit in a process
-now runs a small probe of the chosen GPU rung and checks the free GPU memory: that one-time cost is
-measured in "GPU selection: first-fit cost" below. The other GPU timings are those of 0.1.1 and
-were not re-measured with 0.2.0; past the first fit, 0.2.0 adds only the memory check.
-Earlier runs of emeans-langchain, made on older code, are not included. Since the move, two
-CPU-only runs of the backend workload were made with emeans-core itself (their manifests name
-its commit); the backend tables show the later one.
+Every table shows the latest run of its workload. All were re-run on 2026-12-05 with
+emeans-core 0.2.0 (manifests name emeans-core commit `4888d4c`, or `5bc0791` and `0b06f3a` for
+the dedup-modes and selection workloads), with the same parameters as the earlier runs: CPU
+timings from a CPU-only run (torch not installed), GPU timings from a GPU run, so torch is never
+imported before faiss in a CPU-only figure. The earlier records stay in `benchmarks/results/`:
+emeans-langchain's runs at commits `6aa2086` (dedup and backend) and `f06b40c` (seeding
+defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backend runs of
+emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent either way; the
+quality columns (precision, recall, ARI, share of exact drops) are unchanged.
+
+One cell moved more: the GPU fp16 dedup of 1,000,000 x 1024 rows (10.0 s end to end against
+8.2 s; training time unchanged). It is the run with the most host memory (about 13.6 GiB), the
+machine had swap in use at the time, and timing 0.1.1 and 0.2.0 alternately on it in the same
+session gave the same, much more variable times for both, so the difference comes from the
+machine's memory state, not from the code. The 1,000,000 x 768 fp16 run, slow in the first pass
+for the same reason, was repeated with more free memory and is back at its earlier time.
 """
 
 
@@ -360,7 +361,12 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
     out[note_at:note_at] = [*_torch_first_note(mid, large, cpu_runs), ""]
     out += ["", "First fit in a fresh process (imports, backend and GPU start-up; median of 5 processes):", ""]
     out += ["| device | run | n | k | first fit | second fit |", "|---|---|---|---|---|---|"]
-    latest_cold = {r["params"]["device"]: r for r in cold if r.get("status") == "ok"}
+    # The CPU row from a CPU-only run when there is one (torch imported first slows CPU work).
+    ok_cold = [r for r in cold if r.get("status") == "ok"]
+    latest_cold = {r["params"]["device"]: r for r in ok_cold}
+    cpu_only_cold = [r for r in ok_cold if r["params"]["device"] == "cpu" and _run_key(r) not in gpu_runs]
+    if cpu_only_cold:
+        latest_cold["cpu"] = cpu_only_cold[-1]
     for record in latest_cold.values():
         p, q = record["params"], record["quality"]
         out.append(

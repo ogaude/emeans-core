@@ -52,6 +52,9 @@ nothing is removed.
   argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
+- Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without
+  torch). Figures moved by a few percent either way, quality columns unchanged; the one larger
+  change (GPU fp16 dedup at 1M x 1024) is traced to host memory pressure, not the code.
 - Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
   and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a

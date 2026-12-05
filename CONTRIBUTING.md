@@ -66,8 +66,8 @@ someone with one to run the GPU tests.
 Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line per run with the
 sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
 before the run you quote, so that the manifest's commit contains it, and close memory-hungry
-programs first: in the recorded runs, the blocked 1M-row dedup runs peaked at 3.4 to 8.4 GiB of
-RAM on the CPU and, with a GPU, 4.9 to 10.0 GiB of host RAM in FP32 and up to 13.6 GiB in FP16 (d=384 to 1024; the exact-rule runs
+programs first: in the recorded runs, the blocked 1M-row dedup runs peaked at 3.3 to 8.4 GiB of
+RAM on the CPU and, with a GPU, 5.2 to 10.0 GiB of host RAM in FP32 and up to 13.6 GiB in FP16 (d=384 to 1024; the exact-rule runs
 recorded no memory).
 
 Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.
