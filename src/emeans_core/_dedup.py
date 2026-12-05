@@ -495,7 +495,10 @@ def _by_type(
     n = len(s.types)
     in_types = np.asarray([str(t) for t in s.types], dtype=object)
     ref_types = np.asarray(
-        [] if ref_x is None or s.reference is None else [str(t) for t in (s.reference.types or [])], dtype=object
+        []
+        if ref_x is None or s.reference is None
+        else [str(t) for t in ([] if s.reference.types is None else s.reference.types)],
+        dtype=object,
     )
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)
@@ -514,6 +517,14 @@ def _by_type(
     return absorber, score
 
 
+def _gpu_usable() -> bool:
+    """GPU selection's answer (torch sees a GPU and could start it), so the duplicate check never
+    tries a GPU that clustering would refuse."""
+    from emeans_core._select import detect_environment  # lazy: _select imports _backend at load
+
+    return detect_environment().gpu_available
+
+
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
     """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
     device (exact or given blocking). A missing GPU with ``device="cuda"`` raises, as in ``fit``,
@@ -521,7 +532,7 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
     if s.backend is not None:
         info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
     elif s.device == "cuda":
-        if _backend.gpu_available():
+        if _gpu_usable():
             info["check_device"] = "gpu"
             return
         if not s.cpu_fallback:  # None means False with device="cuda", as in fit
@@ -530,7 +541,7 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
         _backend.warn_once("dedup-no-gpu", "device='cuda' but no GPU is visible; the duplicate check runs on the CPU")
         info["check_device"] = "cpu"
         info["check_fallback_reason"] = "no GPU visible to torch"
-    elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_available():
+    elif s.device == "auto" and work >= s.gpu_threshold and _gpu_usable():
         info["check_device"] = "gpu"
     else:
         info["check_device"] = "cpu"

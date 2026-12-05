@@ -444,7 +444,8 @@ def fit(
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
 
     ``backend``: a ``Backend`` from ``select_backend``; ``None`` selects one here from ``device``,
-    ``n``, ``k`` and ``gpu_threshold`` (``device`` and ``gpu_threshold`` are ignored when it is given).
+    ``n``, ``k`` and ``gpu_threshold``. When it is given, ``gpu_threshold`` is ignored and ``device``
+    only sets the default of ``cpu_fallback`` (``device="cuda"`` to make GPU errors raise).
     ``cpu_fallback``: whether a GPU problem may send the run to the CPU instead of raising: the GPU
     run raising, or (``device="cuda"``) no usable GPU. ``None`` means ``True`` for ``device="auto"``
     and ``False`` for ``device="cuda"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
@@ -456,7 +457,8 @@ def fit(
     GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
     whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
     allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway; the estimate
-    is reported in ``info["memory_estimate_bytes"]``. ``_init_centroids`` (private, for
+    is reported in ``info["memory_estimate_bytes"]``. There is no check with
+    ``precision="bf16-centered"`` (the estimate does not cover the centred cast). ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``.
     """
     check_precision(precision)
@@ -936,13 +938,20 @@ def nearest_centroids(
     return np.asarray(idx, dtype=np.int64)
 
 
+def _fp16_chunk_rows(d: int, k: int) -> int:
+    """Rows per chunk of ``_nearest_centroids_fp16``: float32 rows (4d bytes), their float16 copy
+    (2d) and float16 scores (2k) take about 1 GB, and at least 1024 rows."""
+    return max(1024, int(1e9 // (6 * d + 2 * k)))
+
+
 def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
     """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
-    ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. Chunks hold about 1 GB of scores."""
+    ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. A chunk holds about 1 GB on the GPU:
+    its float32 rows, their float16 copy and the float16 scores."""
     torch = _torch()
     c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda", torch.float16)
     out = np.empty((len(x), m), dtype=np.int64)
-    step = max(1024, int(1e9 // (2 * len(centroids))))
+    step = _fp16_chunk_rows(x.shape[1], len(centroids))
     for begin in range(0, len(x), step):
         rows = torch.from_numpy(np.ascontiguousarray(x[begin : begin + step], dtype=np.float32))
         scores = rows.to("cuda", torch.float16) @ c.T

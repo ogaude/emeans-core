@@ -151,7 +151,8 @@ class GpuRung(Protocol):
         ...
 
     def usable(self, env: EnvInfo) -> str | None:
-        """``None`` when the rung can run in ``env``, otherwise the reason it cannot."""
+        """``None`` when the rung can run in ``env``, otherwise the reason it cannot. Raising counts
+        as a reason with ``device="auto"`` (the next rung is tried) and propagates with ``"cuda"``."""
         ...
 
 
@@ -525,8 +526,9 @@ def select_backend(
     ``default_rungs()``), each checked by a small probe fit cached per process. With ``"auto"``, no
     usable GPU gives the CPU with ``fallback_code`` and ``fallback_reason`` (``"no_gpu"``: no GPU
     visible to torch; ``"no_gpu_backend"``: a GPU is visible but no rung is usable), and a GPU
-    out-of-memory error during a probe counts as that rung failing (not cached). With ``"cuda"``,
-    both raise ``RuntimeError`` (out-of-memory propagates). ``warn=False`` silences the selection
+    out-of-memory error during a probe, or any error raised by a rung's ``usable``, counts as that
+    rung failing (out of memory is not cached). With ``"cuda"``, both raise ``RuntimeError`` (errors
+    from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
     warnings, for a caller that already logged them in the same run.
     """
     _backend.check_device(device)
@@ -556,10 +558,13 @@ def select_backend(
         try:
             reason = rung.usable(env)
         except Exception as error:
-            if device != "auto" or not _is_out_of_memory(error):
+            if device != "auto":
                 raise
-            reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
-            oom.append(rung.name)
+            if _is_out_of_memory(error):
+                reason = f"probe ran out of GPU memory ({type(error).__name__}: {error})"
+                oom.append(rung.name)
+            else:  # a custom rung's gate failing: that rung is unusable, the next one is tried
+                reason = f"usable() raised {type(error).__name__}: {error}"
         if reason is None:
             return _gpu_choice(rung, env, reasons, failed, oom, warn)
         reasons.append(f"{rung.name}: {reason}")

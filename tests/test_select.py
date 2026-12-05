@@ -133,9 +133,18 @@ def test_probe_out_of_memory_counts_as_a_failed_rung_under_auto(monkeypatch: pyt
     assert select_backend(n=10, k=2, gpu_threshold=0, rungs=rungs).name == "small"
     with pytest.raises(_Oom):
         select_backend(device="cuda", n=10, k=2, rungs=rungs)
-    other = [_FakeRung("bug", raises=ValueError("a bug")), _FakeRung("small")]
-    with pytest.raises(ValueError, match="a bug"):  # only out-of-memory is forgiven
-        select_backend(n=10, k=2, gpu_threshold=0, rungs=other)
+
+
+@pytest.mark.usefixtures("gpu_env")
+def test_a_raising_rung_is_skipped_under_auto_only() -> None:
+    other = [_FakeRung("custom", raises=ImportError("no module named gate")), _FakeRung("small")]
+    assert select_backend(n=10, k=2, gpu_threshold=0, rungs=other).name == "small"
+    alone = [_FakeRung("custom", raises=ImportError("no module named gate"))]
+    choice = select_backend(n=10, k=2, gpu_threshold=0, rungs=alone, warn=False)
+    assert choice.fallback_code == "no_gpu_backend"
+    assert "custom: usable() raised ImportError: no module named gate" in (choice.fallback_reason or "")
+    with pytest.raises(ImportError, match="no module named gate"):
+        select_backend(device="cuda", n=10, k=2, rungs=other)
 
 
 def test_default_ladder_on_amd_with_emeans_rocm(monkeypatch: pytest.MonkeyPatch) -> None:

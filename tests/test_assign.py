@@ -99,6 +99,25 @@ def test_exact_top_euclidean_ranks_few_rows_on_the_cpu(monkeypatch: pytest.Monke
     assert sum(sent) < 0.1 * len(x)
 
 
+@pytest.mark.parametrize("spherical", [True, False])
+def test_exact_top_ranks_in_bounded_slices(monkeypatch: pytest.MonkeyPatch, spherical: bool) -> None:
+    """Slicing the rows to bound the temporaries changes nothing in the result."""
+    torch = pytest.importorskip("torch")
+    x, c = _unit(1000, 16, 8), _unit(20, 16, 9)
+    args = (torch, torch.from_numpy(x), torch.from_numpy(c), 3)
+    whole = _assign.exact_top(*args, spherical=spherical, centroids_np=c, rows_np=x)
+    monkeypatch.setattr(_assign, "EXACT_BYTES", 4 * 11 * 16 * 77)  # slices of 77 rows
+    sliced = _assign.exact_top(*args, spherical=spherical, centroids_np=c, rows_np=x)
+    np.testing.assert_array_equal(sliced[1], whole[1])
+    np.testing.assert_array_equal(sliced[0], whole[0])
+
+
+def test_fp16_chunks_count_the_dimension() -> None:
+    assert _backend._fp16_chunk_rows(1024, 100) * (6 * 1024 + 2 * 100) <= 1e9
+    assert _backend._fp16_chunk_rows(8, 10) * (6 * 8 + 2 * 10) <= 1e9
+    assert _backend._fp16_chunk_rows(1 << 20, 1 << 20) == 1024  # never fewer than 1024 rows
+
+
 # ---------------------------------------------------------------- real GPU
 
 

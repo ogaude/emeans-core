@@ -398,7 +398,8 @@ before, and the memory check takes about 90 µs. Other GPUs and engines were not
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
 following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
-and optionally `engine` and `applies(env)`). When torch sees no GPU although one seems present,
+and optionally `engine` and `applies(env)`); with `device="auto"`, a `usable` that raises counts
+as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
 the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
 missing device permissions, a broken torch install) is detected without importing torch where
 possible, logged once, and given in `fallback_reason`, in the `device="cuda"` error and in

@@ -34,7 +34,8 @@ nothing is removed.
   `nvidia-auto`, `nvidia-triton`, `native`, then `native-stock`, stock faiss e-means on the GPU
   when emeans-rocm is the default engine). Each rung is checked once per process by a small
   cached probe fit; out-of-memory probe failures are not cached. Custom ladders follow the
-  `GpuRung` protocol and see an `EnvInfo`; `clear_probe_cache()` forgets the probes. `fit` and
+  `GpuRung` protocol and see an `EnvInfo` (under `device="auto"`, a rung whose `usable` raises is
+  skipped); `clear_probe_cache()` forgets the probes. `fit` and
   `dedup` select this way when no backend is given. `info["rung"]`, `info["selection_note"]`, and
   the fallback code `"no_gpu_backend"`.
 - GPU memory check: before a GPU run, emeans-rocm's `memory_estimate` is compared with

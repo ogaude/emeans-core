@@ -293,6 +293,15 @@ def test_types_apply_to_reference_vectors(grouping: str) -> None:
     for d in got.drops:
         if d.reference_id is not None:
             assert ref_types[ref_ids.index(d.reference_id)] == types[d.index]
+    as_arrays = dedup(
+        x,
+        threshold=0.75,
+        exact=True,
+        grouping=grouping,
+        types=np.asarray(types),
+        reference=ReferenceVectors(ref, ref_ids, types=np.asarray(ref_types)),
+    )
+    assert _drops(as_arrays) == _drops(got)  # numpy arrays of types work like lists
 
 
 def test_types_are_checked() -> None:
@@ -314,3 +323,16 @@ def test_real_types_on_the_gpu(grouping: str) -> None:
     cpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cpu")
     gpu = dedup(x, threshold=0.75, exact=True, grouping=grouping, types=types, device="cuda")
     assert _drops(gpu) == _drops(cpu)
+
+
+def test_the_duplicate_check_follows_gpu_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """torch reports a GPU that could not start: selection says no GPU, so the check stays on the CPU."""
+    from emeans_core import _backend, _select
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    broken = _select.EnvInfo(torch_importable=True, gpu_available=False, is_rocm=False, emeans_rocm=False)
+    monkeypatch.setattr(_select, "detect_environment", lambda: broken)
+    x = blobs(4, 30)
+    assert dedup(x, threshold=0.9, exact=True, gpu_threshold=0).info["check_device"] == "cpu"
+    with pytest.raises(RuntimeError, match="no GPU is visible"):
+        dedup(x, threshold=0.9, exact=True, device="cuda")
