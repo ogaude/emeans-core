@@ -1,0 +1,509 @@
+# emeans-core API reference
+
+Every public name of `emeans_core` (its `__all__`), with its signature, parameters, results and
+errors. The [README](README.md) explains how the duplicate check works, how backends and
+precision are chosen, and gives worked examples; this file is the reference.
+
+The public API is `emeans_core.__all__`, plus the `emeans_core.env` and `emeans_core.cache`
+modules. Modules whose name starts with an underscore are private. Versioning is semantic; while
+in 0.x a breaking change bumps the minor version, so integrations pin `emeans-core>=0.2,<0.3`.
+`tests/test_api_doc.py` checks that every public name is documented here, that each signature
+below matches the code, and that the run report lists every key.
+
+Contents:
+
+- [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
+  `ReferenceVectors`, `match_external`, `ExternalMatches`
+- [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `nearest_centroids`,
+  `make_assigner`, `Assigner`
+- [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
+  `EnvInfo`, `clear_probe_cache`, `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`
+- [Vectors and blocks](#vectors-and-blocks): `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`,
+  `BlockSimilarities`
+- [Utilities](#utilities): `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`,
+  `reset_backend_cache`, `__version__`, the `emeans_core.env` module
+
+Conventions: vectors are `(n, d)` array-likes, converted to float32. Similarities are FP32 cosine
+similarities of L2-normalised copies. "GPU" means any GPU torch sees, ROCm included
+(`device="cuda"` as in torch). Errors are `ValueError` for bad arguments and `RuntimeError` for a
+GPU that was required but is not usable.
+
+## Duplicate checks
+
+### `dedup`
+
+```python
+dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)
+```
+
+Near-duplicate rows of an `(n, d)` embedding matrix. Returns a [`DedupReport`](#dedupreport).
+
+Rows are visited in keep order. With the default `grouping="leader"`, a row drops when its
+similarity to an earlier *kept* row, or to a `reference` vector, is at least `threshold` (up to
+FP32 rounding: `threshold - 1e-6`), so every drop is a real pair and there are no chains.
+e-means splits the rows into clusters (blocking), and each row is compared within its own
+cluster and its `neighbor_clusters` nearest others. Inputs of at most `max_cluster_size` rows
+(with no `num_clusters`, `cluster_size` or `blocking`) are compared exactly, without clustering.
+See the README's "How the duplicate check works" for recall and cost.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `x` | | `(n, d)` array-like of embeddings; NaN or infinite values raise |
+| `threshold` | `0.92` | Cosine similarity at or above which two rows are duplicates, in `[-1, 1]` |
+| `keep` | `"first"` | `"first"`: keep order is the input order. `"longest"`: longest first (needs `lengths`), ties by index |
+| `lengths` | `None` | Text length of each row, for `keep="longest"` |
+| `num_clusters` | `None` | Blocking clusters (>= 1). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |
+| `max_cluster_size` | `4096` | Clusters larger than this are split again with e-means (up to 4 rounds); also the size up to which no clustering runs |
+| `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only) |
+| `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
+| `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
+| `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores always use normalised FP32 copies |
+| `device` | `"auto"` | Where clustering trains: `"cpu"`, `"cuda"` or `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) |
+| `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32; duplicate decisions are always FP32 |
+| `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
+| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
+| `seed` | `1234` | e-means seed |
+| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
+| `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
+| `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not results |
+| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether `device="cuda"` may run the check on the CPU when no GPU is usable |
+| `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
+| `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
+| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
+| `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes |
+| `ids` | `None` | One id per row; errors then name ids instead of row indexes |
+| `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
+| `cluster_size` | `None` | Target rows per blocking cluster: `num_clusters = round(n / cluster_size)`, at least 1 |
+| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped |
+| `grouping` | `"leader"` | `"leader"`: the rule above. `"components"`: every pair at or above `threshold` within the blocking joins one group, which keeps its earliest row (a reference row first); groups are transitive |
+| `types` | `None` | One type per row (compared as strings): rows are only compared with rows and references of the same type. Clustering still uses every row; with `reference`, the references need `types` too |
+
+`exact`, `blocking` and `num_clusters`/`cluster_size` are alternatives: give at most one of them.
+
+Where the check runs: after clustering, on the device clustering used. With `exact=True` or
+`blocking=` (no clustering), on the GPU with `device="cuda"`, a GPU `backend`, or `device="auto"`
+when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `gpu_threshold`.
+A GPU check that fails once started is redone on the CPU (same FP32 answer), reported in
+`info["check_fallback_reason"]`.
+
+Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `block_size` or
+`cluster_size` below 1; `num_clusters` below 1; negative `neighbor_clusters`; an unknown `keep`,
+`init`, `tie_break` or `grouping`; `gpu_memory_fraction` outside `(0, 1]`; `unused_threshold`
+outside `[0, 1)`; both `num_clusters` and `cluster_size`, or more than one of `exact`, `blocking`
+and a cluster count; a matrix that is not 2-D, or NaN or infinite values (naming rows or `ids`);
+`ids`, `lengths`, `types` or `external` of the wrong length; `types` without reference types;
+reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
+`device="cuda"` when no GPU is usable and `cpu_fallback` is not `True`, with the reason (for
+example a torch build for the other vendor, or a GPU torch reports but cannot start).
+
+An empty `x` returns an empty report.
+
+### `DedupReport`
+
+What a check keeps and drops (a dataclass).
+
+| Field | Meaning |
+|---|---|
+| `kept` | Indexes of the kept rows, in input order |
+| `drops` | [`DuplicateDrop`](#duplicatedrop) for each dropped row, by index |
+| `cluster_ids` | Each row's blocking cluster (all 0 when no clustering ran) |
+| `num_clusters` | Number of blocking clusters (1 when no clustering ran, 0 for an empty input) |
+| `backend` | Where clustering ran: `"cpu"`, `"gpu"`, or `"none"` (no clustering) |
+| `info` | The run report: the [clustering run report](#run-report) when clustering ran, plus the keys below |
+
+`info` keys of `dedup`:
+
+| Key | When | Value |
+|---|---|---|
+| `check_device` | always | `"cpu"` or `"gpu"`: where the duplicate check ran |
+| `grouping` | always | `"leader"` or `"components"` |
+| `neighbor_clusters` | always | Extra clusters searched per row |
+| `exact` | no clustering ran (`exact=True`, or a small input) | `True`; there is then no clustering report |
+| `resplits` | clustering ran, or `blocking=` | Re-splitting rounds (0 for a given blocking) |
+| `blocking` | `blocking=` | `"given"` |
+| `types` | `types=` | Number of distinct types |
+| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check failed, or `device="cuda"` with `cpu_fallback=True` found no usable GPU |
+
+### `DuplicateDrop`
+
+One dropped row (a frozen dataclass).
+
+| Field | Meaning |
+|---|---|
+| `index` | Index of the dropped row in `x` |
+| `score` | FP32 cosine similarity to the absorber. With `grouping="components"`: the row's highest similarity to any member of its group |
+| `kept_index` | Index of the kept row that absorbs it, or `None` for a reference match |
+| `reference_id` | Id of the reference vector that absorbs it, or `None` for an in-batch match |
+
+### `ReferenceVectors`
+
+```python
+ReferenceVectors(vectors, ids, types=None)
+```
+
+Vectors already indexed, to check new rows against (incremental ingestion). `vectors` is an
+`(m, d)` array-like from the same embedding model as the rows; `ids` has one id per vector,
+reported as the absorber; `types` (optional) is one type per vector, for `dedup(types=...)`.
+`matrix()` returns the vectors as a float32 matrix; it raises `ValueError` when the vector and
+id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` calls it).
+
+### `match_external`
+
+```python
+match_external(x, candidates, candidate_ids, threshold)
+```
+
+Compares each row with its own external candidates (typically the vectors a vector store
+returned for it), by FP32 cosine similarity. Row `i` matches when its best similarity to
+`candidates[i]` (an `(m_i, d)` matrix, possibly empty) is at least `threshold - 1e-6`; ties go to
+the earlier candidate. `x` holds raw finite rows (normalised here). Returns
+[`ExternalMatches`](#externalmatches), to pass to `dedup(external=...)`. Raises `ValueError` when
+the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count,
+when a candidate's dimension differs, or for NaN or infinite rows.
+
+### `ExternalMatches`
+
+Rows already matched outside the batch (a frozen dataclass): `matched` (`(n,)` booleans),
+`scores` (`(n,)` float32 similarity to the matched entry, 0 where unmatched) and `ids` (the
+matched entry's id per row, `None` where unmatched). `dedup` drops these rows first, with these
+scores and ids, and does not compare them with the batch.
+
+## Clustering
+
+### `fit`
+
+```python
+fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)
+```
+
+e-means on prepared data (float32; unit rows when `spherical`), labelling every row. Returns a
+[`FitOutput`](#fitoutput). Labels always come from an FP32 assignment, whatever `precision`
+training used.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `x` | | `(n, d)` float32 rows, already normalised when `spherical=True` (see `prepare`) |
+| `k` | | Clusters, in `[1, n]` |
+| `spherical` | | `True`: cosine geometry on unit rows; `False`: Euclidean k-means |
+| `seed` | `1234` | e-means seed |
+| `device` | `"auto"` | `"cpu"`, `"cuda"` or `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) |
+| `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"` (a BF16 cast centred on the first 100,000 rows). Falls back to FP32 with a warning on the CPU, and where the GPU path cannot run it (e.g. `"bf16-centered"` with `spherical=True` without emeans-rocm, or values beyond the fp16 range) |
+| `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
+| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
+| `gpu_threshold` | `1e6` | With `device="auto"`, a GPU only when `n * k` reaches it |
+| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
+| `cpu_fallback` | `None` | Whether a GPU problem may send the run to the CPU instead of raising: the GPU run raising, a memory refusal, or (`device="cuda"`) no usable GPU. `None`: `True` for `"auto"`, `False` for `"cuda"`. Under `"auto"`, a run without a usable GPU runs on the CPU whatever this is |
+| `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
+| `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
+| `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway. No check with `precision="bf16-centered"` |
+
+Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
+`unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
+`max_points_per_centroid` that is not a positive integer. `RuntimeError` for `device="cuda"`
+without a usable GPU when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
+allowed raises its own error.
+
+### `FitOutput`
+
+Result of one clustering run (a frozen dataclass).
+
+| Field | Meaning |
+|---|---|
+| `centroids` | FP32 centroids, `(k, d)` |
+| `labels` | int64 nearest-centroid id of each row, from an FP32 assignment, `(n,)` |
+| `backend` | `"cpu"` or `"gpu"`: where training ran |
+| `precision` | Precision training ran in (always `"fp32"` on the CPU) |
+| `info` | The [run report](#run-report) |
+| `scores` | float32 score of each row against its centroid, from the same assignment as `labels`: inner product when `spherical=True` (the cosine similarity for unit rows), otherwise squared Euclidean distance, `(n,)` |
+
+### Run report
+
+`FitOutput.info` has every key below on every run (`None` when a value does not apply).
+`DedupReport.info` adds [its own keys](#dedupreport). Values read from e-means that are missing or
+of an unexpected type in another engine version are `None` rather than an error.
+
+| Key | Value |
+|---|---|
+| `backend_detail` | `"cpu"`, or the GPU kernel family that ran: `"gpu-triton"`, `"gpu-pytorch"`, `"gpu-cute"` |
+| `device_name` | `"cpu"`, or the GPU name torch reports |
+| `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
+| `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
+| `init` | `"k-means++"` or `"sample"` |
+| `nepochs`, `batch_size`, `alpha0`, `n_splits`, `imbalance` | e-means' recipe and final statistics |
+| `recipe` | e-means' full recipe (a dict) |
+| `unused_threshold` | The revival threshold used |
+| `n_train` | Rows trained on (`n`, or the `max_points_per_centroid` subset) |
+| `train_ns`, `transfer_ns`, `assign_ns` | Training, host-to-GPU copy (GPU only) and labelling times, in nanoseconds |
+| `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
+| `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
+| `selection_note` | GPU runs: why a preferred rung or engine was passed over, else `None` |
+| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, with `precision="bf16-centered"`, or when no GPU was tried) |
+| `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
+| `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
+
+### `nearest_centroids`
+
+```python
+nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")
+```
+
+The `m` nearest centroids of every row, nearest first, as an int64 `(n, m')` array with `m'` =
+`m` clamped to `[1, len(centroids)]`. `metric="ip"`: largest inner product (cosine for unit
+rows); `"l2"`: smallest Euclidean distance. `device="cuda"` runs `"ip"` on the GPU; `"l2"`
+always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
+`precision="fp16"` (`device="cuda"` and `"ip"` only) scores in float16: much faster on large
+inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
+one; meant for blocking, where pairs are checked again in FP32. `x` may be any sequence of rows.
+Raises `ValueError` for an unknown `device`, `metric` or `precision`, or `"fp16"` without
+`device="cuda"` and `"ip"`; `RuntimeError` for `device="cuda"` (with `"ip"`) when no GPU is
+usable.
+
+### `make_assigner`
+
+```python
+make_assigner(centroids, *, spherical, backend=None)
+```
+
+A reusable nearest-centroid [`Assigner`](#assigner) for fixed `(k, d)` centroids: build it once
+per set of centroids and call it many times. `backend` is a [`Backend`](#backend) from
+`select_backend`; `None` or a CPU backend gives the CPU assigner. Raises `ValueError` for empty,
+non-2-D or non-finite centroids.
+
+### `Assigner`
+
+The protocol `make_assigner` returns. `assign(x)` returns `(scores, labels)` for each row:
+float32 scores (cosine similarity when spherical, for unit rows; otherwise squared L2 distance)
+and int64 centroid ids, from an FP32 assignment. When the host lets torch run FP32 products in
+reduced precision (TF32), the GPU assigner ranks candidates again exactly.
+
+## GPU selection
+
+The README's "GPU selection" section explains the ladder and what a probe covers.
+
+### `select_backend`
+
+```python
+select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)
+```
+
+The [`Backend`](#backend) for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)`,
+`dedup(backend=...)` or `make_assigner(backend=...)`. `device="cpu"` gives the CPU; `"auto"`
+considers a GPU only when `n * k >= gpu_threshold`; `"cuda"` always does. The GPU is chosen
+through the first usable rung of `rungs` (default: `default_rungs()`), each checked once per
+process by a small cached probe fit.
+
+With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
+running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing
+(out of memory is not cached). With `"cuda"`, no usable GPU or rung raises `RuntimeError`, and
+errors from a rung propagate. `warn=False` silences the selection warnings.
+
+### `Backend`
+
+The backend chosen for a run (a frozen dataclass).
+
+| Field | Meaning |
+|---|---|
+| `name` | `"cpu"`, or the GPU rung's name (e.g. `"rocm-triton"`, `"native"`) |
+| `device_name` | `"cpu"`, or the GPU name torch reports |
+| `assignment_backend` | The e-means `assignment_backend` the rung asks for; `None` for the CPU |
+| `engine` | GPU engine: `None` for the default (emeans-rocm when usable), `"faiss"` for stock faiss |
+| `fallback_code` | For a CPU choice although a GPU was considered: `"no_gpu"` or `"no_gpu_backend"` |
+| `fallback_reason` | Why the CPU was chosen, or (GPU choice) why a preferred rung or engine was passed over |
+
+`kind` (property): `"cpu"` or `"gpu"`.
+
+`supported_precisions(*, spherical=True, probe=False)`: the training precisions this backend can
+run, in the order fp32, bf16, fp16, bf16-centered. The CPU and native rungs: `("fp32",)`. With
+emeans-rocm, its `supported()` answers from device facts without running a kernel; with stock
+faiss, a static table (fp32 and fp16, bf16 when torch reports BF16 support, `"bf16-centered"` for
+`spherical=False` only). `probe=True` also trains a small probe per precision, in the mode asked
+about (cached per process), and keeps those that pass: the reliable answer, at the cost of GPU
+work on the first call.
+
+### `default_rungs`
+
+```python
+default_rungs()
+```
+
+The GPU ladder `select_backend` tries, in order: `rocm-triton` (emeans-rocm,
+`assignment_backend="auto"`), `nvidia-auto`, `nvidia-triton`, `native` (PyTorch kernels), all on
+the default engine, then `native-stock` (stock faiss e-means on the GPU), tried only when
+emeans-rocm is the default engine. Filter or reorder the tuple, or add your own
+[`GpuRung`](#gpurung) objects, and pass it to `select_backend(rungs=...)`.
+
+### `GpuRung`
+
+The protocol of a rung: `name` (short name for reports), `assignment_backend` (what it asks
+e-means for: `"auto"`, `"triton"`, `"native"`...) and `usable(env)`, which takes an
+[`EnvInfo`](#envinfo) and returns `None` when the rung can run, otherwise the reason it cannot.
+Optional: `engine` (`None` or `"faiss"`) and `applies(env)`, returning `False` to skip the rung
+silently. Under `device="auto"`, an `applies` or `usable` that raises counts as that rung
+failing.
+
+### `EnvInfo`
+
+What the environment offers, as `select_backend` and the rungs see it (a frozen dataclass):
+`torch_importable`, `gpu_available` (torch sees a GPU and could start it), `is_rocm`,
+`emeans_rocm` (emeans-rocm installed in the supported range), `device_name`, `torch_version`,
+`hip_version`, `cuda_version`, `arch` (of the current GPU) and `mismatch_reason` (why a GPU that
+seems present cannot be used: a torch build for the other vendor, a hidden device, a GPU that
+could not start..., or `None`).
+
+### `clear_probe_cache`
+
+```python
+clear_probe_cache()
+```
+
+Forgets every remembered probe outcome (for tests, or after a driver change).
+`reset_backend_cache()` does it too.
+
+### `fp32_matmul_reduced`
+
+```python
+fp32_matmul_reduced()
+```
+
+Whether torch may run FP32 GPU matrix products in reduced precision (TF32 and the like) in this
+process, as the host's settings stand. Reads torch's `fp32_precision` flags (torch >= 2.9),
+`get_float32_matmul_precision()`, `matmul.allow_tf32` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`
+(counted when `"1"`, as in torch). Does not import torch: when torch is not loaded, only the
+environment variable counts. emeans-core's own labels and duplicate decisions stay FP32 either
+way; this is for integrations running GPU products of their own.
+
+### `DEFAULT_GPU_THRESHOLD`
+
+`1e6`: the default `gpu_threshold` of `fit`, `dedup` and `select_backend`. With `device="auto"`,
+a GPU is used only when `n * k` reaches it (the measurements behind it are in the constant's
+docstring and BENCHMARKS.md).
+
+## Vectors and blocks
+
+### `prepare`
+
+```python
+prepare(x, normalize, *, normalize_dtype=np.float32, ids=None)
+```
+
+The matrix `fit` expects: with `normalize=True`, `l2_normalize(x, dtype=normalize_dtype)`;
+otherwise the input as float32, values unchanged (all-zero rows allowed). Does not check for NaN
+or infinite values.
+
+### `l2_normalize`
+
+```python
+l2_normalize(x, *, dtype=np.float32, ids=None)
+```
+
+Unit-norm float32 rows. Each row is divided by its largest absolute value, then by its norm, in
+row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
+result to float32 (emeans-haystack's steps, bit for bit). Raises `ValueError` for all-zero rows
+(naming rows, or `ids`) and for a `dtype` other than float32 or float64.
+
+### `as_matrix`
+
+```python
+as_matrix(vectors, *, ids=None)
+```
+
+Stacks a sequence of vectors into a float32 `(n, d)` matrix. Raises `ValueError` for mixed
+dimensions, empty or non-1-D vectors, and NaN or infinite values; `ids` (one per vector) makes
+errors name ids instead of indexes.
+
+### `clamp_k`
+
+```python
+clamp_k(k, n, *, what)
+```
+
+`k` clamped to `n`, with a one-time warning naming `what` when it was larger.
+
+### `BlockSimilarities`
+
+```python
+BlockSimilarities(x, threshold, *, device="cpu", verify=None)
+```
+
+Inner products of padded index blocks of `x` (cosine similarities when its rows have unit norm),
+on the CPU (numpy) or the GPU (torch), FP32 at and above `threshold - 0.02` even when the host
+enables TF32. `x` is copied to float32 and uploaded whole when small enough, otherwise per block.
+`verify` forces the reduced-precision recomputation on or off (`None`: reads
+`fp32_matmul_reduced`).
+
+- `similarities(rows, cols)`: for `(b, m)` and `(b, n)` int64 index blocks (`-1` pads),
+  `sims[b, r, c] = x[rows[b, r]] . x[cols[b, c]]`, a numpy array on the CPU or a torch tensor on
+  the GPU. Padding and self-pair cells are not recomputed: callers mask them.
+- `pairs(rows, cols)`: `(i, j, sim)` for the cells at or above `threshold`, padding and
+  self-pairs excluded (a pair appears in both orders when the blocks overlap).
+
+Raises `ValueError` for a `device` other than `"cpu"` or `"cuda"`, an `x` that is not 2-D, or
+malformed index blocks; `RuntimeError` for `device="cuda"` when no GPU is usable.
+
+## Utilities
+
+### `EmbeddingCache`
+
+```python
+EmbeddingCache(maxsize=10000, namespace="")
+```
+
+Thread-safe LRU cache of embeddings keyed by text, for one embedding model (also importable from
+`emeans_core.cache`). `namespace` is mixed into every key (for example the model name).
+`get_many(texts)` returns each text's cached vector or `None`; `put_many(texts, vectors)` stores
+vectors, evicting the least recently used beyond `maxsize`; `clear()` empties it and resets the
+`hits` and `misses` counters; `len(cache)` is the number of entries. In memory only.
+
+### `backend_info`
+
+```python
+backend_info(*, include_gpu=True)
+```
+
+Facts about the backends, without running anything: a dict with `cpu_engine`, `gpu_available`,
+`gpu_problem` (why a GPU that seems present cannot be used, or `None`), `gpu_device`,
+`gpu_engine`, `emeans_rocm_usable`, `emeans_rocm_supported` (the supported version range) and
+`gpu_threshold`. `include_gpu=True` imports torch when it is installed; with `False`,
+`gpu_available`, `gpu_problem` and `gpu_device` are `None`.
+
+### `collect_env`
+
+```python
+collect_env(alias=None, *, include_gpu=True, project=None, project_file=None, extra_packages=())
+```
+
+The sanitised platform manifest benchmark results carry (home directory, user and host name
+replaced). `alias` names the host (default: `EMEANS_HOST_ALIAS`, else `"unnamed"`);
+`include_gpu` queries torch for GPU facts; `project` (a distribution name such as
+`"emeans-langchain"`) records its version and source commit, found through `project_file` (a
+module at `<root>/src/<package>/`); `extra_packages` records further versions. Also
+`python -m emeans_core.env`.
+
+### `warn_once`
+
+```python
+warn_once(key, msg, *args)
+```
+
+Logs a warning on the `emeans_core` logger once per process for `key` (for integrations).
+
+### `reset_backend_cache`
+
+```python
+reset_backend_cache()
+```
+
+Forgets loaded engines, one-time log keys and remembered GPU probe outcomes (for tests).
+
+### `__version__`
+
+The installed emeans-core version, e.g. `"0.2.0"`.
+
+### `emeans_core.env`
+
+The manifest module, for integrations that offer their own manifest command:
+`main(argv=None, *, prog="python -m emeans_core.env", **project)` prints `collect_env(**project)`
+as JSON; `sanitize(value, pairs=None)` replaces home directory, user and host name in every string
+of `value`; `git_sha(dist, module_file)` is the source commit of a checkout of `dist` (an
+installed copy inside another repository does not count). `import emeans_core.env` to use them.
