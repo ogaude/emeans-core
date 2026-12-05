@@ -86,7 +86,7 @@ class Backend:
         kept = []
         for name in candidates:
             try:
-                result = _probe_precision(self.name, self.assignment_backend, name, self.engine)
+                result = _probe_precision(self.name, self.assignment_backend, name, self.engine, spherical)
             except Exception as error:
                 if not _is_out_of_memory(error):
                     raise
@@ -307,9 +307,11 @@ ProbeFn = Callable[[str, str, str], ProbeResult]
 
 PROBE_ROWS, PROBE_DIM, PROBE_K = 1024, 64, 16
 _TRANSIENT_MARKERS = ("out of memory", "busy")
-_probe_cache: dict[tuple[str, str, str], ProbeResult] = {}
+_ProbeKey = tuple[str, str | None, str, str, tuple[bool, ...]]
+"""(rung name, engine, assignment backend, precision, spherical modes)."""
+_probe_cache: dict[_ProbeKey, ProbeResult] = {}
 _probe_lock = threading.Lock()  # guards the two dicts only; never held while a probe runs
-_probe_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
+_probe_key_locks: dict[_ProbeKey, threading.Lock] = {}
 
 
 def _is_transient_failure(reason: str | None) -> bool:
@@ -323,8 +325,14 @@ def _is_out_of_memory(error: BaseException) -> bool:
     return isinstance(oom, type) and isinstance(error, oom)
 
 
-def _run_probe(assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
-    """Train a tiny model in both spherical modes (e-means takes mode-dependent code paths)."""
+BOTH_MODES = (True, False)
+
+
+def _run_probe(
+    assignment_backend: str, precision: str, engine: str | None = None, modes: tuple[bool, ...] = BOTH_MODES
+) -> ProbeResult:
+    """Train a tiny model in each spherical mode of ``modes`` (e-means takes mode-dependent code
+    paths); both by default, one when a caller asks about a single mode."""
     torch = _backend._torch()
     x = em = centroids = None
     failed = True
@@ -332,7 +340,7 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
         # Inside the try: a broken engine install is a probe failure, not a crash.
         module = _backend.gpu_engine(engine)
         label = ""
-        for spherical in (True, False):
+        for spherical in modes:
             generator = torch.Generator(device="cuda")
             generator.manual_seed(0)
             x = torch.randn(PROBE_ROWS, PROBE_DIM, device="cuda", generator=generator)
@@ -363,7 +371,7 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
             if tuple(centroids.shape) != (PROBE_K, PROBE_DIM) or not bool(torch.isfinite(centroids).all()):
                 mode = "spherical" if spherical else "non-spherical"
                 return ProbeResult(False, None, f"the {mode} probe produced non-finite or misshapen centroids")
-            if spherical:
+            if not label:
                 label = str((getattr(em, "recipe", None) or {}).get("assignment_backend", assignment_backend))
         failed = False
         return ProbeResult(True, label, None)
@@ -379,14 +387,21 @@ def _run_probe(assignment_backend: str, precision: str, engine: str | None = Non
             torch.cuda.empty_cache()
 
 
-def probe(rung_name: str, assignment_backend: str, precision: str, engine: str | None = None) -> ProbeResult:
-    """Run the probe once per process for each (rung, assignment backend, precision); remember it.
+def probe(
+    rung_name: str,
+    assignment_backend: str,
+    precision: str,
+    engine: str | None = None,
+    modes: tuple[bool, ...] = BOTH_MODES,
+) -> ProbeResult:
+    """Run the probe once per process for each (rung, engine, assignment backend, precision,
+    spherical modes); remember it.
 
     Probes of one key run one at a time; different keys don't wait for each other. A failure that
     mentions running out of memory or a busy device is not remembered, and torch's
     ``OutOfMemoryError`` propagates (never remembered).
     """
-    key = (rung_name, assignment_backend, precision)
+    key = (rung_name, engine, assignment_backend, precision, modes)
     with _probe_lock:
         cached = _probe_cache.get(key)
         if cached is not None:
@@ -397,7 +412,7 @@ def probe(rung_name: str, assignment_backend: str, precision: str, engine: str |
             cached = _probe_cache.get(key)
         if cached is not None:
             return cached
-        result = _run_probe(assignment_backend, precision, engine)
+        result = _run_probe(assignment_backend, precision, engine, modes)
         if result.ok or not _is_transient_failure(result.reason):
             with _probe_lock:
                 _probe_cache[key] = result
@@ -405,8 +420,12 @@ def probe(rung_name: str, assignment_backend: str, precision: str, engine: str |
     return result
 
 
-def _probe_precision(rung_name: str, assignment_backend: str, precision: str, engine: str | None) -> ProbeResult:
-    return probe(rung_name, assignment_backend, precision, engine)
+def _probe_precision(
+    rung_name: str, assignment_backend: str, precision: str, engine: str | None, spherical: bool
+) -> ProbeResult:
+    """Probe one precision in the one spherical mode the caller asked about (stock faiss refuses a
+    centred cast on spherical data, which says nothing about ``spherical=False``)."""
+    return probe(rung_name, assignment_backend, precision, engine, (spherical,))
 
 
 def clear_probe_cache() -> None:

@@ -67,13 +67,33 @@ def test_probe_keeps_only_the_precisions_that_train(monkeypatch: pytest.MonkeyPa
     _engine(monkeypatch, _RocmModule(dict.fromkeys(("float32", "bfloat16", "float16"), "triton")), rocm=True)
     tried: list[str] = []
 
-    def fake(name: str, assignment: str, precision: str, engine: str | None) -> _select.ProbeResult:
+    def fake(name: str, assignment: str, precision: str, engine: str | None, spherical: bool) -> _select.ProbeResult:
         tried.append(precision)
         return _select.ProbeResult(precision != "fp16", assignment, None)
 
     monkeypatch.setattr(_select, "_probe_precision", fake)
     assert TRITON.supported_precisions(probe=True) == ("fp32", "bf16", "bf16-centered")
     assert tried == ["fp32", "bf16", "fp16", "bf16-centered"]
+
+
+def test_probe_trains_only_the_spherical_mode_asked_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stock faiss refuses a centred cast on spherical data; that must not hide it for spherical=False."""
+    _engine(monkeypatch, object(), rocm=False)
+    monkeypatch.setattr(_select, "_bf16_device", lambda: True)
+    seen: list[tuple[str, tuple[bool, ...]]] = []
+
+    def run(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
+        seen.append((precision, modes))
+        refused = precision == "bf16-centered" and True in modes
+        return _select.ProbeResult(not refused, assignment, "centred cast refused" if refused else None)
+
+    monkeypatch.setattr(_select, "_run_probe", run)
+    _select.clear_probe_cache()
+    nvidia = Backend("nvidia-auto", "gpu", assignment_backend="auto")
+    assert nvidia.supported_precisions(spherical=False, probe=True) == ("fp32", "bf16", "fp16", "bf16-centered")
+    assert {modes for _, modes in seen} == {(False,)}
+    assert nvidia.supported_precisions(spherical=True, probe=True) == ("fp32", "bf16", "fp16")
+    _select.clear_probe_cache()
 
 
 def test_bf16_centered_on_the_cpu_runs_fp32_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:

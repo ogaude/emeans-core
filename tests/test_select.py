@@ -190,7 +190,7 @@ def counted_probe(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
         "busy": _select.ProbeResult(False, None, "RuntimeError: HIP out of memory"),
     }
 
-    def run(assignment: str, precision: str, engine: str | None = None) -> _select.ProbeResult:
+    def run(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
         calls.append((assignment, precision))
         return outcomes[assignment]
 
@@ -210,6 +210,16 @@ def test_probe_results_are_cached_except_transient_failures(counted_probe: list[
     assert counted_probe.count(("busy", "fp32")) == 3  # out of memory: probed again next time
     _select.probe("r1", "ok", "bf16")  # another precision is another key
     assert counted_probe.count(("ok", "bf16")) == 1
+    _select.probe("r1", "ok", "bf16", "faiss")  # so is another engine under the same rung name
+    _select.probe("r1", "ok", "bf16", None, (False,))  # and another set of spherical modes
+    assert counted_probe.count(("ok", "bf16")) == 3
+
+
+def test_resetting_the_backend_cache_forgets_probes(counted_probe: list[tuple[str, str]]) -> None:
+    _select.probe("r1", "ok", "fp32")
+    _backend.reset_backend_cache()
+    _select.probe("r1", "ok", "fp32")
+    assert counted_probe.count(("ok", "fp32")) == 2
 
 
 def test_concurrent_probes_of_one_key_run_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,7 +227,7 @@ def test_concurrent_probes_of_one_key_run_once(monkeypatch: pytest.MonkeyPatch) 
     release = threading.Event()
     calls: list[int] = []
 
-    def slow(assignment: str, precision: str, engine: str | None = None) -> _select.ProbeResult:
+    def slow(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
         calls.append(1)
         started.set()
         release.wait(5)

@@ -419,13 +419,14 @@ def _block(
         mean = unit.mean(axis=0, keepdims=True)
         info0: dict[str, Any] = {"exact": True}
         if s.exact:
-            info0["check_device"] = _check_device(s, float(n) * n)
+            _check_device(s, float(n) * n, info0)
         return np.zeros(n, dtype=np.int64), mean, mean, "none", info0
     if s.blocking is not None:
         given_labels, given_space = s.blocking
         norms = np.linalg.norm(given_space, axis=1, keepdims=True)
         unit_c = np.ascontiguousarray(given_space / np.where(norms > 0, norms, 1), dtype=np.float32)
-        info0 = {"blocking": "given", "resplits": 0, "check_device": _check_device(s, float(n) * len(given_space))}
+        info0 = {"blocking": "given", "resplits": 0}
+        _check_device(s, float(n) * len(given_space), info0)
         return given_labels.copy(), unit_c, given_space, "none", info0
     data = unit if s.normalize else raw
     if s.cluster_size is not None:
@@ -509,15 +510,26 @@ def _by_type(
     return absorber, score
 
 
-def _check_device(s: _Settings, work: float) -> str:
-    """Where the duplicate check runs when no clustering chose a device (exact or given blocking)."""
+def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
+    """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
+    device (exact or given blocking). A missing GPU with ``device="cuda"`` raises, as in ``fit``,
+    unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why)."""
     if s.backend is not None:
-        return "gpu" if s.backend.assignment_backend is not None else "cpu"
-    if s.device == "cuda":
-        return "gpu"
-    if s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_available():
-        return "gpu"
-    return "cpu"
+        info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
+    elif s.device == "cuda":
+        if _backend.gpu_available():
+            info["check_device"] = "gpu"
+            return
+        if not s.cpu_fallback:  # None means False with device="cuda", as in fit
+            msg = "device='cuda' was requested but no GPU is visible to torch (install a CUDA or ROCm build of torch)"
+            raise RuntimeError(msg)
+        _backend.warn_once("dedup-no-gpu", "device='cuda' but no GPU is visible; the duplicate check runs on the CPU")
+        info["check_device"] = "cpu"
+        info["check_fallback_reason"] = "no GPU visible to torch"
+    elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_available():
+        info["check_device"] = "gpu"
+    else:
+        info["check_device"] = "cpu"
 
 
 def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:

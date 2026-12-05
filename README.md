@@ -158,9 +158,16 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 ### Run report
 
 `FitOutput.info` has every key below on every run (`None` when a value does not apply), and
-`DedupReport.info` carries the report of its clustering run plus its own keys (`exact`,
-`resplits`, `neighbor_clusters`, and `check_fallback_reason` when the GPU duplicate check
-failed and the CPU redid it).
+`DedupReport.info` carries the report of its clustering run plus its own keys:
+
+- always: `check_device` (`"cpu"` or `"gpu"`, where the duplicate check ran), `grouping`
+  (`"leader"` or `"components"`) and `neighbor_clusters`;
+- `exact: True` when no clustering ran (`exact=True`, or an input small enough for one block);
+  that path has no clustering report, so none of the keys of the table below;
+- `resplits` when clustering ran or `blocking=` was given (0 for a given blocking);
+- `blocking: "given"` with `blocking=`, and `types` (the number of types) with `types=`;
+- `check_fallback_reason` when the CPU ran a check meant for the GPU (the GPU check failed, or
+  `device="cuda"` with `cpu_fallback=True` found no GPU).
 
 | Key | Value |
 |---|---|
@@ -177,7 +184,7 @@ failed and the CPU redid it).
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` and `emeans_rocm_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: why a preferred rung or engine was passed over (e.g. the Triton rung failed its probe), else `None` |
-| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, or when no GPU was tried) |
+| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, with `precision="bf16-centered"`, or when no GPU was tried) |
 | `fallback_code`, `fallback_reason` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no GPU visible to torch, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget) or `"gpu_error"` (the GPU run raised), with a sentence |
 
 Values read from e-means that are missing or of an unexpected type in another engine version are
@@ -200,7 +207,7 @@ private.
 | `select_backend(*, device="auto", n, k, gpu_threshold=1e6, rungs=None, warn=True)`, `Backend` | The backend for a run of `n` rows into `k` clusters, to pass to `fit(backend=...)` or `dedup(backend=...)`; `Backend.supported_precisions(*, spherical=True, probe=False)` lists the precisions it can train in (see [GPU selection](#gpu-selection)) |
 | `default_rungs()`, `GpuRung`, `EnvInfo`, `clear_probe_cache()` | The GPU ladder `select_backend` tries, the protocol of a rung, what a rung sees of the environment, and forgetting cached probe results |
 | `prepare(x, normalize, *, normalize_dtype=np.float32, ids=None)`, `l2_normalize(x, *, dtype=np.float32, ids=None)`, `as_matrix(vectors, *, ids=None)` | FP32 conversion (`as_matrix` rejects mixed dimensions and NaN/inf with clear errors; `prepare` does not check), row-chunked L2 normalisation (all-zero rows raise). `dtype=np.float64` computes the norm in float64 before the FP32 cast (emeans-haystack's steps, bit for bit); `ids` makes errors name document ids |
-| `BlockSimilarities(x, threshold, *, device="cpu", verify=None)` | Cosine similarities of padded `(b, m)` × `(b, n)` index blocks of `x` (`-1` pads), on the CPU or the GPU, FP32 at and above `threshold - 0.02` even under TF32: `similarities(rows, cols)` (a numpy array or a torch tensor) and `pairs(rows, cols)` (`(i, j, sim)` at or above `threshold`, padding and self-pairs excluded) |
+| `BlockSimilarities(x, threshold, *, device="cpu", verify=None)` | Inner products of padded `(b, m)` × `(b, n)` index blocks of `x` (`-1` pads; cosine similarities when the rows of `x` have unit norm), on the CPU or the GPU, FP32 at and above `threshold - 0.02` even under TF32: `similarities(rows, cols)` (a numpy array or a torch tensor) and `pairs(rows, cols)` (`(i, j, sim)` at or above `threshold`, padding and self-pairs excluded; a pair in both orders when the blocks overlap) |
 | `fp32_matmul_reduced()` | Whether torch may run FP32 GPU matrix products in reduced precision (TF32) in this process; does not import torch, and honours `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` |
 | `make_assigner(centroids, *, spherical, backend=None)`, `Assigner` | A reusable nearest-centroid assigner for fixed centroids: `assign(x)` returns float32 scores (cosine, or squared L2 when not spherical) and int64 labels, on the CPU or on the GPU of a `select_backend` result |
 | `nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp32")` | The `m` nearest centroids of each row (`device="cuda"`: `metric="ip"` on the GPU; `"l2"` always on the CPU). `precision="fp16"` (GPU, `"ip"`): float16 scores for blocking, where near-ties may come out in another order |
@@ -342,7 +349,8 @@ default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` a
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
 - **Import faiss before torch** if your application uses both: when torch was imported first, CPU
-  fits of 500 to 5,000 rows ran 1.11 to 2.82x slower in the BENCHMARKS.md backend table (torch and
+  fits of 500 to 5,000 rows ran 1.11 to 2.48x slower in all but one case (d=1024 at 5,000 rows,
+  0.92x) in the BENCHMARKS.md backend table (torch and
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with `device="cuda"`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
@@ -374,12 +382,12 @@ precision), its result cached. A probe failure that mentions running out of memo
 device is not cached. With `"auto"`, a probe running out of GPU memory counts as that rung
 failing. The probe covers neither every shape nor every mode, so a rung that passes it can still
 fail on real data; that goes through `cpu_fallback` like any GPU error. Without emeans-rocm, the
-first `"auto"` rungs pick what they do today, so results at default settings are those of 0.1.
+first `"auto"` rungs pick what 0.1 picked, so results at default settings are those of 0.1.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
 `rocm-triton` rung takes about 0.9 s on its own in a fresh process, but the first GPU fit pays only
-about 0.24 s more than with 0.1.1 (1.81 s against 1.58 s for 1,000 rows), because the probe also
+about 0.23 s more than with 0.1.1 (1.81 s against 1.58 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
 before, and the memory check takes about 90 µs. Other GPUs and engines were not measured.
 

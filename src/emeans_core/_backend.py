@@ -44,10 +44,10 @@ KMEANS_PP_MAX_WORK = 1e7
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in the
-two runs of the BENCHMARKS.md backend section, 50 to 200 rows took 7.2 to 13.8 ms single-threaded
-against 22.6 to 75.3 ms with OpenMP. Up to this limit, single-threaded fits were faster in the
-CPU-only run shown there and in the two earlier CPU-only runs kept in ``benchmarks/results``; in
-the GPU run, whose process had imported torch first, OpenMP was up to 11% faster from 2,000 rows."""
+two runs of the BENCHMARKS.md backend section, 50 to 200 rows took 7.2 to 14.1 ms single-threaded
+against 19.6 to 117.1 ms with OpenMP. Up to this limit, single-threaded fits were faster in the
+CPU-only run shown there and in the earlier CPU-only runs kept in ``benchmarks/results``; in the
+GPU run, whose process had imported torch first, OpenMP was faster only at 2,000 rows, by 5%."""
 
 SMALL_NEPOCHS = 20.0
 """Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""
@@ -55,13 +55,13 @@ SMALL_NEPOCHS = 20.0
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when ``n * k`` reaches this value. Measured on an RX
 9060 XT against a 10-core CPU (BENCHMARKS.md, backend section), warm process, CPU and GPU fits of
-the GPU run: the GPU's speed-up over the CPU was 0.31 to 0.51x at ``n * k = 1e3`` (the GPU slower),
-1.44 to 4.92x at 1.1e4, 7.09 to 7.85x at 1e6 and 22.99 to 27.96x at 1.1e7 to 3.2e7 (the largest
-measured), as in the table. That run's process had imported torch first, which slowed its CPU fits
-of 500 to 5,000 rows; in the CPU-only run shown in BENCHMARKS.md (started 2026-12-04 19:27 UTC),
-those fits were up to 2.82x faster, and at 1.1e4 (d=384) the CPU took 29.5 ms against the GPU's
-35.0 ms. The first GPU fit in a process takes about 1.6 s (torch import, HIP start-up);
-retrieval-sized inputs stay on the CPU."""
+the GPU run: the GPU's speed-up over the CPU was 0.29 to 0.48x at ``n * k = 1e3`` (the GPU slower),
+1.22 to 4.40x at 1.1e4, 7.19 to 7.46x at 1e6 and 16.62 to 24.89x at 1.1e7 to 3.2e7 (the largest
+measured), as in the table. That run's process had imported torch first, which slowed most of its
+CPU fits of 500 to 5,000 rows; in the CPU-only run shown in BENCHMARKS.md (started 2026-12-05
+13:33 UTC), those fits were up to 2.48x faster, and at 1.1e4 (d=384) the CPU took 31.3 ms against
+the GPU's 35.0 ms. The first GPU fit in a process takes about 1.8 s (torch import, HIP start-up,
+GPU selection); retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
 _deterministic_lock = threading.Lock()
@@ -247,10 +247,13 @@ def gpu_engine(engine: str | None = None) -> Any:
 
 
 def reset_backend_cache() -> None:
-    """Forget loaded engines and one-time log keys (for tests)."""
+    """Forget loaded engines, one-time log keys and remembered GPU probe outcomes (for tests)."""
     with _lock:
         _cache.clear()
         _logged.clear()
+    from emeans_core._select import clear_probe_cache  # lazy: _select imports this module
+
+    clear_probe_cache()
 
 
 @dataclass(frozen=True)
@@ -302,6 +305,7 @@ INFO_KEYS: tuple[str, ...] = (
 """Keys of ``FitOutput.info``, present on every run (``None`` when a value does not apply)."""
 
 FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gpu_error")
+"""Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 
 class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the user sees
@@ -316,8 +320,6 @@ class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the u
 def _gib(size: float) -> str:
     return f"{size / 2**30:.2f} GiB"
 
-
-"""Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 _BACKEND_DETAIL = {"native": "gpu-pytorch", "triton": "gpu-triton", "cute": "gpu-cute"}
 
@@ -533,7 +535,7 @@ def fit(
                 **options,
             )
         except _GpuMemoryRefused as refused:
-            warn_once("gpu-memory:" + refused.reason, "%s", refused.reason)
+            warn_once("gpu-memory", "%s", refused.reason)  # details of later refusals: info["fallback_reason"]
             fallback = ("gpu_memory", refused.reason)
             memory_estimate = refused.estimate
         except Exception as error:

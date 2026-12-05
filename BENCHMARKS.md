@@ -15,7 +15,7 @@ emeans-core 0.1.x. Between those and 0.2.0, figures moved by a few percent eithe
 quality columns (precision, recall, ARI, share of exact drops) are unchanged.
 
 The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory,
-up to about 13.6 GiB) were slow in the first pass while the machine was short of free memory
+over 13 GiB) were slow in the first pass while the machine was short of free memory
 (10.0 s against 8.2 s at d=1024, training time unchanged; timing 0.1.1 and 0.2.0 alternately gave
 the same times for both). They were repeated with more free memory (the d=1024 case at commit
 `d5523da`, same code) and the tables show those runs; the slow records stay in the file.
@@ -153,7 +153,7 @@ Same synthetic data, GPU, FP32. *Exact* compares every row with every earlier ke
 
 e-means fit alone (`_backend.fit`, fp32, spherical, `k = round(sqrt(n))`, default `init` and `nepochs`), warm process. This is what the `device="auto"` threshold (`n * k >= 1e6`) is chosen from. Up to `n * k = 1e7` the defaults seed with k-means++ and run 20 epochs, above it e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000.
 
-Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process that did not import torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had imported torch (for the platform manifest) before faiss. Torch and faiss each load their own OpenMP runtime. The CPU-only columns show the run started 2026-12-05 13:33 UTC. In this table, CPU fits of 500 to 5,000 rows were 0.91 to 2.48x slower in the GPU run, and from 10,000 rows on the two were within 20% either way. A separate check (not recorded here) reproduced the slowdown with `import torch` alone, and none with faiss imported before torch: an application that imports torch before its first fit is in the GPU run's situation. Each speed-up divides times from one run only.
+Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process that did not import torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had imported torch (for the platform manifest) before faiss. Torch and faiss each load their own OpenMP runtime. The CPU-only columns show the run started 2026-12-05 13:33 UTC. In this table, CPU fits of 500 to 5,000 rows took 0.91 to 2.48 times as long in the GPU run as in the CPU-only run (bounds rounded outward), and from 10,000 rows on the two were within 20% either way. A separate check (not recorded here) reproduced the slowdown with `import torch` alone, and none with faiss imported before torch: an application that imports torch before its first fit is in the GPU run's situation. Each speed-up divides times from one run only.
 
 - **dev-cpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: none used; CachyOS, kernel 7.3.6-3-cachyos, bare-metal-or-vm; Python 3.12.13; emeans-core 0.2.0, faiss-cpu 1.16.0, numpy 2.5.5; BLAS scipy-openblas; emeans-core git 4888d4c2e1
 - **dev-gpu**: Intel(R) Core(TM) Ultra 5 225 (10 cores / 10 threads, 30.6 GiB RAM, governor powersave); GPU: AMD Radeon RX 9060 XT (15.92 GiB, gfx1200, torch HIP 7.16.26385, system ROCm 10.2.0); CachyOS, kernel 7.3.6-3-cachyos, bare-metal-or-vm; Python 3.12.13; emeans-core 0.2.0, emeans-rocm 0.2.11, faiss-cpu 1.16.0, numpy 2.5.5, torch 2.14.0+rocm10.1.0; BLAS scipy-openblas; emeans-core git 4888d4c2e1

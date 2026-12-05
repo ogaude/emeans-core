@@ -84,6 +84,9 @@ def exact_top(
         # plus the error bound. If that could beat the m-th exact key, rank the row on the CPU.
         bound = MARGIN * rows.norm(dim=1) * c.norm(dim=1).max() * (1.0 if spherical else 2.0)
         mth = exact_key.gather(1, order[:, -1:]).squeeze(1)
+        if not spherical:
+            # exact_key is -|x - c|^2 = 2 x.c - |c|^2 - |x|^2: put it on the coarse key's scale.
+            mth = mth + (rows * rows).sum(dim=1)
         unsafe = (coarse_key[:, -1] + bound >= mth).nonzero(as_tuple=True)[0].cpu().numpy()
         if unsafe.size:
             s_cpu, i_cpu = _exact_cpu(rows_np[unsafe], centroids_np, m, spherical)

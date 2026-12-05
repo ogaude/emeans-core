@@ -79,6 +79,26 @@ def test_exact_top_falls_back_to_the_cpu_for_unsafe_rows(monkeypatch: pytest.Mon
     assert (ids[:, 0] == truth).all()
 
 
+def test_exact_top_euclidean_ranks_few_rows_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The safety test compares keys on one scale: with an exact coarse product, Euclidean ranking
+    sends only near-ties to the CPU (it used to send almost every row)."""
+    torch = pytest.importorskip("torch")
+    x, c = 3.0 * _unit(2000, 32, 6), _unit(40, 32, 7)
+    sent: list[int] = []
+    exact_cpu = _assign._exact_cpu
+
+    def counting(rows: np.ndarray, cents: np.ndarray, m: int, spherical: bool) -> tuple[np.ndarray, np.ndarray]:
+        sent.append(len(rows))
+        return exact_cpu(rows, cents, m, spherical)
+
+    monkeypatch.setattr(_assign, "_exact_cpu", counting)
+    _, ids = _assign.exact_top(
+        torch, torch.from_numpy(x), torch.from_numpy(c), 1, spherical=False, centroids_np=c, rows_np=x
+    )
+    assert (ids[:, 0] == _reference(x, c, False)).mean() > 0.999
+    assert sum(sent) < 0.1 * len(x)
+
+
 # ---------------------------------------------------------------- real GPU
 
 
