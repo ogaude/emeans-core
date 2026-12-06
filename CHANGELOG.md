@@ -7,7 +7,7 @@ the minor version.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-05
+## [0.2.0] - 2026-12-06
 
 Additions requested by the integrations (emeans-haystack, emeans-dify, emeans-lightrag). Results at
 default settings are those of 0.1.1 (the parity test against emeans-langchain 0.1.1 still passes);
@@ -54,7 +54,8 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
 - Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without
-  torch). Figures moved by a few percent either way, quality columns unchanged.
+  torch), and the GPU dedup runs again on the final code. Figures moved by a few percent either
+  way (GPU dedup end-to-end: -9% to +5%), quality columns unchanged.
 - Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
   and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
