@@ -90,3 +90,23 @@ def test_project_fields_for_an_integration(monkeypatch: pytest.MonkeyPatch) -> N
     assert "pytest" in manifest["packages"]
     with pytest.raises(ValueError, match="go together"):
         env.collect_env(include_gpu=False, project="pytest")
+
+
+def test_broken_faiss_is_not_reported_as_a_torch_failure() -> None:
+    code = """
+import importlib.abc, importlib.machinery, json, sys
+class Broken(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "faiss":
+            return importlib.machinery.ModuleSpec(name, self)
+    def create_module(self, spec):
+        raise OSError("libfaiss.so: cannot open shared object file")
+    def exec_module(self, module):
+        pass
+sys.meta_path.insert(0, Broken())
+from emeans_core import env
+print(json.dumps(env._gpu()))
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    gpu = json.loads(out.stdout.strip().splitlines()[-1])
+    assert not str(gpu.get("reason", "")).startswith("torch import failed")

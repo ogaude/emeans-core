@@ -189,3 +189,31 @@ def test_real_fp16_nearest_matches_fp32_away_from_ties(m: int) -> None:
     apart = sims[:500, m - 1] - sims[:500, m] > 1e-2
     assert apart.mean() > 0.2  # enough rows to compare
     assert np.array_equal(np.sort(from_list[apart], axis=1), np.sort(as_matrix[apart], axis=1))
+
+
+def test_fp16_scoring_bound() -> None:
+    top = float(np.finfo(np.float16).max)
+    assert _backend._fp16_safe(1.0, 1.0)
+    assert _backend._fp16_safe(200.0, 300.0)  # products up to 60,000
+    assert not _backend._fp16_safe(300.0, 300.0)  # an inner product may reach 90,000
+    assert not _backend._fp16_safe(top * 2, 1e-6)  # the rows themselves do not fit in float16
+    assert not _backend._fp16_safe(float("inf"), 1.0)
+    assert not _backend._fp16_safe(float("nan"), 1.0)
+    big = np.full((3, 4), 1e20, dtype=np.float32)  # squared norms overflow float32: inf, not an error
+    assert _backend._max_norm(big) == float("inf")
+    assert _backend._max_norm(np.empty((0, 4), dtype=np.float32)) == 0.0
+
+
+@pytest.mark.gpu
+def test_real_fp16_nearest_scores_large_norms_in_fp32(caplog: pytest.LogCaptureFixture) -> None:
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((1000, 64)).astype(np.float32) * 100  # norms about 800: float16 overflows
+    c = rng.standard_normal((16, 64)).astype(np.float32) * 100
+    _backend.reset_backend_cache()
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        half = nearest_centroids(x, c, 2, device="gpu", precision="fp16")
+    assert "exceed the fp16 range" in caplog.text
+    sims = np.sort(x @ c.T, axis=1)[:, ::-1]
+    apart = sims[:, 0] - sims[:, 1] > 1.0  # nearest centroid clearly apart at FP32 (TF32) resolution
+    assert apart.mean() > 0.9
+    assert np.array_equal(half[apart, 0], nearest_centroids(x, c, 2)[apart, 0])

@@ -213,7 +213,7 @@ def _torch() -> Any:
     with _lock:
         if "torch" not in _cache:
             if "torch" not in sys.modules:
-                with contextlib.suppress(ImportError):
+                with contextlib.suppress(Exception):  # a broken faiss surfaces where faiss is used
                     faiss_module()
             _cache["torch"] = importlib.import_module("torch")
         return _cache["torch"]
@@ -587,6 +587,7 @@ def fit(
         raise ValueError(msg)
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
     memory_estimate: int | None = None
+    attempt: dict[str, Any] = {}  # filled by _fit_gpu once it has an estimate
     if backend is None:
         from emeans_core._select import select_backend
 
@@ -643,6 +644,7 @@ def fit(
                 assignment_backend=backend.assignment_backend,
                 engine=backend.engine,
                 memory_budget=(float(gpu_memory_fraction), allow_cpu),
+                attempt=attempt,
                 **options,
             )
         except _GpuMemoryRefused as refused:
@@ -653,7 +655,11 @@ def fit(
             if not allow_cpu:
                 raise
             warn_once("gpu-fallback", "GPU e-means failed (%s); falling back to the CPU backend", error)
-            fallback = ("gpu_error", f"GPU e-means failed ({type(error).__name__}: {error}); used the CPU")
+            fallback = (
+                "gpu_error",
+                f"GPU e-means failed on rung {backend.name!r} ({type(error).__name__}: {error}); used the CPU",
+            )
+            memory_estimate = attempt.get("memory_estimate")
         else:
             out.info["init"] = init_label
             out.info["rung"] = backend.name
@@ -787,6 +793,7 @@ def _fit_gpu(
     assignment_backend: str | None = None,
     engine: str | None = None,
     memory_budget: tuple[float, bool] = (1.0, False),
+    attempt: dict[str, Any] | None = None,
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
     (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``, and
@@ -832,10 +839,13 @@ def _fit_gpu(
                 module, torch, em, n=n, k=k, precision=precision, budget=memory_budget, mpc=max_points_per_centroid
             )
         )
+        if attempt is not None:  # what the CPU fallback reports if training then fails
+            attempt["memory_estimate"] = estimate
         start = time.perf_counter_ns()
-        x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to("cuda")
-        if precision == "fp16":
-            x_gpu = x_gpu.half()
+        # fp16: converted on the host during the copy, so the GPU never holds a float32 copy as well
+        x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(
+            "cuda", torch.float16 if precision == "fp16" else torch.float32
+        )
         if init_centroids is not None:  # starting centroids stay FP32 whatever the data precision
             init_gpu = torch.from_numpy(np.ascontiguousarray(init_centroids, dtype=np.float32)).to("cuda")
         torch.cuda.synchronize()
@@ -916,12 +926,15 @@ def _memory_check(
         return None
     fraction, allow_cpu = budget
     try:
-        # The fp16 path briefly holds the float32 copy and the half copy, which the estimate does not count.
         estimate = int(estimate_fn(em, n, torch.float16 if precision == "fp16" else torch.float32, "cuda"))
         free = int(torch.cuda.mem_get_info()[0])
     except Exception as error:
         logger.debug("GPU memory estimate unavailable: %s", error)
         return None
+    # Memory torch's caching allocator holds for this process but does not use (left by an embedding
+    # model, say) is not free for the driver, but training can reuse it.
+    with contextlib.suppress(Exception):
+        free += max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
     limit = fraction * free
     if estimate <= limit:
         logger.debug("GPU memory estimate for training %s, free %s", _gib(estimate), _gib(free))
@@ -1064,12 +1077,33 @@ def _fp16_chunk_rows(d: int, k: int) -> int:
     return max(1024, int(1e9 // (2 * d + 2 * k)))
 
 
+_FP16_MAX = float(np.finfo(np.float16).max)
+
+
+def _max_norm(a: np.ndarray) -> float:
+    """Largest row norm of ``a`` (inf when it overflows float32, 0 when empty)."""
+    if not a.size:
+        return 0.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        return float(np.sqrt(np.einsum("ij,ij->i", a, a).max()))
+
+
+def _fp16_safe(rows_max_norm: float, centroids_max_norm: float) -> bool:
+    """Whether float16 scoring cannot overflow: every value, every inner product and every partial
+    sum of one is bounded by the norms (Cauchy-Schwarz), so both norms and their product must stay
+    within float16's largest finite value."""
+    return all(v <= _FP16_MAX for v in (rows_max_norm, centroids_max_norm, rows_max_norm * centroids_max_norm))
+
+
 def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int, *, check: bool = False) -> np.ndarray:
     """float16 inner products on the GPU (emeans-lightrag's blocking probe): repeated argmax for
     ``m <= 4``, faster than ``topk`` on ROCm, and ``topk`` above. A chunk holds about 1 GB on the GPU:
     its float16 rows and float16 scores. ``x`` may be any sequence of rows."""
     torch = _torch()
-    c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to("cuda", torch.float16)
+    c_np = np.ascontiguousarray(centroids, dtype=np.float32)
+    c = torch.from_numpy(c_np).to("cuda", torch.float16)
+    c_max_norm = _max_norm(c_np)
+    c32 = None  # FP32 centroids, for chunks beyond the float16 range
     out = np.empty((len(x), m), dtype=np.int64)
     step = _fp16_chunk_rows(c.shape[1], len(centroids))  # from the centroids: x may be a list of rows
     for begin in range(0, len(x), step):
@@ -1078,7 +1112,13 @@ def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int, *, che
         else:
             part = np.ascontiguousarray(x[begin : begin + step], dtype=np.float32)
         rows = torch.from_numpy(part)
-        scores = rows.to("cuda", torch.float16) @ c.T
+        if _fp16_safe(_max_norm(part), c_max_norm):
+            scores = rows.to("cuda", torch.float16) @ c.T
+        else:
+            warn_once("fp16-range-nearest", "rows or centroids exceed the fp16 range; scoring those rows in fp32")
+            if c32 is None:
+                c32 = torch.from_numpy(c_np).to("cuda")
+            scores = rows.to("cuda") @ c32.T
         if m <= 4:
             picked = torch.empty((scores.shape[0], m), dtype=torch.int64, device=scores.device)
             for j in range(m):

@@ -222,7 +222,7 @@ training used.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway. No check with stock faiss (no estimate), on a `max_points_per_centroid` subset, or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway. No check with stock faiss (no estimate), on a `max_points_per_centroid` subset, or with `precision="bf16-centered"` |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
@@ -281,7 +281,8 @@ rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"c
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. `x` may be any sequence of rows.
+one; meant for blocking, where pairs are checked again in FP32. Rows whose scores could exceed the
+float16 range (judged from the row and centroid norms) are scored in FP32, with one warning. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
 a GPU device and `"ip"`, empty centroids, NaN or infinite values in `x` or the centroids, or rows
 whose dimension differs from the centroids'; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is

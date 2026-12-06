@@ -81,7 +81,7 @@ def test_thread_safe_concurrent_fits() -> None:
 
 def test_cuda_without_gpu_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_backend, "gpu_available", lambda: False)
-    with pytest.raises(RuntimeError, match="no GPU"):
+    with pytest.raises(RuntimeError, match="no usable GPU"):
         _backend.fit(blobs(2, 3), 2, spherical=True, seed=0, device="gpu")
 
 

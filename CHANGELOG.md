@@ -39,8 +39,8 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `dedup` select this way when no backend is given. `info["rung"]`, `info["selection_note"]`, and
   the fallback code `"no_gpu_backend"`.
 - GPU memory check: before a GPU run, emeans-rocm's `memory_estimate` is compared with
-  `gpu_memory_fraction` (new `fit` and `dedup` argument, default 1.0) of the free GPU memory; over
-  budget, the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`),
+  `gpu_memory_fraction` (new `fit` and `dedup` argument, default 1.0) of the free GPU memory
+  (counting memory torch's allocator holds for the process but does not use); over budget, the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`),
   otherwise it trains on the GPU anyway. `info["memory_estimate_bytes"]`.
 - `Backend.supported_precisions(*, spherical=True, probe=False)`: the training precisions a
   backend can run. emeans-rocm answers through its `supported()` (no kernel launched); stock faiss
@@ -50,7 +50,8 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   (fitted on the first 100,000 rows), for unit vectors in a narrow cone (emeans-dify's GPU
   recipe). Spherical runs need emeans-rocm; stock faiss trains them in fp32 with a warning.
 - `nearest_centroids(precision="fp16")`: float16 scores on the GPU (`metric="ip"`), repeated
-  argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe).
+  argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe). Rows whose scores could
+  exceed the float16 range (from the row and centroid norms) are scored in FP32, with one warning.
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
 - Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without

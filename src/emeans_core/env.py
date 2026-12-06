@@ -111,9 +111,12 @@ def _gpu() -> dict[str, Any]:
     if importlib.util.find_spec("torch") is None:
         gpu["reason"] = "torch not installed"
         return gpu
+    if "torch" not in sys.modules and importlib.util.find_spec("faiss") is not None:
+        # before torch: torch first slows faiss CPU fits (two OpenMP runtimes); a broken faiss is not
+        # a torch problem, and is reported where faiss is used
+        with contextlib.suppress(Exception):
+            import faiss  # noqa: F401
     try:
-        if "torch" not in sys.modules and importlib.util.find_spec("faiss") is not None:
-            import faiss  # noqa: F401 - before torch: torch first slows faiss CPU fits (two OpenMP runtimes)
         import torch
     except Exception as error:  # broken install
         gpu["reason"] = f"torch import failed: {type(error).__name__}"

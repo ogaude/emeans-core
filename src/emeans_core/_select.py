@@ -355,9 +355,12 @@ def _is_transient_failure(reason: str | None) -> bool:
 
 
 def _is_out_of_memory(error: BaseException) -> bool:
-    """Whether ``error`` is torch's out-of-memory error, without importing torch."""
-    oom = getattr(sys.modules.get("torch"), "OutOfMemoryError", None)
-    return isinstance(oom, type) and isinstance(error, oom)
+    """Whether ``error`` is torch's out-of-memory error, without importing torch: ``torch.OutOfMemoryError``
+    (recent torch) or ``torch.cuda.OutOfMemoryError`` (older torch, where only that name exists)."""
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None)
+    candidates = (getattr(torch, "OutOfMemoryError", None), getattr(cuda, "OutOfMemoryError", None))
+    return any(isinstance(oom, type) and isinstance(error, oom) for oom in candidates)
 
 
 BOTH_MODES = (True, False)
@@ -587,7 +590,7 @@ def select_backend(
     if not env.gpu_available:
         detail = no_gpu_detail(env)
         if gpu:
-            msg = f"device={device!r} was requested but no GPU is visible to torch: {detail}"
+            msg = f"device={device!r} was requested but no usable GPU: {detail}"  # as no_gpu_message
             raise RuntimeError(msg)
         if warn and env.mismatch_reason is not None:
             _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
