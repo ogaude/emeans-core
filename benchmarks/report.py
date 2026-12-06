@@ -62,6 +62,13 @@ about 10.8 and 13.6 GiB) were slow in the first pass while the machine was short
 unchanged; timing 0.1.1 and 0.2.0 alternately gave the same times for both). They were repeated
 with more free memory (the d=1024 case at commit
 `d5523da`, same code) and the tables show those runs; the slow records stay in the file.
+
+The GPU dedup runs on synthetic vectors (precisions, neighbour clusters and the exact baseline)
+were run again on 2026-12-06 at emeans-core commit `aed1e99`, the 0.2.0 code with faiss imported
+before torch, and the tables show those runs. Drops, precision, recall, cluster counts and share
+of exact drops are unchanged from 2026-12-05; at 1,000,000 rows the fits themselves differ
+slightly (inertia within 0.004% of the FP32 CPU fit in both runs). End-to-end times moved by -4%
+to +12%. The CPU reference of those tables is the CPU-only run of 2026-12-05.
 """
 
 
