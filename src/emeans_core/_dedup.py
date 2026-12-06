@@ -59,9 +59,10 @@ class DuplicateDrop:
     """FP32 cosine similarity to the absorber; with ``grouping="components"``, the row's highest
     similarity to any member of its group (groups are transitive)."""
     kept_index: int | None = None
-    """Index of the kept input document that absorbs it, or ``None`` for a reference match."""
+    """Index of the kept input document that absorbs it, or ``None`` for a reference or external match."""
     reference_id: str | None = None
-    """Id of the reference entry that absorbs it, or ``None`` for an in-batch match."""
+    """Id of the reference entry (converted with ``str``) or of the external match (as given) that
+    absorbs it, or ``None`` for an in-batch match."""
 
 
 @dataclass
@@ -650,12 +651,11 @@ def _analyse(
 ) -> DedupReport:
     n = len(raw)
     unit = l2_normalize(raw, ids=s.ids)
-    if s.normalize:
-        raw = unit  # the raw copy is no longer needed: free it early on large batches
-    labels, centroids, space, backend, info = _block(s, unit, raw)
-    probes = _probes(s, unit, labels, centroids, backend)
+    # Everything that can reject the arguments runs before clustering, which may take minutes.
     order = _keep_order(s, lengths, n)
-    ref_x = ref_labels = None
+    ref_raw: np.ndarray | None = None
+    ref_x: np.ndarray | None = None
+    ref_labels: np.ndarray | None = None
     ref_ids: Sequence[str] = []
     if isinstance(s.reference, ReferenceVectors):
         ref_raw = s.reference.matrix()
@@ -664,11 +664,16 @@ def _analyse(
                 msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {unit.shape[1]}"
                 raise ValueError(msg)
             ref_x = l2_normalize(ref_raw, ids=list(s.reference.ids))
-            if s.normalize:
-                ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
-            else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
-                ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
-            ref_ids = list(s.reference.ids)
+    if s.normalize:
+        raw = unit  # the raw copy is no longer needed: free it early on large batches
+    labels, centroids, space, backend, info = _block(s, unit, raw)
+    probes = _probes(s, unit, labels, centroids, backend)
+    if ref_raw is not None and ref_x is not None and isinstance(s.reference, ReferenceVectors):
+        if s.normalize:
+            ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
+        else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
+            ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
+        ref_ids = list(s.reference.ids)
     drops: list[DuplicateDrop] = []
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)

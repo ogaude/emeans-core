@@ -110,3 +110,41 @@ def test_nonfinite_rows_finds_every_bad_row_and_only_those() -> None:
             fit(x[:65_536], 4, spherical=False)
     with pytest.raises(ValueError, match=r"\[0, 1\]"):  # offsets: rows counted across chunks
         nearest_centroids(x[65_535:65_540], x[1:3])
+
+
+def test_put_many_with_mismatched_counts_stores_nothing() -> None:
+    cache = EmbeddingCache(maxsize=2)
+    cache.put_many(["x"], [[0.0]])
+    with pytest.raises(ValueError, match="3 texts but 2 vectors"):
+        cache.put_many(["a", "b", "c"], [[1.0], [2.0]])
+    assert len(cache) == 1  # nothing stored, and never above maxsize
+    assert cache.get_many(["a"]) == [None]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"keep": "longest"},  # lengths forgotten
+        {"reference": "wrong-count"},
+        {"reference": "wrong-dimension"},
+        {"reference": "not-finite"},
+    ],
+    ids=["keep-longest", "ref-count", "ref-dimension", "ref-nan"],
+)
+def test_bad_arguments_are_rejected_before_clustering(monkeypatch: pytest.MonkeyPatch, kwargs: dict) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    def no_clustering(*args: object, **kw: object) -> None:
+        raise AssertionError("clustering ran before the arguments were checked")
+
+    monkeypatch.setattr(_dedup, "_block", no_clustering)
+    x = blobs(4, 50, dim=8)
+    refs = {
+        "wrong-count": ReferenceVectors(x[:3], ["a"]),
+        "wrong-dimension": ReferenceVectors(np.ones((1, 5), dtype=np.float32), ["a"]),
+        "not-finite": ReferenceVectors(np.full((1, 8), np.nan, dtype=np.float32), ["a"]),
+    }
+    if "reference" in kwargs:
+        kwargs = {"reference": refs[kwargs["reference"]]}
+    with pytest.raises(ValueError):
+        dedup(x, **kwargs)

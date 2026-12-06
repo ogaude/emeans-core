@@ -110,12 +110,14 @@ GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=Tr
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`. A
-given `backend` takes precedence over `device`: its kind decides where the check runs, and the
-small-input check of a GPU `device` is skipped.
+given `backend` takes precedence over `device`: with `exact=True` or `blocking=`, its kind
+decides where the check runs; clustering runs check where clustering ran; small inputs and a single
+small cluster stay on the CPU whatever the backend, and the small-input check of a GPU `device` is
+skipped.
 
 Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `block_size` or
 `cluster_size` below 1; `num_clusters` below 1; negative `neighbor_clusters`; an unknown `keep`,
-`device`, `precision`, `init`, `tie_break` or `grouping`; `keep="longest"` without `lengths` (raised after clustering has run);
+`device`, `precision`, `init`, `tie_break` or `grouping`; `keep="longest"` without `lengths`;
 `gpu_memory_fraction` outside `(0, 1]`; `unused_threshold` outside `[0, 1)`; both `num_clusters`
 and `cluster_size`, or more than one of `exact`, `blocking` and a cluster count; a `reference`
 that is not `ReferenceVectors`, or an `external` that is not `ExternalMatches`; a matrix that is not 2-D, NaN or infinite values, or all-zero
@@ -127,8 +129,9 @@ a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`.
 
-An empty `(0, d)` `x` returns an empty report, before `blocking`, `types`, `lengths`, `external`
-and `reference` are checked; a flat empty sequence such as `[]` is not 2-D and raises.
+An empty `(0, d)` `x` returns an empty report, before the contents of `blocking`, `types`,
+`lengths`, `external` and `reference` are checked (their types and the scalar arguments are
+checked first); a flat empty sequence such as `[]` is not 2-D and raises.
 
 ### `DedupReport`
 
@@ -288,8 +291,8 @@ rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"c
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. A chunk of rows (about 1 GB on the GPU, in
-practice usually the whole input) is scored in FP32 when its rows or the centroids could exceed the
+one; meant for blocking, where pairs are checked again in FP32. A chunk of rows (sized for about 1 GB on the GPU
+in float16, about 2 GB when scored in FP32) is scored in FP32 when its rows or the centroids could exceed the
 float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
 a GPU device and `"ip"`, empty or non-2-D centroids, NaN or infinite values in `x` or the centroids, or rows
@@ -305,7 +308,8 @@ make_assigner(centroids, *, spherical, backend=None)
 A reusable nearest-centroid [`Assigner`](#assigner) for fixed `(k, d)` centroids: build it once
 per set of centroids and call it many times. `backend` is a [`Backend`](#backend) from
 `select_backend`; `None` or a CPU backend gives the CPU assigner. Raises `ValueError` for empty,
-non-2-D or non-finite centroids; with a GPU backend and no working GPU, torch's error propagates.
+non-2-D or non-finite centroids; with a GPU backend and no working GPU, the import or torch error propagates unwrapped
+(`ModuleNotFoundError` without torch, for instance).
 
 ### `Assigner`
 
@@ -494,7 +498,7 @@ EmbeddingCache(maxsize=10000, namespace="")
 Thread-safe LRU cache of embeddings keyed by text, for one embedding model (also importable from
 `emeans_core.cache`). `namespace` is mixed into every key (for example the model name).
 `get_many(texts)` returns each text's cached vector or `None`; `put_many(texts, vectors)` stores
-vectors (one per text, else `ValueError`, after storing the pairs up to the shorter of the two), evicting the least recently used beyond `maxsize`;
+vectors (one per text, else `ValueError`, storing nothing), evicting the least recently used beyond `maxsize`;
 `clear()` empties it and resets the `hits` and `misses` counters; `len(cache)` is the number of
 entries. Vectors come back as new lists of floats (editing one does not change the cache). `maxsize` below 1 raises `ValueError`. In memory
 only.
