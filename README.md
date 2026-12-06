@@ -202,7 +202,8 @@ did; `fit` and `nearest_centroids` raise `ValueError` for NaN or infinite rows
 (`nearest_centroids` used to return label -1 for them); `match_external` raises `ValueError` for NaN or infinite candidate vectors (0.1.1 let a NaN
 candidate hide a real match); `dedup(external=...)` of the wrong type raises `ValueError` instead of
 `AttributeError`, and `nearest_centroids` rows of the wrong dimension raise `ValueError` instead of
-`AssertionError`; the first GPU fit of a process takes about
+`AssertionError`; errors about reference vectors start with `ReferenceVectors:` and name reference
+ids (a NaN reference row used to be reported as `... at document index(es) [0]`); the first GPU fit of a process takes about
 0.23 s longer (GPU selection's probe); a GPU whose first engine fails its probe now runs on the
 next rung of the GPU ladder instead of failing; and hosts that set
 `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the slower FP32 re-check of GPU labels and

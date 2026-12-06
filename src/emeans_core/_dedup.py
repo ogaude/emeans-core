@@ -38,7 +38,15 @@ class ReferenceVectors:
     types: Sequence[Any] | None = None
 
     def matrix(self) -> np.ndarray:
-        vectors = np.asarray(self.vectors, dtype=np.float32)
+        try:
+            vectors = np.asarray(self.vectors, dtype=np.float32)
+        except ValueError:  # ragged rows: as_matrix names the dimensions
+            try:
+                as_matrix(list(self.vectors), ids=list(self.ids))
+            except ValueError as error:
+                msg = f"ReferenceVectors: {error}"
+                raise ValueError(msg) from error
+            raise
         count = 0 if vectors.size == 0 else (len(vectors) if vectors.ndim == 2 else -1)
         if count != len(self.ids):
             msg = f"ReferenceVectors: {count if count >= 0 else 'malformed'} vectors but {len(self.ids)} ids"
@@ -645,7 +653,10 @@ def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
         if lengths is None:
             msg = 'keep="longest" needs the text lengths'
             raise ValueError(msg)
-        return np.lexsort((np.arange(n), -np.asarray(lengths)))
+        key = np.asarray(lengths)
+        if key.dtype.kind == "u":  # negating unsigned integers wraps: a length of 0 would sort first
+            key = key.astype(np.int64)
+        return np.lexsort((np.arange(n), -key))
     return np.arange(n)
 
 
@@ -656,9 +667,13 @@ def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np
     if not len(ref_raw):
         return None
     if ref_raw.shape[1] != d:
-        msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {d}"
+        msg = f"ReferenceVectors: reference vectors have dimension {ref_raw.shape[1]} but documents have {d}"
         raise ValueError(msg)
-    return ref_raw, l2_normalize(ref_raw, ids=list(reference.ids))
+    try:
+        return ref_raw, l2_normalize(ref_raw, ids=list(reference.ids))
+    except ValueError as error:
+        msg = f"ReferenceVectors: {error}"
+        raise ValueError(msg) from error
 
 
 def _analyse(
@@ -669,13 +684,14 @@ def _analyse(
 ) -> DedupReport:
     raw = rows.pop()  # the only reference: rebinding it below frees the converted copy
     n = len(raw)
-    unit = l2_normalize(raw, ids=s.ids)
     # Everything that can reject the arguments runs before clustering, which may take minutes. The
     # reference copies made to check them are dropped before it and rebuilt after it, so they do
-    # not add to clustering's memory.
+    # not add to clustering's memory; they are checked before the input is normalised, so they do
+    # not add to that step's memory either.
     order = _keep_order(s, lengths, n)
     if isinstance(s.reference, ReferenceVectors):
-        _reference_rows(s.reference, unit.shape[1])
+        _reference_rows(s.reference, raw.shape[1])
+    unit = l2_normalize(raw, ids=s.ids)
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)

@@ -53,8 +53,14 @@ class EmbeddingCache:
     def put_many(self, texts: Iterable[str], vectors: Iterable[Iterable[float]]) -> None:
         """Store vectors for texts, evicting the least recently used entries beyond ``maxsize``.
         Any iterables work. Raises ``ValueError`` (or the conversion's error), storing nothing,
-        when the counts differ or a vector is not a sequence of numbers."""
+        when the counts differ or a vector is not a sequence of numbers (a string is not)."""
+        if isinstance(texts, (str, bytes)):
+            msg = "put_many takes a sequence of texts, not a single string"
+            raise ValueError(msg)
         texts, vectors = list(texts), list(vectors)
+        if any(isinstance(vector, (str, bytes)) for vector in vectors):
+            msg = "put_many takes vectors of numbers, not strings"
+            raise ValueError(msg)
         if len(texts) != len(vectors):
             msg = f"put_many got {len(texts)} texts but {len(vectors)} vectors"
             raise ValueError(msg)
