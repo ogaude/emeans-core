@@ -194,12 +194,19 @@ Versioning: semantic versioning, and while in 0.x a breaking change bumps the mi
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions. 0.2 changes no result at
 default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
-`"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU now read
-`device='gpu' was requested but ...` (tests matching the old wording need updating); `dedup` on a
-small input with a GPU `device` but no usable GPU of that kind now raises, as larger inputs always
+`"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
+asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
+said `device='cuda' was requested but no GPU is visible to torch (install ...)`; tests matching
+the old wording need updating); `dedup` on a small input with a GPU `device` but no usable GPU of that kind now raises, as larger inputs always
 did; `fit` and `nearest_centroids` raise `ValueError` for NaN or infinite rows
-(`nearest_centroids` used to return label -1 for them); and the first GPU fit of a process takes
-about 0.23 s longer (GPU selection's probe).
+(`nearest_centroids` used to return label -1 for them); `match_external` raises `ValueError` for NaN or infinite candidate vectors (0.1.1 let a NaN
+candidate hide a real match); `dedup(external=...)` of the wrong type raises `ValueError` instead of
+`AttributeError`, and `nearest_centroids` rows of the wrong dimension raise `ValueError` instead of
+`AssertionError`; the first GPU fit of a process takes about
+0.23 s longer (GPU selection's probe); a GPU whose first engine fails its probe now runs on the
+next rung of the GPU ladder instead of failing; and hosts that set
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the slower FP32 re-check of GPU labels and
+candidates. The CHANGELOG lists the details.
 
 ## How the duplicate check works
 
@@ -317,9 +324,9 @@ about 0.23 s longer (GPU selection's probe).
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
-  scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, about 1 GB on the GPU and in practice usually the whole
-  input, is scored in FP32 when its rows or the centroids could exceed the float16 range, with one
-  warning per process). Labels come from an FP32 assignment and every duplicate
+  scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
+  when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
+  range, with one warning per process). Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
   `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and

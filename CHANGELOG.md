@@ -59,8 +59,9 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
 - Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without
   torch), and the GPU dedup runs again on the release code. Dedup end-to-end times moved by a few
-  percent either way (GPU: -9% to +6%), CPU-only backend fits by -6% to +15% (the larger changes
-  at 5,000 rows or fewer; small fits vary more from run to run); quality columns unchanged.
+  percent either way (GPU: -9% to +6%), CPU-only backend fits by -6% to +27% depending on the
+  earlier run compared with (changes beyond 6% only at 5,000 rows or fewer; 1,000 x 384 took 58 to
+  64 ms in the earlier runs, 74 ms in 0.2.0); quality columns unchanged.
 - Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
   and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
@@ -110,17 +111,19 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 ### Changed
 
 - Behaviour an integration may notice (details in the entries below and above): `device="cuda"`
-  on an AMD GPU warns once (Deprecated); error messages for a missing GPU now read
-  `device='gpu' was requested but ...`; `dedup` on a small input with a GPU `device` and no usable
-  GPU of that kind raises (Fixed); `fit` and `nearest_centroids` raise `ValueError` for NaN or
-  infinite rows (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
+  on an AMD GPU warns once (Deprecated); error messages for a missing GPU name the device asked
+  for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1 said
+  `device='cuda' was requested but no GPU is visible to torch (install ...)`); `dedup` on a small
+  input with a GPU `device` and no usable GPU of that kind raises (Fixed); `fit` and
+  `nearest_centroids` raise `ValueError` for NaN or infinite rows, `match_external` for NaN or
+  infinite candidates, `dedup(external=...)` of the wrong type instead of `AttributeError`, and
+  `nearest_centroids` for rows of the wrong dimension instead of `AssertionError` (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
   selection's probe); a GPU whose first engine fails its probe now runs on the next rung of the
   ladder instead of failing; and hosts that set `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the
   FP32 re-check of GPU labels and candidates, which is slower.
 - `precision="fp16"` GPU fits convert the rows to float16 on the host while copying them, so the
   GPU no longer holds a float32 copy as well (in the benchmark at 1,000,000 x 1024, peak GPU
   memory went from 5.83 to 3.97 GiB).
-
 - When emeans-core imports torch itself (a GPU run or check, `backend_info()`, `collect_env()`),
   it imports faiss first unless the application already imported torch. With torch first, faiss
   CPU fits ran slower (each loads its own OpenMP runtime); on the benchmark machine, CPU fits of
@@ -141,7 +144,7 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `BlockSimilarities`. `"cuda"` keeps torch's meaning in 0.2 (any GPU, since torch's ROCm builds
   call an AMD GPU `"cuda"`), with one `FutureWarning` per process on an AMD GPU; from 0.3 it will
   mean an NVIDIA GPU only. Integrations passing `"cuda"` should move to `"gpu"`. Error messages
-  now name the device asked for (`device='gpu' was requested but ...`). The warning is attributed
+  now name the device asked for (`device='gpu' was requested but ...`, with the device given). The warning is attributed
   to the caller's code; under `-W error` every such call raises.
 
 ### Fixed
@@ -162,6 +165,16 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
 - `dedup(external=...)` of the wrong type raises `ValueError` instead of `AttributeError`.
 - `EmbeddingCache.get_many` returns copies: editing a returned vector changed the cache.
+- `EmbeddingCache.put_many` with different numbers of texts and vectors, or a value that is not a
+  number, raised after storing the first pairs and skipped the eviction, leaving the cache above
+  `maxsize`; it now raises before storing anything. It takes any iterables.
+- `dedup` checks `keep="longest"` without `lengths`, and reference vectors (count, dimension,
+  NaN, infinite or all-zero rows), before clustering: these errors came only after a clustering
+  run that could take minutes on a large input. The reference copies made for the check are
+  dropped before clustering, so it needs no more memory. Errors about reference rows start with
+  `ReferenceVectors:` and name their ids.
+- `dedup` on rows that are not float32 (float64, lists) no longer keeps a second float32 copy of
+  them while clustering runs (with `normalize=True`).
 
 ## [0.1.1] - 2026-12-05
 

@@ -110,3 +110,56 @@ def test_nonfinite_rows_finds_every_bad_row_and_only_those() -> None:
             fit(x[:65_536], 4, spherical=False)
     with pytest.raises(ValueError, match=r"\[0, 1\]"):  # offsets: rows counted across chunks
         nearest_centroids(x[65_535:65_540], x[1:3])
+
+
+def test_put_many_with_mismatched_counts_stores_nothing() -> None:
+    cache = EmbeddingCache(maxsize=2)
+    cache.put_many(["x"], [[0.0]])
+    with pytest.raises(ValueError, match="3 texts but 2 vectors"):
+        cache.put_many(["a", "b", "c"], [[1.0], [2.0]])
+    with pytest.raises(ValueError):  # a value that is not a number, after two good pairs
+        cache.put_many(["a", "b", "c"], [[1.0], [2.0], ["bad"]])
+    assert len(cache) == 1  # nothing stored, and never above maxsize
+    assert cache.get_many(["a"]) == [None]
+
+
+def test_put_many_takes_any_iterables() -> None:
+    cache = EmbeddingCache()
+    cache.put_many((t for t in ["a", "b"]), map(list, [[1.0], [2.0]]))
+    assert cache.get_many(["a", "b"]) == [[1.0], [2.0]]
+
+
+_BAD = {
+    "keep-longest": ({"keep": "longest"}, "needs the text lengths"),
+    "ref-count": ("count", "3 vectors but 1 ids"),
+    "ref-dimension": ("dimension", "dimension 5 but documents have 8"),
+    "ref-nan": ("nan", "ReferenceVectors: embeddings contain NaN or infinite values at .*ref-1"),
+    "ref-inf": ("inf", "ReferenceVectors: embeddings contain NaN or infinite values at .*ref-1"),
+    "ref-zero": ("zero", "ref-1"),
+}
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("case", list(_BAD))
+def test_bad_arguments_are_rejected_before_clustering(
+    monkeypatch: pytest.MonkeyPatch, case: str, normalize: bool
+) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    def no_clustering(*args: object, **kw: object) -> None:
+        raise AssertionError("clustering ran before the arguments were checked")
+
+    monkeypatch.setattr(_dedup, "_block", no_clustering)
+    x = blobs(4, 50, dim=8)
+    refs = {
+        "count": ReferenceVectors(x[:3], ["a"]),
+        "dimension": ReferenceVectors(np.ones((1, 5), dtype=np.float32), ["a"]),
+        "nan": ReferenceVectors(np.full((1, 8), np.nan, dtype=np.float32), ["ref-1"]),
+        "inf": ReferenceVectors(np.full((1, 8), np.inf, dtype=np.float32), ["ref-1"]),
+        "zero": ReferenceVectors(np.zeros((1, 8), dtype=np.float32), ["ref-1"]),
+    }
+    kwargs, message = _BAD[case]
+    if isinstance(kwargs, str):
+        kwargs = {"reference": refs[kwargs]}
+    with pytest.raises(ValueError, match=message):
+        dedup(x, normalize=normalize, **kwargs)

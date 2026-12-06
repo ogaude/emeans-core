@@ -73,10 +73,11 @@ class Backend:
         ``native-stock``): ``("fp32",)``, the FP32 fallback by contract. With emeans-rocm as the
         engine, its ``supported()`` answers from device facts and installed software, without running
         a kernel. With stock faiss, which has no such function, the answer is a static table (fp32
-        and fp16, bf16 when torch reports BF16 support, ``"bf16-centered"`` for ``spherical=False``
-        only): the weaker answer. ``probe=True`` also runs a small training probe per precision
-        (cached per process, like the rung probes) and keeps those that pass: the reliable answer,
-        at the cost of GPU work on the first call. Pick a precision from the result and pass it to
+        and fp16, bf16 when torch reports BF16 support, ``"bf16-centered"`` with BF16
+        support and ``spherical=False`` only): the weaker answer. ``probe=True`` also runs a small
+        training probe per precision (cached per process, like the rung probes) and keeps those
+        that pass: the reliable answer, at the cost of GPU work on the first call. Pick a precision
+        from the result and pass it to
         ``fit(precision=...)``; ``info`` and ``FitOutput.precision`` report what ran.
         """
         if self.assignment_backend is None or self.assignment_backend == "native":

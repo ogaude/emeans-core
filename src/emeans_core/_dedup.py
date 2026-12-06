@@ -43,7 +43,11 @@ class ReferenceVectors:
         if count != len(self.ids):
             msg = f"ReferenceVectors: {count if count >= 0 else 'malformed'} vectors but {len(self.ids)} ids"
             raise ValueError(msg)
-        x = as_matrix(list(vectors)) if count else np.zeros((0, 0), dtype=np.float32)
+        try:
+            x = as_matrix(list(vectors), ids=list(self.ids)) if count else np.zeros((0, 0), dtype=np.float32)
+        except ValueError as error:
+            msg = f"ReferenceVectors: {error}"
+            raise ValueError(msg) from error
         if len(x) != len(self.ids):
             msg = f"ReferenceVectors: {len(x)} vectors but {len(self.ids)} ids"
             raise ValueError(msg)
@@ -59,9 +63,10 @@ class DuplicateDrop:
     """FP32 cosine similarity to the absorber; with ``grouping="components"``, the row's highest
     similarity to any member of its group (groups are transitive)."""
     kept_index: int | None = None
-    """Index of the kept input document that absorbs it, or ``None`` for a reference match."""
+    """Index of the kept input document that absorbs it, or ``None`` for a reference or external match."""
     reference_id: str | None = None
-    """Id of the reference entry that absorbs it, or ``None`` for an in-batch match."""
+    """Id of the reference entry (converted with ``str``) or of the external match (as given) that
+    absorbs it, or ``None`` for an in-batch match."""
 
 
 @dataclass
@@ -400,7 +405,9 @@ def dedup(
         grouping=grouping,
         types=types,
     )
-    return _analyse(settings, None if lengths is None else np.asarray(lengths), raw, store_match)
+    rows = [raw]  # handed over so that _analyse holds the only reference to the converted copy
+    del raw
+    return _analyse(settings, None if lengths is None else np.asarray(lengths), rows, store_match)
 
 
 # ---------------------------------------------------------------------------- blocking
@@ -642,33 +649,47 @@ def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
     return np.arange(n)
 
 
+def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """The reference rows and their normalised copy (``None`` when there are none), after checking
+    their count, dimension, values and norms."""
+    ref_raw = reference.matrix()
+    if not len(ref_raw):
+        return None
+    if ref_raw.shape[1] != d:
+        msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {d}"
+        raise ValueError(msg)
+    return ref_raw, l2_normalize(ref_raw, ids=list(reference.ids))
+
+
 def _analyse(
     s: _Settings,
     lengths: np.ndarray | None,
-    raw: np.ndarray,
+    rows: list[np.ndarray],
     store_match: tuple[np.ndarray, np.ndarray, list[str | None]] | None,
 ) -> DedupReport:
+    raw = rows.pop()  # the only reference: rebinding it below frees the converted copy
     n = len(raw)
     unit = l2_normalize(raw, ids=s.ids)
+    # Everything that can reject the arguments runs before clustering, which may take minutes. The
+    # reference copies made to check them are dropped before it and rebuilt after it, so they do
+    # not add to clustering's memory.
+    order = _keep_order(s, lengths, n)
+    if isinstance(s.reference, ReferenceVectors):
+        _reference_rows(s.reference, unit.shape[1])
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
     probes = _probes(s, unit, labels, centroids, backend)
-    order = _keep_order(s, lengths, n)
     ref_x = ref_labels = None
     ref_ids: Sequence[str] = []
-    if isinstance(s.reference, ReferenceVectors):
-        ref_raw = s.reference.matrix()
-        if len(ref_raw):
-            if ref_raw.shape[1] != unit.shape[1]:
-                msg = f"reference vectors have dimension {ref_raw.shape[1]} but documents have {unit.shape[1]}"
-                raise ValueError(msg)
-            ref_x = l2_normalize(ref_raw, ids=list(s.reference.ids))
-            if s.normalize:
-                ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
-            else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
-                ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
-            ref_ids = list(s.reference.ids)
+    found = _reference_rows(s.reference, unit.shape[1]) if isinstance(s.reference, ReferenceVectors) else None
+    if found is not None and isinstance(s.reference, ReferenceVectors):
+        ref_raw, ref_x = found
+        if s.normalize:
+            ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
+        else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
+            ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
+        ref_ids = list(s.reference.ids)
     drops: list[DuplicateDrop] = []
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)
