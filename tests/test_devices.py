@@ -79,7 +79,7 @@ def test_cuda_on_nvidia_does_not_warn(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("device", ["gpu", "cuda", "rocm"], ids=["any", "cuda", "rocm"])  # an id "gpu" marks it gpu
 def test_every_gpu_name_raises_without_a_gpu(monkeypatch: pytest.MonkeyPatch, device: str) -> None:
     _env(monkeypatch, _select.EnvInfo(torch_importable=False, gpu_available=False, is_rocm=False, emeans_rocm=False))
-    with pytest.raises(RuntimeError, match=f"device='{device}' was requested but no GPU is visible"):
+    with pytest.raises(RuntimeError, match=f"device='{device}' was requested but no usable GPU"):
         select_backend(device=device, n=10, k=2, rungs=RUNGS)
 
 

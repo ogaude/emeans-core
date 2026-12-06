@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -382,3 +383,20 @@ def test_any_gpu_start_up_failure_means_no_usable_gpu(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(_select, "detect_environment", explode)
     assert _backend.gpu_usable() is False  # never raises
+
+
+def test_out_of_memory_is_recognised_under_both_torch_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NewOom(RuntimeError):
+        pass
+
+    class OldOom(RuntimeError):
+        pass
+
+    new_torch = type("torch", (), {"OutOfMemoryError": NewOom, "cuda": type("cuda", (), {})()})()
+    old_torch = type("torch", (), {"cuda": type("cuda", (), {"OutOfMemoryError": OldOom})()})()
+    monkeypatch.setitem(sys.modules, "torch", new_torch)
+    assert _select._is_out_of_memory(NewOom("out of memory"))
+    assert not _select._is_out_of_memory(RuntimeError("out of memory"))
+    monkeypatch.setitem(sys.modules, "torch", old_torch)  # older torch: only torch.cuda.OutOfMemoryError
+    assert _select._is_out_of_memory(OldOom("out of memory"))
+    assert not _select._is_out_of_memory(NewOom("out of memory"))

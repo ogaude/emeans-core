@@ -306,14 +306,15 @@ return label -1 for them).
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
   why.
 - Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
-  memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory,
-  the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
+  memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory
+  (memory torch's allocator holds for the process but does not use counts as free), the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
   warning), and otherwise trains on the GPU anyway (logged at info level). The estimate is
   reported in `info["memory_estimate_bytes"]`. There is no check with stock faiss (no estimate),
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
-  scores in float16 on the GPU and is not ranked again (meant for blocking). Labels come from an FP32 assignment and every duplicate
+  scores in float16 on the GPU and is not ranked again (meant for blocking; rows whose scores could
+  exceed the float16 range are scored in FP32, with one warning). Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
   `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and

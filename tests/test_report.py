@@ -70,6 +70,19 @@ def test_auto_fallback_is_reported(monkeypatch: pytest.MonkeyPatch, caplog: pyte
 
 
 @pytest.mark.usefixtures("fake_gpu")
+def test_gpu_error_fallback_keeps_the_estimate_and_names_the_rung(monkeypatch: pytest.MonkeyPatch) -> None:
+    def estimate_then_fail(*args: object, **kwargs: Any) -> None:
+        kwargs["attempt"]["memory_estimate"] = 1234
+        raise RuntimeError("HIP error: invalid device function")
+
+    monkeypatch.setattr(_backend, "_fit_gpu", estimate_then_fail)
+    out = fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0)
+    assert out.info["fallback_code"] == "gpu_error"
+    assert out.info["memory_estimate_bytes"] == 1234  # the GPU was tried: its estimate is kept
+    assert "failed on rung" in out.info["fallback_reason"]
+
+
+@pytest.mark.usefixtures("fake_gpu")
 def test_cpu_fallback_false_raises_in_auto(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
     with pytest.raises(RuntimeError, match="HIP error"):
@@ -95,7 +108,7 @@ def test_missing_gpu_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     assert below.info["fallback_code"] is None
     cuda = fit(x, 2, spherical=True, device="gpu", cpu_fallback=True)
     assert cuda.info["fallback_code"] == "no_gpu"
-    with pytest.raises(RuntimeError, match="no GPU is visible"):
+    with pytest.raises(RuntimeError, match="no usable GPU"):
         fit(x, 2, spherical=True, device="gpu")
 
 
@@ -224,9 +237,19 @@ class _EstimatingEngine:
         return self.estimate
 
 
-def _memory_check(estimate: int, free: int, fraction: float, allow_cpu: bool, mpc: int | None = None) -> int | None:
+def _memory_check(
+    estimate: int, free: int, fraction: float, allow_cpu: bool, mpc: int | None = None, cached: int = 0
+) -> int | None:
     torch = type("torch", (), {"float16": "f16", "float32": "f32"})()
-    torch.cuda = type("cuda", (), {"mem_get_info": staticmethod(lambda: (free, 2 * free))})()
+    torch.cuda = type(
+        "cuda",
+        (),
+        {
+            "mem_get_info": staticmethod(lambda: (free, 2 * free)),
+            "memory_reserved": staticmethod(lambda: 100 + cached),
+            "memory_allocated": staticmethod(lambda: 100),
+        },
+    )()
     engine = _EstimatingEngine(estimate)
     return _backend._memory_check(
         engine, torch, object(), n=1000, k=10, precision="fp32", budget=(fraction, allow_cpu), mpc=mpc
@@ -246,6 +269,14 @@ def test_memory_check_over_budget_refuses_only_when_the_cpu_is_allowed(caplog: p
     with caplog.at_level(logging.INFO, logger="emeans_core"):
         assert _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=False) == 600
     assert "training on the GPU anyway" in caplog.text
+
+
+def test_memory_check_counts_memory_torch_holds_unused() -> None:
+    # Memory torch's allocator reserved but no longer uses (an embedding model ran before) is
+    # reusable by training although the driver does not report it free.
+    assert _memory_check(estimate=600, free=500, fraction=1.0, allow_cpu=True, cached=200) == 600
+    with pytest.raises(_backend._GpuMemoryRefused):
+        _memory_check(estimate=600, free=500, fraction=1.0, allow_cpu=True, cached=0)
 
 
 def test_memory_check_is_skipped_without_an_estimate_or_on_a_subset() -> None:
