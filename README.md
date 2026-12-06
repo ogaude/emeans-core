@@ -30,7 +30,7 @@ k-means. A GPU is optional, and needs a GPU build of torch that you install firs
 ```bash
 # AMD GPU (ROCm): install a ROCm build of torch, then the emeans-rocm port.
 # Example for an RX 9060-series card (gfx1200) on ROCm 10.1; see the emeans-rocm README for other targets.
-pip install --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1200]==2.14.0+rocm10.1.0"
+pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1200]==2.14.0+rocm10.1.0"
 pip install "emeans-core[rocm]"
 
 # NVIDIA GPU: install a CUDA build of torch; emeans-core then uses the stock faiss e-means GPU code.
@@ -40,7 +40,7 @@ Python 3.11 to 3.14. `[rocm]` adds `emeans-rocm` (`>=0.2.5,<0.3`, the range emea
 as its GPU engine; AMD kernels through Triton) and does not install torch. There is no
 extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a CUDA
 build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
-emeans-rocm are detected when the backend first runs; `import emeans_core` imports neither, nor
+emeans-rocm are detected the first time a run considers a GPU; `import emeans_core` imports neither, nor
 faiss.
 
 **Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream
@@ -192,12 +192,14 @@ with the code). In short:
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions. 0.2 changes no result at
-default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Three
-things an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`;
-move to `"gpu"`, or test suites run with `-W error` fail); `dedup` on a small input with a GPU
-`device` but no usable GPU of that kind now raises, as larger inputs always did; and `fit` and
-`nearest_centroids` raise `ValueError` for NaN or infinite rows (`nearest_centroids` used to
-return label -1 for them).
+default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
+an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
+`"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU now read
+`device='gpu' was requested but ...` (tests matching the old wording need updating); `dedup` on a
+small input with a GPU `device` but no usable GPU of that kind now raises, as larger inputs always
+did; `fit` and `nearest_centroids` raise `ValueError` for NaN or infinite rows
+(`nearest_centroids` used to return label -1 for them); and the first GPU fit of a process takes
+about 0.23 s longer (GPU selection's probe).
 
 ## How the duplicate check works
 
@@ -214,7 +216,8 @@ return label -1 for them).
   missed duplicate that is kept can then absorb rows that the exact rule would have kept.
   The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
   in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
-  Three alternatives to that default: `exact=True` compares every pair whatever the size (`n²`
+  Three alternatives to that default: `exact=True` skips blocking whatever the size: every row is
+  compared with every earlier kept row (every pair with `grouping="components"`), up to `n²`
   similarities, in blocks, on the GPU with a GPU `device`, a GPU `backend`, or `device="auto"`
   when torch sees a GPU and `n² >= gpu_threshold`); `cluster_size` asks for clusters of about that
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
@@ -252,8 +255,9 @@ return label -1 for them).
   earliest kept row in keep order instead, references first (with `keep="first"`, the lowest
   row index: emeans-dify's rule). Only the reported `kept_index` (or `reference_id`) of such a
   drop changes; which rows drop does not.
-- **Memory.** Similarities are computed in blocks of `block_size` rows (at least 4096 on a GPU)
-  against tiles of earlier rows, never as an `n × n` matrix. Piles of identical or near-identical
+- **Memory.** With the leader rule, similarities are computed in blocks of `block_size` rows (at
+  least 4096 on a GPU) against tiles of earlier rows, never as an `n × n` matrix;
+  `grouping="components"` sizes its batches itself and ignores `block_size`. Piles of identical or near-identical
   rows are resolved against kept rows only, which keeps their memory bounded (tested; their run
   time is not benchmarked).
 - **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
@@ -313,8 +317,9 @@ return label -1 for them).
   nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
   a failing estimate never stops a run.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
-  scores in float16 on the GPU and is not ranked again (meant for blocking; rows whose scores could
-  exceed the float16 range are scored in FP32, with one warning). Labels come from an FP32 assignment and every duplicate
+  scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, about 1 GB on the GPU and in practice usually the whole
+  input, is scored in FP32 when its rows or the centroids could exceed the float16 range, with one
+  warning per process). Labels come from an FP32 assignment and every duplicate
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
   `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and
@@ -393,8 +398,8 @@ following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None
 and optionally `engine` and `applies(env)`); with `device="auto"`, an `applies` or `usable` that
 raises counts as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
 the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
-missing device permissions, a broken torch install) is detected without importing torch where
-possible, logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
+missing device permissions, a broken torch install) is detected from the device nodes and torch's
+build information, logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
 `backend_info()["gpu_problem"]`.
 
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
@@ -406,10 +411,10 @@ run on an RX 9060 XT in the GPU tests.
 1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
 seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
-each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05;
-the earlier runs (emeans-langchain's, on the code that moved here, and two CPU-only backend runs of
-emeans-core 0.1.0) stay in
-`benchmarks/results/`, and the file says which runs each table comes from.
+each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05,
+except the GPU runs of the synthetic dedup tables, re-run on 2026-12-06 on the final code; the
+earlier runs (emeans-langchain's, on the code that moved here, two CPU-only backend runs of
+emeans-core 0.1.0, and the superseded 0.2.0 runs) stay in `benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports
 

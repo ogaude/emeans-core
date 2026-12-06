@@ -29,7 +29,7 @@ uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install "emeans-langch
 EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz uv run pytest tests/test_parity.py
 ```
 
-CI runs that comparison on every push. A deliberate change of results needs a new baseline and a
+CI runs that comparison on every push to `main` and every pull request. A deliberate change of results needs a new baseline and a
 CHANGELOG entry.
 
 ## GPU tests and benchmarks
@@ -42,6 +42,8 @@ uv pip install "emeans-rocm>=0.2.5,<0.3"         # AMD; skip for NVIDIA (stock f
 uv run --no-sync pytest -m gpu -ra                # GPU tests (fits by tolerance, duplicate decisions exact)
 uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
     --precisions fp32,bf16,fp16 dedup-synth backend
+uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
+    --precisions fp32 --neighbors 0,1,2 --exact-baseline dedup-synth   # recall against the exact rule
 uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 ```
 
@@ -71,7 +73,7 @@ Results are appended to `benchmarks/results/<date>_<host-alias>.jsonl`, one line
 sanitised platform manifest. Pick an alias that does not identify you. Commit a workload change
 before the run you quote, so that the manifest's commit contains it, and close memory-hungry
 programs first: in the 0.2.0 runs, the blocked 1M-row dedup runs peaked at 3.3 to 8.4 GiB of
-RAM on the CPU and, with a GPU, 5.0 to 10.1 GiB of host RAM in FP32 and up to 12.6 GiB in FP16
+RAM on the CPU and, with a GPU, 5.0 to 10.1 GiB of host RAM in FP32 and up to 13.7 GiB in FP16
 (d=384 to 1024; the exact-rule runs recorded no memory).
 
 Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.

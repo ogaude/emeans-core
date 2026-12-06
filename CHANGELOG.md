@@ -40,8 +40,10 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   the fallback code `"no_gpu_backend"`.
 - GPU memory check: before a GPU run, emeans-rocm's `memory_estimate` is compared with
   `gpu_memory_fraction` (new `fit` and `dedup` argument, default 1.0) of the free GPU memory
-  (counting memory torch's allocator holds for the process but does not use); over budget, the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`),
-  otherwise it trains on the GPU anyway. `info["memory_estimate_bytes"]`.
+  (counting memory torch's allocator holds for the process but does not use); over budget, the
+  run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`), otherwise it
+  trains on the GPU anyway. No check with stock faiss (no estimate), `precision="bf16-centered"`
+  or a `max_points_per_centroid` subset. `info["memory_estimate_bytes"]`.
 - `Backend.supported_precisions(*, spherical=True, probe=False)`: the training precisions a
   backend can run. emeans-rocm answers through its `supported()` (no kernel launched); stock faiss
   through a static table; `probe=True` keeps only those a small cached training probe passes. The
@@ -50,13 +52,15 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   (fitted on the first 100,000 rows), for unit vectors in a narrow cone (emeans-dify's GPU
   recipe). Spherical runs need emeans-rocm; stock faiss trains them in fp32 with a warning.
 - `nearest_centroids(precision="fp16")`: float16 scores on the GPU (`metric="ip"`), repeated
-  argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe). Rows whose scores could
-  exceed the float16 range (from the row and centroid norms) are scored in FP32, with one warning.
+  argmax for `m <= 4` and topk above (emeans-lightrag's blocking probe). A chunk of rows (about
+  1 GB on the GPU) is scored in FP32 when its rows or the centroids could exceed the float16 range
+  (from their norms), with one warning per process.
 - `FitOutput.scores`: each row's float32 score against its centroid, from the same FP32 assignment
   as `labels` (the inner product with `spherical=True`, otherwise the squared distance).
 - Benchmarks: every workload re-run with 0.2.0 (same parameters; CPU figures from a run without
-  torch), and the GPU dedup runs again on the final code. Figures moved by a few percent either
-  way (GPU dedup end-to-end: -9% to +5%), quality columns unchanged.
+  torch), and the GPU dedup runs again on the release code. Dedup end-to-end times moved by a few
+  percent either way (GPU: -9% to +6%), CPU-only backend fits by -6% to +15% (the larger changes
+  at 5,000 rows or fewer; small fits vary more from run to run); quality columns unchanged.
 - Benchmarks: a `dedup-modes` workload (exact and components modes, blocked and exact, at 20,000
   and 50,000 rows, CPU and GPU).
 - Benchmarks: a `selection` workload, measuring what GPU selection adds to the first GPU fit of a
@@ -104,6 +108,18 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `backend_info()["gpu_problem"]` (with `gpu_device`, the GPU name).
 
 ### Changed
+
+- Behaviour an integration may notice (details in the entries below and above): `device="cuda"`
+  on an AMD GPU warns once (Deprecated); error messages for a missing GPU now read
+  `device='gpu' was requested but ...`; `dedup` on a small input with a GPU `device` and no usable
+  GPU of that kind raises (Fixed); `fit` and `nearest_centroids` raise `ValueError` for NaN or
+  infinite rows (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
+  selection's probe); a GPU whose first engine fails its probe now runs on the next rung of the
+  ladder instead of failing; and hosts that set `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the
+  FP32 re-check of GPU labels and candidates, which is slower.
+- `precision="fp16"` GPU fits convert the rows to float16 on the host while copying them, so the
+  GPU no longer holds a float32 copy as well (in the benchmark at 1,000,000 x 1024, peak GPU
+  memory went from 5.83 to 3.97 GiB).
 
 - When emeans-core imports torch itself (a GPU run or check, `backend_info()`, `collect_env()`),
   it imports faiss first unless the application already imported torch. With torch first, faiss

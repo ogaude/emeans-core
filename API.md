@@ -24,9 +24,12 @@ Contents:
 - [Utilities](#utilities): `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`,
   `reset_backend_cache`, `__version__`, the `emeans_core.env` module
 
-Conventions: vectors are `(n, d)` array-likes, converted to float32. Similarities are FP32 cosine
-similarities of L2-normalised copies. Errors are `ValueError` for bad arguments and
-`RuntimeError` for a GPU that was required but is not usable.
+Conventions: vectors are `(n, d)` array-likes, converted to float32, except for `fit`, which takes
+a 2-D numpy array. Duplicate similarities are FP32 cosine similarities of L2-normalised copies
+(`BlockSimilarities` computes raw inner products of what it is given). Errors are `ValueError` for
+bad arguments (Python's own `TypeError` or `AttributeError` for inputs of the wrong type, such as
+scalar entries in `as_matrix` or a list given to `fit`) and `RuntimeError` for a GPU that was
+required but is not usable.
 
 ## Device names
 
@@ -106,22 +109,26 @@ faster at that size than starting a GPU. A GPU device is still checked for it: w
 GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
-started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`.
+started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`. A
+given `backend` takes precedence over `device`: its kind decides where the check runs, and the
+small-input check of a GPU `device` is skipped.
 
 Raises `ValueError` for: a threshold outside `[-1, 1]`; `max_cluster_size`, `block_size` or
 `cluster_size` below 1; `num_clusters` below 1; negative `neighbor_clusters`; an unknown `keep`,
-`device`, `precision`, `init`, `tie_break` or `grouping`; `keep="longest"` without `lengths`;
+`device`, `precision`, `init`, `tie_break` or `grouping`; `keep="longest"` without `lengths` (raised after clustering has run);
 `gpu_memory_fraction` outside `(0, 1]`; `unused_threshold` outside `[0, 1)`; both `num_clusters`
 and `cluster_size`, or more than one of `exact`, `blocking` and a cluster count; a `reference`
 that is not `ReferenceVectors`, or an `external` that is not `ExternalMatches`; a matrix that is not 2-D, NaN or infinite values, or all-zero
 rows, in `x` or the references (naming rows or `ids`); `ids`, `lengths`, `types` or `external` of
-the wrong length; reference `types` and `ids` of different lengths; `types` without reference
-types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
+the wrong length; reference vectors and `ids` of different lengths; reference `types` and `ids` of
+different lengths (checked when `types` is given); `types` without reference types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
 a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe, and
 `cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
-GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`).
+GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
+that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`.
 
-An empty `x` returns an empty report.
+An empty `(0, d)` `x` returns an empty report, before `blocking`, `types`, `lengths`, `external`
+and `reference` are checked; a flat empty sequence such as `[]` is not 2-D and raises.
 
 ### `DedupReport`
 
@@ -142,7 +149,7 @@ What a check keeps and drops (a dataclass).
 |---|---|---|
 | `check_device` | always | `"cpu"` or `"gpu"`: where the duplicate check ran |
 | `grouping` | always | `"leader"` or `"components"` |
-| `neighbor_clusters` | always | Extra clusters actually searched per row: the parameter, at most `k - 1` (0 when no clustering ran) |
+| `neighbor_clusters` | always | Extra clusters actually searched per row: the parameter, at most `k - 1` (0 for an exact comparison or a single cluster) |
 | `exact` | the input was compared as one block (`exact=True`, or a small input) | `True`; there is then no clustering report |
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Re-splitting rounds (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
@@ -157,8 +164,8 @@ One dropped row (a frozen dataclass).
 |---|---|
 | `index` | Index of the dropped row in `x` |
 | `score` | FP32 cosine similarity to the absorber. With `grouping="components"`: the row's highest similarity to any member of its group |
-| `kept_index` | Index of the kept row that absorbs it, or `None` for a reference match |
-| `reference_id` | Id of the reference vector that absorbs it, or `None` for an in-batch match |
+| `kept_index` | Index of the kept row that absorbs it, or `None` for a reference or external match |
+| `reference_id` | Id of the reference vector (converted with `str`) or of the external match (as given) that absorbs it, or `None` for an in-batch match |
 
 ### `ReferenceVectors`
 
@@ -183,7 +190,7 @@ returned for it), by FP32 cosine similarity. Row `i` matches when its best simil
 `candidates[i]` (an `(m_i, d)` matrix, possibly empty) is at least `threshold - 1e-6`; ties go to
 the earlier candidate. `x` holds raw finite rows (normalised here). Returns
 [`ExternalMatches`](#externalmatches), to pass to `dedup(external=...)`. Raises `ValueError` when
-the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count,
+the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count (rows without candidates are not checked),
 when a candidate's dimension differs, for NaN or infinite values in rows or candidate vectors,
 and for all-zero rows or candidate vectors.
 
@@ -208,7 +215,7 @@ training used.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `x` | | `(n, d)` float32 rows, already normalised when `spherical=True` (see `prepare`) |
+| `x` | | `(n, d)` float32 numpy array, already normalised when `spherical=True` (see `prepare`) |
 | `k` | | Clusters, in `[1, n]` |
 | `spherical` | | `True`: cosine geometry on unit rows; `False`: Euclidean k-means |
 | `seed` | `1234` | e-means seed |
@@ -252,7 +259,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 
 | Key | Value |
 |---|---|
-| `backend_detail` | `"cpu"`, or the GPU kernel family that ran: `"gpu-triton"`, `"gpu-pytorch"`, `"gpu-cute"` |
+| `backend_detail` | `"cpu"`, or the GPU kernel family that ran: `"gpu-triton"`, `"gpu-pytorch"`, `"gpu-cute"` (`"gpu-<label>"` for another engine label, `"gpu"` without one) |
 | `device_name` | `"cpu"`, or the GPU name torch reports |
 | `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
 | `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
@@ -281,10 +288,11 @@ rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"c
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. Rows whose scores could exceed the
-float16 range (judged from the row and centroid norms) are scored in FP32, with one warning. `x` may be any sequence of rows.
+one; meant for blocking, where pairs are checked again in FP32. A chunk of rows (about 1 GB on the GPU, in
+practice usually the whole input) is scored in FP32 when its rows or the centroids could exceed the
+float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
-a GPU device and `"ip"`, empty centroids, NaN or infinite values in `x` or the centroids, or rows
+a GPU device and `"ip"`, empty or non-2-D centroids, NaN or infinite values in `x` or the centroids, or rows
 whose dimension differs from the centroids'; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is
 usable.
 
@@ -297,7 +305,7 @@ make_assigner(centroids, *, spherical, backend=None)
 A reusable nearest-centroid [`Assigner`](#assigner) for fixed `(k, d)` centroids: build it once
 per set of centroids and call it many times. `backend` is a [`Backend`](#backend) from
 `select_backend`; `None` or a CPU backend gives the CPU assigner. Raises `ValueError` for empty,
-non-2-D or non-finite centroids.
+non-2-D or non-finite centroids; with a GPU backend and no working GPU, torch's error propagates.
 
 ### `Assigner`
 
@@ -327,7 +335,7 @@ process by a small cached probe fit.
 With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
 running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing
 (failures that mention running out of memory or a busy device are not cached). With a GPU device, no usable GPU of that kind, or no usable rung, raises `RuntimeError`, and
-errors from a rung propagate. `warn=False` silences the selection warnings.
+errors from a rung propagate. An unknown `device` raises `ValueError`. `warn=False` silences the selection warnings.
 
 ### `Backend`
 
@@ -347,8 +355,8 @@ The backend chosen for a run (a frozen dataclass).
 `supported_precisions(*, spherical=True, probe=False)`: the training precisions this backend can
 run, in the order fp32, bf16, fp16, bf16-centered. The CPU and native rungs: `("fp32",)`. With
 emeans-rocm, its `supported()` answers from device facts without running a kernel; with stock
-faiss, a static table (fp32 and fp16, bf16 when torch reports BF16 support, `"bf16-centered"` for
-`spherical=False` only). `probe=True` also trains a small probe per precision, in the mode asked
+faiss, a static table (fp32 and fp16, bf16 when torch reports BF16 support, `"bf16-centered"` with BF16
+support and `spherical=False` only). `probe=True` also trains a small probe per precision, in the mode asked
 about (cached per process), and keeps those that pass: the reliable answer, at the cost of GPU
 work on the first call.
 
@@ -431,7 +439,8 @@ l2_normalize(x, *, dtype=np.float32, ids=None)
 Unit-norm float32 rows. Each row is divided by its largest absolute value, then by its norm, in
 row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). Raises `ValueError` for all-zero rows
-(naming rows, or `ids`) and for a `dtype` other than float32 or float64.
+(naming rows, or `ids`), `ids` of the wrong length, and a `dtype` other than float32 or float64.
+Does not check for NaN or infinite values.
 
 ### `as_matrix`
 
@@ -440,8 +449,9 @@ as_matrix(vectors, *, ids=None)
 ```
 
 Stacks a sequence of vectors into a float32 `(n, d)` matrix. Raises `ValueError` for mixed
-dimensions, empty or non-1-D vectors, and NaN or infinite values; `ids` (one per vector) makes
-errors name ids instead of indexes.
+dimensions, empty or non-1-D vectors, NaN or infinite values, and `ids` of the wrong length
+(scalar entries raise `TypeError`); `ids` (one per vector) makes errors name ids instead of
+indexes. An empty sequence gives a `(0, 0)` matrix.
 
 ### `clamp_k`
 
@@ -484,7 +494,7 @@ EmbeddingCache(maxsize=10000, namespace="")
 Thread-safe LRU cache of embeddings keyed by text, for one embedding model (also importable from
 `emeans_core.cache`). `namespace` is mixed into every key (for example the model name).
 `get_many(texts)` returns each text's cached vector or `None`; `put_many(texts, vectors)` stores
-vectors (one per text, else `ValueError`), evicting the least recently used beyond `maxsize`;
+vectors (one per text, else `ValueError`, after storing the pairs up to the shorter of the two), evicting the least recently used beyond `maxsize`;
 `clear()` empties it and resets the `hits` and `misses` counters; `len(cache)` is the number of
 entries. Vectors come back as new lists of floats (editing one does not change the cache). `maxsize` below 1 raises `ValueError`. In memory
 only.
