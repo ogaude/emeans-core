@@ -29,8 +29,9 @@ have since replaced them in the tables, and all these records stay in the file.
 
 The GPU dedup runs on synthetic vectors (precisions, neighbour clusters and the exact baseline)
 were run again on 2026-12-06, first at emeans-core commit `aed1e99` (faiss imported before
-torch), then at `38a08e8`, the 0.2.0 code on the benchmarked paths (later commits only move
-argument checks before clustering and fix `EmbeddingCache`), which copies fp16 rows to the GPU in float16
+torch), then at `38a08e8`, the 0.2.0 code on the benchmarked paths (float32 input without
+references; later commits change argument checks, memory handling for other inputs and references,
+and `EmbeddingCache`, not these paths), which copies fp16 rows to the GPU in float16
 (no float32 copy on the GPU: fp16 peak VRAM at 1,000,000 x 1024 went from 5.83 to 3.97 GiB). The
 tables show the `38a08e8` runs. Drops, precision, recall, cluster counts and share of exact drops
 are unchanged from 2026-12-05; at 1,000,000 rows the fits themselves differ slightly (inertia

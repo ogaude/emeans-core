@@ -117,7 +117,9 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   input with a GPU `device` and no usable GPU of that kind raises (Fixed); `fit` and
   `nearest_centroids` raise `ValueError` for NaN or infinite rows, `match_external` for NaN or
   infinite candidates, `dedup(external=...)` of the wrong type instead of `AttributeError`, and
-  `nearest_centroids` for rows of the wrong dimension instead of `AssertionError` (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
+  `nearest_centroids` for rows of the wrong dimension instead of `AssertionError` (Fixed); errors
+  about reference vectors start with `ReferenceVectors:` and name reference ids (a NaN reference
+  row used to be reported as `... at document index(es) [0]`); the first GPU fit of a process takes about 0.23 s longer (GPU
   selection's probe); a GPU whose first engine fails its probe now runs on the next rung of the
   ladder instead of failing; and hosts that set `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the
   FP32 re-check of GPU labels and candidates, which is slower.
@@ -175,6 +177,11 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   `ReferenceVectors:` and name their ids.
 - `dedup` on rows that are not float32 (float64, lists) no longer keeps a second float32 copy of
   them while clustering runs (with `normalize=True`).
+- `dedup(keep="longest")` with `lengths` as an unsigned integer array (`uint8` to `uint64`) kept
+  the shortest text: negating unsigned values wraps around, so a length of 0 sorted first. Lists
+  and signed or float arrays were not affected.
+- `EmbeddingCache.put_many` rejects a string given as a vector (it was stored as one number per
+  character) or as `texts` (one entry per character).
 
 ## [0.1.1] - 2026-12-05
 

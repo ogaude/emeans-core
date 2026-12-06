@@ -132,10 +132,11 @@ def test_put_many_takes_any_iterables() -> None:
 _BAD = {
     "keep-longest": ({"keep": "longest"}, "needs the text lengths"),
     "ref-count": ("count", "3 vectors but 1 ids"),
-    "ref-dimension": ("dimension", "dimension 5 but documents have 8"),
+    "ref-dimension": ("dimension", "ReferenceVectors: reference vectors have dimension 5 but documents have 8"),
     "ref-nan": ("nan", "ReferenceVectors: embeddings contain NaN or infinite values at .*ref-1"),
     "ref-inf": ("inf", "ReferenceVectors: embeddings contain NaN or infinite values at .*ref-1"),
-    "ref-zero": ("zero", "ref-1"),
+    "ref-zero": ("zero", "ReferenceVectors: all-zero .*ref-1"),
+    "ref-ragged": ("ragged", "ReferenceVectors: mixed embedding dimensions"),
 }
 
 
@@ -157,9 +158,26 @@ def test_bad_arguments_are_rejected_before_clustering(
         "nan": ReferenceVectors(np.full((1, 8), np.nan, dtype=np.float32), ["ref-1"]),
         "inf": ReferenceVectors(np.full((1, 8), np.inf, dtype=np.float32), ["ref-1"]),
         "zero": ReferenceVectors(np.zeros((1, 8), dtype=np.float32), ["ref-1"]),
+        "ragged": ReferenceVectors([[1.0] * 8, [1.0] * 7], ["ref-1", "ref-2"]),
     }
     kwargs, message = _BAD[case]
     if isinstance(kwargs, str):
         kwargs = {"reference": refs[kwargs]}
     with pytest.raises(ValueError, match=message):
         dedup(x, normalize=normalize, **kwargs)
+
+
+def test_put_many_rejects_strings() -> None:
+    cache = EmbeddingCache()
+    with pytest.raises(ValueError, match="not strings"):
+        cache.put_many(["a"], ["12"])  # would be stored as [1.0, 2.0]
+    with pytest.raises(ValueError, match="not a single string"):
+        cache.put_many("ab", [[1.0], [2.0]])  # would store the texts "a" and "b"
+    assert len(cache) == 0
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint32, np.uint64, np.int32, np.float64])
+def test_keep_longest_with_any_numeric_lengths(dtype: type) -> None:
+    x = np.repeat(blobs(1, 1, dim=8), 3, axis=0)  # three identical rows
+    report = dedup(x, keep="longest", lengths=np.array([0, 5, 10], dtype=dtype), device="cpu")
+    assert report.kept == [2]  # the longest text, whatever the dtype of lengths
