@@ -1,7 +1,8 @@
 """Run emeans-core benchmarks and append self-describing JSON lines.
 
-Engine-level workloads: ``dedup`` on synthetic vectors, the e-means backend, and the small-input
-seeding defaults. Moved from emeans-langchain 0.1.1 (``benchmarks/run.py``); the workloads that
+Engine-level workloads: ``dedup`` on synthetic vectors, the e-means backend, the small-input
+seeding defaults, ``dedup``'s exact and components modes, and the first-fit cost of GPU
+selection. The first three moved from emeans-langchain 0.1.1 (``benchmarks/run.py``); the workloads that
 run through a framework's components stay in each integration.
 
 Examples::

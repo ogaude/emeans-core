@@ -47,28 +47,37 @@ PROVENANCE = """\
 ## Where these results come from
 
 Every table shows the latest run of its workload. All were re-run on 2026-12-05 with
-emeans-core 0.2.0 (manifests name emeans-core commit `4888d4c`, or `5bc0791` and `0b06f3a` for
-the dedup-modes and selection workloads), with the same parameters as the earlier runs: CPU
+pre-release emeans-core 0.2.0 code (manifests name emeans-core commit `4888d4c`, or `5bc0791` and
+`0b06f3a` for the dedup-modes and selection workloads; the GPU dedup runs on synthetic vectors
+were run once more on 2026-12-06, see below), with the same parameters as the earlier runs: CPU
 timings from a CPU-only run (torch not installed), GPU timings from a GPU run, so torch is never
 imported before faiss in a CPU-only figure. The earlier records stay in `benchmarks/results/`:
 emeans-langchain's runs at commits `6aa2086` (dedup and backend) and `f06b40c` (seeding
 defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backend runs of
-emeans-core 0.1.0. Between those and 0.2.0, figures moved by a few percent either way; the
-quality columns (precision, recall, ARI, share of exact drops) are unchanged.
+emeans-core 0.1.0. Between those and 0.2.0, dedup end-to-end times moved by a few percent either
+way (GPU: -9% to +6%), and CPU-only backend fits by -6% to +15%, the larger changes at 5,000 rows
+or fewer; fits of a few milliseconds, the GPU run's backend fits and the OpenMP rows of the
+threads table at small n vary more from run to run, and the first GPU fit of a process is about
+0.2 s longer (GPU selection's probe). The quality columns (precision, recall, ARI, share of exact
+drops) are unchanged.
 
 The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory:
 about 10.8 and 13.6 GiB) were slow in the first pass while the machine was short of free memory
 (at d=1024, 10.7 s, then 10.0 s on a first retry, against 8.2 s in the 0.1 run; training time
 unchanged; timing 0.1.1 and 0.2.0 alternately gave the same times for both). They were repeated
-with more free memory (the d=1024 case at commit
-`d5523da`, same code) and the tables show those runs; the slow records stay in the file.
+with more free memory (the d=1024 case at commit `d5523da`, same code); the 2026-12-06 runs below
+have since replaced them in the tables, and all these records stay in the file.
 
 The GPU dedup runs on synthetic vectors (precisions, neighbour clusters and the exact baseline)
-were run again on 2026-12-06 at emeans-core commit `aed1e99`, the 0.2.0 code with faiss imported
-before torch, and the tables show those runs. Drops, precision, recall, cluster counts and share
-of exact drops are unchanged from 2026-12-05; at 1,000,000 rows the fits themselves differ
-slightly (inertia within 0.004% of the FP32 CPU fit in both runs). End-to-end times moved by -4%
-to +12%. The CPU reference of those tables is the CPU-only run of 2026-12-05.
+were run again on 2026-12-06, first at emeans-core commit `aed1e99` (faiss imported before
+torch), then at `38a08e8`, the 0.2.0 release code, which copies fp16 rows to the GPU in float16
+(no float32 copy on the GPU: fp16 peak VRAM at 1,000,000 x 1024 went from 5.83 to 3.97 GiB). The
+tables show the `38a08e8` runs. Drops, precision, recall, cluster counts and share of exact drops
+are unchanged from 2026-12-05; at 1,000,000 rows the fits themselves differ slightly (inertia
+within 0.004% of the FP32 CPU fit in every run). End-to-end times are within -3% to +7% of
+2026-12-05. The fp16 run at 1,000,000 x 1024 was repeated: 9.2 s the first time (training time
+unchanged; probably host memory pressure, as on 2026-12-05), 7.9 s the second; both records stay
+in the file. The CPU reference of those tables is the CPU-only run of 2026-12-05.
 """
 
 
