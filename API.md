@@ -129,9 +129,10 @@ a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`.
 
-An empty `(0, d)` `x` returns an empty report, before the contents of `blocking`, `types`,
-`lengths`, `external` and `reference` are checked (their types and the scalar arguments are
-checked first); a flat empty sequence such as `[]` is not 2-D and raises.
+An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
+types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
+`blocking`, `types`, `lengths` and `keep="longest"` without `lengths` are not checked for an empty
+input. A flat empty sequence such as `[]` is not 2-D and raises.
 
 ### `DedupReport`
 
@@ -498,7 +499,7 @@ EmbeddingCache(maxsize=10000, namespace="")
 Thread-safe LRU cache of embeddings keyed by text, for one embedding model (also importable from
 `emeans_core.cache`). `namespace` is mixed into every key (for example the model name).
 `get_many(texts)` returns each text's cached vector or `None`; `put_many(texts, vectors)` stores
-vectors (one per text, else `ValueError`, storing nothing), evicting the least recently used beyond `maxsize`;
+vectors (any iterables, one vector of numbers per text; otherwise it raises and stores nothing), evicting the least recently used beyond `maxsize`;
 `clear()` empties it and resets the `hits` and `misses` counters; `len(cache)` is the number of
 entries. Vectors come back as new lists of floats (editing one does not change the cache). `maxsize` below 1 raises `ValueError`. In memory
 only.

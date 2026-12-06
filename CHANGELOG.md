@@ -113,9 +113,11 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
 - Behaviour an integration may notice (details in the entries below and above): `device="cuda"`
   on an AMD GPU warns once (Deprecated); error messages for a missing GPU name the device asked
   for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1 said
-  `device='cuda' was requested but no GPU is visible to torch (install ...)`); `dedup` on a small input with a GPU `device` and no usable
-  GPU of that kind raises (Fixed); `fit` and `nearest_centroids` raise `ValueError` for NaN or
-  infinite rows (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
+  `device='cuda' was requested but no GPU is visible to torch (install ...)`); `dedup` on a small
+  input with a GPU `device` and no usable GPU of that kind raises (Fixed); `fit` and
+  `nearest_centroids` raise `ValueError` for NaN or infinite rows, `match_external` for NaN or
+  infinite candidates, `dedup(external=...)` of the wrong type instead of `AttributeError`, and
+  `nearest_centroids` for rows of the wrong dimension instead of `AssertionError` (Fixed); the first GPU fit of a process takes about 0.23 s longer (GPU
   selection's probe); a GPU whose first engine fails its probe now runs on the next rung of the
   ladder instead of failing; and hosts that set `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the
   FP32 re-check of GPU labels and candidates, which is slower.
@@ -163,12 +165,16 @@ nothing is removed; `device="cuda"` on an AMD GPU is deprecated (see Deprecated)
   (in 0.1 the device was ignored there). Such inputs are still compared on the CPU.
 - `dedup(external=...)` of the wrong type raises `ValueError` instead of `AttributeError`.
 - `EmbeddingCache.get_many` returns copies: editing a returned vector changed the cache.
-- `EmbeddingCache.put_many` with different numbers of texts and vectors raised after storing the
-  first pairs and skipped the eviction, leaving the cache above `maxsize`; it now raises before
-  storing anything.
+- `EmbeddingCache.put_many` with different numbers of texts and vectors, or a value that is not a
+  number, raised after storing the first pairs and skipped the eviction, leaving the cache above
+  `maxsize`; it now raises before storing anything. It takes any iterables.
 - `dedup` checks `keep="longest"` without `lengths`, and reference vectors (count, dimension,
   NaN, infinite or all-zero rows), before clustering: these errors came only after a clustering
-  run that could take minutes on a large input.
+  run that could take minutes on a large input. The reference copies made for the check are
+  dropped before clustering, so it needs no more memory. Errors about reference rows start with
+  `ReferenceVectors:` and name their ids.
+- `dedup` on rows that are not float32 (float64, lists) no longer keeps a second float32 copy of
+  them while clustering runs (with `normalize=True`).
 
 ## [0.1.1] - 2026-12-05
 

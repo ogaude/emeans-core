@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 
 class EmbeddingCache:
@@ -50,16 +50,18 @@ class EmbeddingCache:
                 out.append(None if vector is None else list(vector))  # a copy: callers may edit it
         return out
 
-    def put_many(self, texts: Sequence[str], vectors: Sequence[Sequence[float]]) -> None:
+    def put_many(self, texts: Iterable[str], vectors: Iterable[Iterable[float]]) -> None:
         """Store vectors for texts, evicting the least recently used entries beyond ``maxsize``.
-        Raises ``ValueError``, storing nothing, when the counts differ."""
+        Any iterables work. Raises ``ValueError`` (or the conversion's error), storing nothing,
+        when the counts differ or a vector is not a sequence of numbers."""
+        texts, vectors = list(texts), list(vectors)
         if len(texts) != len(vectors):
             msg = f"put_many got {len(texts)} texts but {len(vectors)} vectors"
             raise ValueError(msg)
+        entries = [(self._key(text), [float(v) for v in vector]) for text, vector in zip(texts, vectors, strict=True)]
         with self._lock:
-            for text, vector in zip(texts, vectors, strict=True):
-                key = self._key(text)
-                self._data[key] = [float(v) for v in vector]
+            for key, values in entries:
+                self._data[key] = values
                 self._data.move_to_end(key)
             while len(self._data) > self.maxsize:
                 self._data.popitem(last=False)
