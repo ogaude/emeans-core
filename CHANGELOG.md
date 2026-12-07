@@ -7,6 +7,8 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-07
+
 ### Added
 
 - `fit(labels="train")`: return the labels of the last training pass instead of labelling every row
@@ -291,7 +293,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/ogaude/emeans-core/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ogaude/emeans-core/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ogaude/emeans-core/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ogaude/emeans-core/compare/v0.1.0...v0.1.1
