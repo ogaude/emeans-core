@@ -7,6 +7,7 @@ now saying "dedup", and a check that ``lengths`` has one entry per row.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -652,6 +653,9 @@ def _probes(
             _backend.warn_once("gpu-probes", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"
             info["check_fallback_reason"] = f"GPU neighbour-cluster lookup failed ({type(error).__name__}: {error})"
+        if near is None:  # outside the except block, whose traceback holds the lookup's tensors
+            with contextlib.suppress(Exception):
+                _backend._torch().cuda.empty_cache()
     if near is None:
         near = _backend.nearest_centroids(unit, centroids, m + 1)
     probes = np.empty((len(unit), m + 1), dtype=np.int64)

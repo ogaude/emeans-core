@@ -23,8 +23,10 @@ the minor version.
 - The GPU memory check covers the whole run. emeans-rocm's estimate is for training only; fitting
   the `bf16-centered` centre and labelling the rows can need more, and the largest of the three now
   counts (and is `info["memory_estimate_bytes"]`). The message names the step.
-- `fit` frees the training data on the GPU before it labels the rows, which lowers the peak memory
+- `fit` frees the training data and the model on the GPU before it labels the rows, which lowers the peak memory
   of runs where labelling needed the most.
+- GPU labels ranked again in FP32 (when torch may run products in reduced precision, such as TF32)
+  need less memory: temporaries are freed as soon as they are used. Results are unchanged.
 - k-means++ seeding runs after the GPU memory check, so a refused run does not wait for it.
   The free memory is checked again after it.
 

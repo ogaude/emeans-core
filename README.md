@@ -316,7 +316,8 @@ candidates. The CHANGELOG lists the details.
   the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input). A GPU duplicate check
   that fails once started (out of memory, a driver error) is always redone on the CPU, which
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
-  why.
+  why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
+  the check, reported the same way.
 - Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
   memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory
   (memory torch's allocator holds for the process but does not use counts as free), the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a

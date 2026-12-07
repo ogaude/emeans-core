@@ -910,6 +910,7 @@ def _fit_gpu(
             raise _SeedingFailed(error) from error
         if init_centroids is not None and (memory_strict or memory_budget[1]):
             check()  # seeding can take long enough for the free memory to change
+        del check  # it holds the model, which must be freed before labelling
         start = time.perf_counter_ns()
         # fp16: converted on the host during the copy, so the GPU never holds a float32 copy as well
         x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(
@@ -994,9 +995,13 @@ def _label_bytes(
     rows = min(n, _LABEL_CHUNK)
     total = 4 * rows * d + 2 * 4 * k * d  # FP32 rows; centroids and a working copy
     if fp32_matmul_reduced(torch):  # the temporaries of _assign.exact_top, one slice at a time
-        gathered = min(k, 1 + _assign.EXTRA_CANDIDATES) * d
+        candidates = min(k, 1 + _assign.EXTRA_CANDIDATES)
+        gathered = candidates * d
         part = min(rows, max(1, _assign.EXACT_BYTES // (4 * max(gathered, k))))
-        return total + (2 if spherical else 3) * 4 * part * (k + gathered) + _LABEL_FIXED_BYTES_OTHER
+        # Per row: the products (three copies for Euclidean keys), then, once they are freed, two
+        # tensors of gathered centroids. Plus ids, keys and sorts per candidate.
+        values = max(k if spherical else 3 * k, 2 * gathered)
+        return total + part * (4 * values + 72 * candidates) + _LABEL_FIXED_BYTES_OTHER
     used = None
     with contextlib.suppress(Exception):  # unknown: counted like the native path, which needs the most
         used = module.supported(

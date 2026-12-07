@@ -5,9 +5,11 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pickle
+import subprocess
 import sys
 import threading
 import types
+import weakref
 from typing import Any
 
 import numpy as np
@@ -517,10 +519,14 @@ def test_dedup_probes_fall_back_to_the_cpu(monkeypatch: pytest.MonkeyPatch) -> N
             raise RuntimeError("HIP out of memory")
         return nearest(*args, **kwargs)
 
+    emptied: list[bool] = []
+    cuda = types.SimpleNamespace(empty_cache=lambda: emptied.append(True))
+    monkeypatch.setattr(_backend, "_torch", lambda: types.SimpleNamespace(cuda=cuda))
     monkeypatch.setattr(_backend, "fit", on_gpu)
     monkeypatch.setattr(_backend, "nearest_centroids", failing)
     report = dedup(x, threshold=0.9, num_clusters=8, device="cpu")
     assert report.kept == expected.kept
+    assert emptied  # what the failed lookup reserved goes back to the driver
     assert report.backend == "gpu"
     assert report.info["check_device"] == "cpu"
     assert "neighbour-cluster lookup failed (RuntimeError: HIP out of memory)" in report.info["check_fallback_reason"]
@@ -541,8 +547,7 @@ def test_real_estimate_covers_the_whole_fit(
     reduced: bool,
     shape: tuple[int, int],
 ) -> None:
-    version = _backend._dist_version("emeans-rocm")
-    if not _backend.emeans_rocm_usable() or (version and _backend._version_tuple(version) < (0, 2, 12)):
+    if not _backend.emeans_rocm_usable() or not _backend._estimate_covers_subsets():
         pytest.skip("needs emeans-rocm 0.2.12 or later")
     if rung == "native" and precision != "fp32":
         pytest.skip("the native rung trains in fp32")
@@ -570,6 +575,65 @@ def test_real_estimate_covers_the_whole_fit(
     )
     assert out.precision == precision
     assert out.info["memory_estimate_bytes"] >= torch.cuda.max_memory_allocated() - before
+
+
+_FRESH_FIT = """
+import sys
+import numpy as np
+import torch
+from emeans_core import _backend, default_rungs, fit, select_backend
+n, d, precision, rung, reduced = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] == "1"
+if reduced:
+    _backend.fp32_matmul_reduced = lambda torch: True
+rungs = None if rung == "auto" else [r for r in default_rungs() if r.name == rung]
+backend = select_backend(device="gpu", n=10, k=2, rungs=rungs)
+x = np.random.default_rng(0).standard_normal((n, d), dtype=np.float32)
+out = fit(x, round(n**0.5), spherical=False, device="gpu", precision=precision, backend=backend)
+print(out.precision, out.info["memory_estimate_bytes"], torch.cuda.max_memory_allocated())
+"""
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("n", "d", "precision", "rung", "reduced"),
+    [
+        (60_000, 512, "fp16", "auto", "0"),
+        (60_000, 512, "fp32", "native", "0"),
+        (60_000, 512, "fp32", "auto", "1"),
+        (3_000, 2048, "bf16-centered", "auto", "0"),
+    ],
+)
+def test_real_estimate_covers_the_workspaces_torch_keeps(
+    n: int, d: int, precision: str, rung: str, reduced: str
+) -> None:
+    """In a fresh process, so the peak includes the BLAS workspaces that later fits find allocated."""
+    if not _backend.emeans_rocm_usable() or not _backend._estimate_covers_subsets():
+        pytest.skip("needs emeans-rocm 0.2.12 or later")
+    command = [sys.executable, "-c", _FRESH_FIT, str(n), str(d), precision, rung, reduced]
+    used, estimate, peak = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()[-3:]
+    assert used == precision
+    assert int(estimate) >= int(peak)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["fp32", "bf16", "fp16", "bf16-centered"])
+def test_real_model_is_freed_before_labelling(monkeypatch: pytest.MonkeyPatch, precision: str) -> None:
+    models: list[Any] = []
+    alive: list[bool] = []
+    report, assign = _backend._engine_report, _backend.gpu_assign_scored
+
+    def trained(em: Any, nepochs: float) -> Any:
+        models.append(weakref.ref(em))
+        return report(em, nepochs)
+
+    def labelling(*args: Any, **kwargs: Any) -> Any:
+        alive.append(models[-1]() is not None)
+        return assign(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "_engine_report", trained)
+    monkeypatch.setattr(_backend, "gpu_assign_scored", labelling)
+    fit(blobs(8, 100, dim=32), 8, spherical=False, device="gpu", precision=precision)
+    assert alive == [False]
 
 
 def test_centered_runs_train_unchecked_when_the_engine_refuses_the_cast(monkeypatch: pytest.MonkeyPatch) -> None:
