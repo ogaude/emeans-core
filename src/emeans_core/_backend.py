@@ -360,7 +360,8 @@ class FitOutput:
     centroids: np.ndarray
     """FP32 centroids, shape ``(k, d)``."""
     labels: np.ndarray
-    """Nearest-centroid ids from an FP32 assignment, shape ``(n,)``."""
+    """int64 cluster ids, shape ``(n,)``: the nearest centroid from an FP32 assignment, or, with
+    ``fit(labels="train")``, the cluster each row had in the last training pass."""
     backend: str
     """``"cpu"`` or ``"gpu"``: the backend that ran."""
     precision: str
@@ -370,13 +371,14 @@ class FitOutput:
     scores: np.ndarray | None = None
     """float32 score of each row against its centroid, from the same FP32 assignment as ``labels``:
     the inner product with ``spherical=True`` (the cosine similarity for unit rows), otherwise the
-    squared Euclidean distance. Shape ``(n,)``."""
+    squared Euclidean distance. Shape ``(n,)``. ``None`` with ``fit(labels="train")``."""
 
 
 INFO_KEYS: tuple[str, ...] = (
     "train_ns",
     "transfer_ns",
     "assign_ns",
+    "labels",
     "backend_detail",
     "device_name",
     "engine",
@@ -400,6 +402,9 @@ INFO_KEYS: tuple[str, ...] = (
     "fallback_reason",
 )
 """Keys of ``FitOutput.info``, present on every run (``None`` when a value does not apply)."""
+
+LABELS: tuple[str, ...] = ("fp32", "train")
+"""Values of ``fit``'s ``labels``."""
 
 FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gpu_error")
 """Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
@@ -582,12 +587,18 @@ def fit(
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
     gpu_memory_strict: bool = False,
+    labels: str = "fp32",
     _init_centroids: np.ndarray | None = None,
     _checked: bool = False,
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
 
-    Labels always come from an FP32 assignment, whatever ``precision`` training used.
+    ``labels="fp32"`` (default) labels every row with an FP32 assignment to the final centroids,
+    whatever ``precision`` training used. ``labels="train"`` skips that pass and returns the labels of
+    the last training pass, with ``scores`` ``None``: faster, but taken while the centroids still moved
+    and in the training precision, so some rows are not with their nearest final centroid. It needs a
+    last pass over every row: ``nepochs`` below 1, or a ``max_points_per_centroid`` subset smaller than
+    ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
@@ -636,6 +647,19 @@ def fit(
     ):
         msg = f"max_points_per_centroid must be a positive integer or None, got {max_points_per_centroid!r}"
         raise ValueError(msg)
+    if labels not in LABELS:
+        msg = f"labels must be one of {LABELS}, got {labels!r}"
+        raise ValueError(msg)
+    if labels == "train":  # the engines leave label -1 on rows the last pass did not visit
+        if nepochs is not None and nepochs < 1:
+            msg = f"labels='train' needs nepochs >= 1 (a last pass over every row), got {nepochs}"
+            raise ValueError(msg)
+        if n_train(n, k, max_points_per_centroid) < n:
+            msg = (
+                f"labels='train' needs training on every row: max_points_per_centroid={max_points_per_centroid} "
+                f"trains on {n_train(n, k, max_points_per_centroid)} of {n}"
+            )
+            raise ValueError(msg)
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
     memory_estimate: int | None = None
     attempt: dict[str, Any] = {}  # filled by _fit_gpu once it has an estimate
@@ -684,6 +708,7 @@ def fit(
         "nepochs": nepochs,
         "unused_threshold": threshold,
         "max_points_per_centroid": max_points_per_centroid,
+        "train_labels": labels == "train",
     }
     if chosen == "gpu":
         try:
@@ -717,6 +742,7 @@ def fit(
             memory_estimate = attempt.get("memory_estimate")
         else:
             out.info["init"] = init_label
+            out.info["labels"] = labels
             out.info["rung"] = backend.name
             out.info["selection_note"] = backend.fallback_reason
             return out
@@ -726,6 +752,7 @@ def fit(
         )
     out = _fit_cpu(x, k, init_centroids=seeds(), **options)
     out.info["init"] = init_label
+    out.info["labels"] = labels
     out.info["memory_estimate_bytes"] = memory_estimate
     if fallback is not None:
         out.info["fallback_code"], out.info["fallback_reason"] = fallback
@@ -766,6 +793,7 @@ def _fit_cpu(
     init_centroids: np.ndarray | None,
     unused_threshold: float,
     max_points_per_centroid: int | None,
+    train_labels: bool = False,
 ) -> FitOutput:
     engine = cpu_engine()
     n, d = x.shape
@@ -778,17 +806,23 @@ def _fit_cpu(
         nepochs=nepochs,
         seed=int(seed),
         spherical=spherical,
-        capture_assignments=False,
+        capture_assignments=train_labels,
         unused_threshold=unused_threshold,
         **extra,
     )
     with cpu_threads_for(float(n) * k * d):
-        centroids, _ = em.train(x, init_centroids=init_centroids)
+        centroids, captured = em.train(x, init_centroids=init_centroids)
         train_ns = time.perf_counter_ns() - start
         centroids = np.ascontiguousarray(centroids, dtype=np.float32)
-        start = time.perf_counter_ns()
-        scores, labels = em.assign(x)
-        assign_ns = time.perf_counter_ns() - start
+        scores: np.ndarray | None = None
+        assign_ns = 0
+        if train_labels:
+            labels = _captured_labels(captured, n)
+        else:
+            start = time.perf_counter_ns()
+            scores, labels = em.assign(x)
+            assign_ns = time.perf_counter_ns() - start
+            scores = np.asarray(scores, dtype=np.float32)
     info = _base_info(n, k, unused_threshold, max_points_per_centroid)
     info.update(_engine_report(em, nepochs))
     recipe = info["recipe"]
@@ -802,9 +836,17 @@ def _fit_cpu(
             "assignment_backend": recipe.get("assignment_backend", recipe.get("backend")),
         }
     )
-    return FitOutput(
-        centroids, np.asarray(labels, dtype=np.int64), "cpu", "fp32", info, np.asarray(scores, dtype=np.float32)
-    )
+    return FitOutput(centroids, np.asarray(labels, dtype=np.int64), "cpu", "fp32", info, scores)
+
+
+def _captured_labels(captured: Any, n: int) -> np.ndarray:
+    """The engine's last-pass labels as int64. A row without one is an engine problem, never returned
+    as -1 (as an index, that picks the last centroid)."""
+    labels = None if captured is None else np.asarray(captured, dtype=np.int64)
+    if labels is None or labels.shape != (n,) or (labels < 0).any():
+        msg = "the e-means engine did not return a training label for every row"
+        raise RuntimeError(msg)
+    return labels
 
 
 @contextlib.contextmanager
@@ -850,6 +892,7 @@ def _fit_gpu(
     memory_budget: tuple[float, bool] = (1.0, False),
     memory_strict: bool = False,
     attempt: dict[str, Any] | None = None,
+    train_labels: bool = False,
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
     (a plain ``Emeans`` casts FP32 input to BF16 by default), BF16/FP16 through ``Emeans``, and
@@ -873,7 +916,7 @@ def _fit_gpu(
         "nepochs": nepochs,
         "seed": int(seed),
         "spherical": spherical,
-        "capture_assignments": False,
+        "capture_assignments": train_labels,  # the engine's memory estimate counts them
         "unused_threshold": unused_threshold,
     }
     if max_points_per_centroid is not None:
@@ -898,7 +941,9 @@ def _fit_gpu(
         budget=memory_budget,
         mpc=max_points_per_centroid,
         strict=memory_strict,
-        steps=_steps_outside_training(module, torch, n, d, k, spherical, assignment_backend, centered),
+        steps=_steps_outside_training(
+            module, torch, n, d, k, spherical, assignment_backend, centered, labelling=not train_labels
+        ),
     )
     try:
         estimate = check()
@@ -927,23 +972,28 @@ def _fit_gpu(
             em = module.QuantizedEmeans(d, k, quantizer=cast, **common)
         with _deterministic(torch, deterministic):
             start = time.perf_counter_ns()
-            centroids, _ = em.train(x_gpu, init_centroids=init_gpu)
+            centroids, captured = em.train(x_gpu, init_centroids=init_gpu)
             torch.cuda.synchronize()
             train_ns = time.perf_counter_ns() - start
         centroids_np = np.ascontiguousarray(centroids.detach().float().cpu().numpy(), dtype=np.float32)
         report = _engine_report(em, nepochs)
         recipe = report["recipe"]
-        x_gpu = init_gpu = em = centroids = None  # labelling uploads rows again: free training's memory first
-        start = time.perf_counter_ns()
-        scores, labels = gpu_assign_scored(
-            centroids_np,
-            x,
-            spherical=spherical,
-            unused=unused_threshold,
-            assignment_backend=assignment_backend,
-            engine=engine,
-        )
-        assign_ns = time.perf_counter_ns() - start
+        scores: np.ndarray | None = None
+        assign_ns = 0
+        if train_labels:
+            labels = _captured_labels(None if captured is None else captured.cpu().numpy(), n)
+        x_gpu = init_gpu = em = centroids = captured = None  # labelling uploads rows again: free training's memory
+        if not train_labels:
+            start = time.perf_counter_ns()
+            scores, labels = gpu_assign_scored(
+                centroids_np,
+                x,
+                spherical=spherical,
+                unused=unused_threshold,
+                assignment_backend=assignment_backend,
+                engine=engine,
+            )
+            assign_ns = time.perf_counter_ns() - start
         used = str(recipe.get("representation", precision)).removeprefix("torch.")
         used = {"float32": "fp32", "bfloat16": "bf16", "float16": "fp16"}.get(used, used)
         if centered:
@@ -1015,12 +1065,21 @@ def _label_bytes(
 
 
 def _steps_outside_training(
-    module: Any, torch: Any, n: int, d: int, k: int, spherical: bool, assignment_backend: str | None, centered: bool
+    module: Any,
+    torch: Any,
+    n: int,
+    d: int,
+    k: int,
+    spherical: bool,
+    assignment_backend: str | None,
+    centered: bool,
+    labelling: bool = True,
 ) -> dict[str, int]:
-    """GPU memory needed by the steps of a fit that the engine's training estimate does not count."""
+    """GPU memory needed by the steps of a fit that the engine's training estimate does not count.
+    ``labelling=False``: the labels captured in training are returned, and no labelling pass runs."""
     return {
         "fitting the centre": _center_fit_bytes(n, d) if centered else 0,
-        "labelling": _label_bytes(module, torch, n, d, k, spherical, assignment_backend),
+        "labelling": _label_bytes(module, torch, n, d, k, spherical, assignment_backend) if labelling else 0,
     }
 
 

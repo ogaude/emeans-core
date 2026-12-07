@@ -7,6 +7,15 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `fit(labels="train")`: return the labels of the last training pass instead of labelling every row
+  again in FP32 (`labels="fp32"`, the default, unchanged). `scores` is then `None`, `assign_ns` 0, and
+  the GPU memory check leaves out the labelling step. It raises `ValueError` when the last pass would
+  not cover every row (`nepochs` below 1, or a `max_points_per_centroid` subset). `info["labels"]`
+  says which labels a run returned
+  ([#25](https://github.com/ogaude/emeans-core/issues/25)).
+
 ## [0.2.1] - 2026-12-07
 
 ### Added

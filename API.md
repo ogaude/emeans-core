@@ -213,12 +213,12 @@ scores and ids, and does not compare them with the batch.
 ### `fit`
 
 ```python
-fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False)
+fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, labels="fp32")
 ```
 
 e-means on prepared data (float32; unit rows when `spherical`), labelling every row. Returns a
-[`FitOutput`](#fitoutput). Labels always come from an FP32 assignment, whatever `precision`
-training used.
+[`FitOutput`](#fitoutput). By default, labels come from an FP32 assignment to the final centroids,
+whatever `precision` training used (see `labels`).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -238,11 +238,13 @@ training used.
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
 | `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
+| `labels` | `"fp32"` | New in 0.2.2. `"fp32"`: an FP32 assignment of every row to the final centroids. `"train"`: no such pass; the labels of the last training pass, with `scores` `None`. They were taken while the centroids still moved, in the training precision, so some rows are not with their nearest final centroid: meant for choosing which rows to compare, when the pairs are checked afterwards. Needs `nepochs >= 1` and training on every row |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, a
-`max_points_per_centroid` that is not a positive integer, or NaN or infinite values in `x`
-(naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
+`max_points_per_centroid` that is not a positive integer, an unknown `labels`, `labels="train"` with
+`nepochs` below 1 or a `max_points_per_centroid` subset smaller than `n` (some rows would have no
+label), or NaN or infinite values in `x` (naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
 when no GPU rung passes its probe, when `cpu_fallback` is not `True`. `GpuMemoryError` with
 `gpu_memory_strict=True` (above). A GPU run that fails when the CPU is not allowed raises its own error.
 
@@ -253,11 +255,11 @@ Result of one clustering run (a frozen dataclass).
 | Field | Meaning |
 |---|---|
 | `centroids` | FP32 centroids, `(k, d)` |
-| `labels` | int64 nearest-centroid id of each row, from an FP32 assignment, `(n,)` |
+| `labels` | int64 cluster id of each row, `(n,)`: the nearest centroid from an FP32 assignment, or with `labels="train"` the row's cluster in the last training pass |
 | `backend` | `"cpu"` or `"gpu"`: where training ran |
 | `precision` | Precision training ran in (always `"fp32"` on the CPU) |
 | `info` | The [run report](#run-report) |
-| `scores` | float32 score of each row against its centroid, from the same assignment as `labels`: inner product when `spherical=True` (the cosine similarity for unit rows), otherwise squared Euclidean distance, `(n,)` |
+| `scores` | float32 score of each row against its centroid, from the same assignment as `labels`: inner product when `spherical=True` (the cosine similarity for unit rows), otherwise squared Euclidean distance, `(n,)`. `None` with `labels="train"` |
 
 ### Run report
 
@@ -276,11 +278,12 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `recipe` | e-means' full recipe (a dict) |
 | `unused_threshold` | The revival threshold used |
 | `n_train` | Rows trained on (`n`, or the `max_points_per_centroid` subset) |
-| `train_ns`, `transfer_ns`, `assign_ns` | Training, host-to-GPU copy (GPU only) and labelling times, in nanoseconds |
+| `train_ns`, `transfer_ns`, `assign_ns` | Training, host-to-GPU copy (GPU only) and labelling times, in nanoseconds (`assign_ns` is 0 with `labels="train"`) |
+| `labels` | Which labels the run returned: `"fp32"` or `"train"` (`fit`'s `labels`; always `"fp32"` in `dedup`) |
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
-| `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
+| `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
 
