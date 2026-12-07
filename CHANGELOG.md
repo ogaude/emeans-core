@@ -15,9 +15,22 @@ the minor version.
   not cover every row (`nepochs` below 1, or a `max_points_per_centroid` subset). `info["labels"]`
   says which labels a run returned
   ([#25](https://github.com/ogaude/emeans-core/issues/25)).
+- `DedupReport.info["check_fallback_code"]`, next to `check_fallback_reason`: `"no_gpu"`,
+  `"gpu_memory"` (over the memory budget, or out of memory) or `"gpu_error"`.
+
+### Changed
+
+- `dedup` applies `gpu_memory_fraction` and `gpu_memory_strict` to the duplicate check and its
+  neighbour-cluster lookup, not only to clustering. A step over budget goes to the CPU when
+  `cpu_fallback` allows it (the default with `device="auto"`); otherwise it runs on the GPU anyway, or
+  raises `GpuMemoryError` with `gpu_memory_strict=True`. Which rows are dropped does not depend on it.
+- The `rocm` extra asks for emeans-rocm 0.2.12 or later, whose memory estimate covers every
+  precision and training subsets. An installed 0.2.5 or later is still accepted as the GPU engine.
 
 ### Fixed
 
+- `dedup` returns the GPU memory its duplicate check reserved to the driver when the check ends, as
+  `fit` does. Before, torch's allocator kept it until something else emptied its cache.
 - `fit` (and `dedup` when it clusters) rejects a `nepochs` that is zero, negative, infinite or NaN
   with a `ValueError`. Such values raised unrelated engine errors (`ZeroDivisionError` for 0), with
   `device="auto"` on a GPU after a misleading warning that the GPU had failed.

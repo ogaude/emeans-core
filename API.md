@@ -90,8 +90,8 @@ See the README's "How the duplicate check works" for recall and cost.
 | `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
-| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
-| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check and its neighbour-cluster lookup are not covered: they fall back to the CPU when they fail |
+| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`) |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -111,7 +111,9 @@ faster at that size than starting a GPU. A GPU device is still checked for it: w
 GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
-started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`. A
+started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer), reported in
+`info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
+reserved on the GPU is returned to the driver when it ends. A
 given `backend` takes precedence over `device`: with `exact=True` or `blocking=`, its kind
 decides where the check runs; clustering runs check where clustering ran; small inputs and a single
 small cluster stay on the CPU whatever the backend, and the small-input check of a GPU `device` is
@@ -130,7 +132,8 @@ a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe
 `cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
-`GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate is over budget.
+`GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate, or that of the duplicate
+check or its lookup, is over budget.
 
 An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
 types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
@@ -161,7 +164,8 @@ What a check keeps and drops (a dataclass).
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check or its neighbour-cluster lookup failed, or a GPU device with `cpu_fallback=True` found no usable GPU of that kind |
+| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"gpu_error"` (it raised another error) |
+| `check_fallback_reason` | with `check_fallback_code` | A sentence explaining it |
 
 ### `DuplicateDrop`
 
@@ -293,7 +297,8 @@ New in 0.2.1. A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_stri
 uploaded, when a GPU run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
 memory and the CPU is not allowed. `estimate_bytes` is the estimate (as `memory_estimate_bytes` in the
 [run report](#run-report)) and `limit_bytes` the budget it exceeded; the message names the step that
-needs the memory: training, fitting the centre or labelling.
+needs the memory: training, fitting the centre or labelling, and in `dedup` (from 0.2.2) also the
+neighbour-cluster lookup or the duplicate check.
 
 ### `nearest_centroids`
 
