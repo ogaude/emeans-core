@@ -42,7 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # AMD GPUs: the emeans-rocm port. It does not install torch: install a ROCm build of torch first (see README).
-rocm = ["emeans-rocm>=0.2.5,<0.3"]
+rocm = ["emeans-rocm>=0.2.12,<0.3"]
 
 [project.urls]
 Source = "https://github.com/ogaude/emeans-core"

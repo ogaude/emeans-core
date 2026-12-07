@@ -22,7 +22,7 @@ import types
 import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
@@ -64,6 +64,8 @@ _CENTER_FIT_FIXED_BYTES = 64 << 20
 _LABEL_CHUNK = 65536
 _LABEL_FIXED_BYTES = {"triton": 64 << 20}
 _LABEL_FIXED_BYTES_OTHER = 128 << 20
+# Rows per upload when looking up the nearest centroids.
+_LOOKUP_CHUNK = 16384
 
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
@@ -413,12 +415,13 @@ FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gp
 
 class GpuMemoryError(RuntimeError):
     """Raised by ``fit`` and ``dedup`` with ``gpu_memory_strict=True``, before the data is uploaded,
-    when the memory estimate of a GPU run exceeds its budget and the CPU is not allowed."""
+    when the memory estimate of a GPU run (or of ``dedup``'s duplicate check) exceeds its budget and
+    the CPU is not allowed."""
 
     estimate_bytes: int
     """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
-    ``"bf16-centered"`` centre and labelling the rows (not with ``labels="train"``). The message names
-    the step."""
+    ``"bf16-centered"`` centre and labelling the rows (not with ``labels="train"``); in ``dedup``, also
+    the neighbour-cluster lookup or the duplicate check. The message names the step."""
     limit_bytes: int
     """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
 
@@ -1116,6 +1119,87 @@ def _estimate_covers_subsets() -> bool:
     return release > _SUBSET_ESTIMATE_SINCE or (release == _SUBSET_ESTIMATE_SINCE and not _is_prerelease(version))
 
 
+def _free_gpu_bytes(torch: Any) -> int:
+    """GPU memory this process can still allocate. Raises when the driver does not say."""
+    free, total = (int(size) for size in torch.cuda.mem_get_info())
+    # Memory torch's caching allocator holds for this process but does not use (left by an embedding
+    # model, say) is not free for the driver, but a run can reuse it.
+    with contextlib.suppress(Exception):
+        free += max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
+    # A cap set by the host application (set_per_process_memory_fraction) is not in the driver's figure.
+    try:
+        cap = float(torch.cuda.get_per_process_memory_fraction()) * total
+        free = min(free, max(0, int(cap) - int(torch.cuda.memory_allocated())))
+    except Exception as error:  # before torch 2.6 there is only the setter
+        logger.debug("a per-process GPU memory cap, if any, is not counted: %s", error)
+    return free
+
+
+class MemoryBudget(NamedTuple):
+    """The GPU memory ``dedup`` allows its duplicate check, as ``fit`` allows a clustering run."""
+
+    fraction: float
+    allow_cpu: bool
+    strict: bool
+
+
+def check_memory_refusal(step: str, need: Callable[[Any], int], budget: MemoryBudget | None) -> str | None:
+    """Why a step of the duplicate check must run on the CPU: its memory bound (``need(torch)``, in
+    bytes) exceeds the budget and the CPU is allowed. ``None``: run it on the GPU. Raises
+    ``GpuMemoryError`` over budget when the CPU is not allowed and the budget is strict. A bound that
+    cannot be computed never stops a check."""
+    if budget is None:
+        return None
+    try:
+        torch = _torch()
+        estimate, free = int(need(torch)), _free_gpu_bytes(torch)
+    except Exception as error:
+        logger.debug("GPU memory bound for %s unavailable: %s", step, error)
+        return None
+    limit = budget.fraction * free
+    if estimate <= limit:
+        return None
+    detail = (
+        f"GPU memory estimate for {step} ({_gib(estimate)}) exceeds {budget.fraction:g} of free GPU memory "
+        f"({_gib(free)})"
+    )
+    if budget.allow_cpu:
+        reason = f"{detail}; used the CPU"
+        warn_once("gpu-check-memory", "%s", reason)  # details of later refusals: info["check_fallback_reason"]
+        return reason
+    if budget.strict:
+        msg = f"{detail}; not run (gpu_memory_strict=True and the CPU fallback is off)"
+        raise GpuMemoryError(msg, estimate, int(limit))
+    logger.info("%s; running on the GPU anyway (the CPU fallback is off)", detail)
+    return None
+
+
+def check_error_code(error: BaseException) -> str:
+    """``check_fallback_code`` of a GPU check that raised ``error``."""
+    from emeans_core._select import _is_out_of_memory
+
+    return "gpu_memory" if _is_out_of_memory(error) or "out of memory" in str(error).lower() else "gpu_error"
+
+
+def release_gpu_memory() -> None:
+    """Return the memory torch's allocator holds unused to the driver. Never raises."""
+    with contextlib.suppress(Exception):
+        _torch().cuda.empty_cache()
+
+
+def lookup_bytes(torch: Any, n: int, d: int, k: int, m: int, chunk: int = _LOOKUP_CHUNK) -> int:
+    """Bound on the GPU memory ``nearest_centroids(backend="gpu")`` allocates (FP32)."""
+    from emeans_core import _assign
+
+    rows = min(n, chunk)
+    total = 4 * k * d + 2 * 4 * rows * d + _LABEL_FIXED_BYTES_OTHER  # a chunk is uploaded before the last is freed
+    if not fp32_matmul_reduced(torch):
+        return total + 4 * rows * k + 2 * 12 * rows * m  # products, then (value, id) of the nearest
+    candidates = min(k, m + _assign.EXTRA_CANDIDATES)
+    part = min(rows, max(1, _assign.EXACT_BYTES // (4 * max(candidates * d, k))))
+    return total + part * (4 * max(k, 2 * candidates * d) + 72 * candidates)
+
+
 def _memory_check(
     module: Any,
     torch: Any,
@@ -1146,20 +1230,10 @@ def _memory_check(
     fraction, allow_cpu = budget
     try:
         estimate = int(estimate_fn(em, n, torch.float16 if precision == "fp16" else torch.float32, "cuda"))
-        free, total = (int(size) for size in torch.cuda.mem_get_info())
+        free = _free_gpu_bytes(torch)
     except Exception as error:
         logger.debug("GPU memory estimate unavailable: %s", error)
         return None
-    # Memory torch's caching allocator holds for this process but does not use (left by an embedding
-    # model, say) is not free for the driver, but training can reuse it.
-    with contextlib.suppress(Exception):
-        free += max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
-    # A cap set by the host application (set_per_process_memory_fraction) is not in the driver's figure.
-    try:
-        cap = float(torch.cuda.get_per_process_memory_fraction()) * total
-        free = min(free, max(0, int(cap) - int(torch.cuda.memory_allocated())))
-    except Exception as error:  # before torch 2.6 there is only the setter
-        logger.debug("a per-process GPU memory cap, if any, is not counted: %s", error)
     step = "training"
     for name, size in (steps or {}).items():
         if size > estimate:
@@ -1253,7 +1327,7 @@ def nearest_centroids(
     m: int,
     *,
     backend: str = "cpu",
-    chunk: int = 16384,
+    chunk: int = _LOOKUP_CHUNK,
     metric: Literal["ip", "l2"] = "ip",
     precision: Literal["fp32", "fp16"] = "fp32",
     check: bool = False,

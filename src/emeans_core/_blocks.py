@@ -20,6 +20,11 @@ import numpy as np
 from emeans_core import _backend
 
 KEPT = -1
+_CELL_BYTES = 64
+"""Bound on the bytes per cell of a GPU block: similarities and masks (about 8) and, if every cell is a
+pair, two sets of three int64 indexes (48) and the values read back (4)."""
+_GPU_FIXED_BYTES = 128 << 20
+"""Kernel workspaces and small index tensors."""
 
 
 class BlockSimilarities:
@@ -66,13 +71,17 @@ class BlockSimilarities:
                 self.whole = self.torch.from_numpy(self.x).to("cuda")
 
     def _fits_whole(self) -> bool:
-        if self.x.nbytes <= self.whole_bytes:
+        return self._uploads_whole(self.torch, self.x.nbytes)
+
+    @classmethod
+    def _uploads_whole(cls, torch: Any, nbytes: int) -> bool:
+        if nbytes <= cls.whole_bytes:
             return True
         try:
-            free, _ = self.torch.cuda.mem_get_info()
+            free, _ = torch.cuda.mem_get_info()
         except Exception:
             return False
-        return bool(self.x.nbytes <= free * self.vram_share)
+        return bool(nbytes <= free * cls.vram_share)
 
     def _rows(self, idx: np.ndarray) -> Any:
         torch = self.torch
@@ -209,6 +218,25 @@ def _cluster_blocks(
     return blocks_v, blocks_h
 
 
+def _pairs_bytes(
+    torch: Any, x: np.ndarray, blocks_v: Sequence[Parts], blocks_h: Sequence[Parts], max_elements: int
+) -> int:
+    """Bound on the GPU memory ``BlockSimilarities.pairs`` allocates over the packed blocks, from the
+    sizes of its tensors. ``_pack`` keeps a group within ``max_elements`` unless one block exceeds it."""
+    d = x.shape[1]
+    sizes = [(_size(v), _size(h)) for v, h in zip(blocks_v, blocks_h, strict=True)]
+    sizes = [(nv, nh) for nv, nh in sizes if nv and nh]
+    if not sizes:
+        return 0
+    # A group pads its blocks to its largest one, so it never exceeds (blocks) x (largest block).
+    count, widest_v, widest_h = len(sizes), max(nv for nv, _ in sizes), max(nh for _, nh in sizes)
+    cells = max(max(nv * nh for nv, nh in sizes), min(max_elements, count * widest_v * widest_h))
+    vectors = max(max((nv + nh) * d for nv, nh in sizes), min(max_elements, count * (widest_v + widest_h) * d))
+    uploaded = x.nbytes if BlockSimilarities._uploads_whole(torch, x.nbytes) else 0
+    # The gathered vectors, and the distinct rows they are gathered from when x is not uploaded whole.
+    return int(uploaded + (4 if uploaded else 8) * vectors + _CELL_BYTES * cells + _GPU_FIXED_BYTES)
+
+
 # ---------------------------------------------------------------------------- components
 
 
@@ -250,6 +278,7 @@ def components(
     device: str = "cpu",
     max_elements: int = 1 << 24,
     notes: dict[str, Any] | None = None,
+    budget: _backend.MemoryBudget | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Connected-pairs grouping: ``(absorber, score)`` for every row of ``x``, as ``leader_dedup``
     encodes them.
@@ -260,7 +289,8 @@ def components(
     keeps its earliest member: a reference row (lowest index) if it has one, otherwise the earliest
     row in ``order``; every other member drops, absorbed by that one, with its highest similarity
     to any member of the group as its score (its similarity to the kept row can be lower, since
-    groups are transitive). Pairs between reference rows are not compared.
+    groups are transitive). Pairs between reference rows are not compared. ``notes`` and ``budget``:
+    as in ``leader_dedup``.
     """
     from emeans_core._dedup_core import TOL, encode_ref
 
@@ -312,17 +342,28 @@ def components(
             np.maximum.at(row_max, i, s)
             np.maximum.at(row_max, j, s)
 
+    done = False
     if device == "gpu":
-        try:
-            scan(BlockSimilarities(both, float(cut), device="gpu"))
-        except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
-            _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
+        refused = _backend.check_memory_refusal(
+            "the duplicate check", lambda torch: _pairs_bytes(torch, both, blocks_v, blocks_h, max_elements), budget
+        )
+        if refused is not None:
             if notes is not None:
-                notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
-            forest = _Forest(n + n_ref)
-            row_max[:] = -np.inf
-            scan(BlockSimilarities(both, float(cut)))
-    else:
+                notes["check_fallback_code"], notes["check_fallback_reason"] = "gpu_memory", refused
+        else:
+            try:
+                scan(BlockSimilarities(both, float(cut), device="gpu"))
+                done = True
+            except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
+                _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
+                if notes is not None:
+                    notes["check_fallback_code"] = _backend.check_error_code(error)
+                    notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
+            if not done:  # outside the except block, whose traceback holds the check's tensors
+                _backend.release_gpu_memory()
+                forest = _Forest(n + n_ref)
+                row_max[:] = -np.inf
+    if not done:
         scan(BlockSimilarities(both, float(cut)))
 
     members = np.concatenate([np.arange(n_ref, dtype=np.int64), rows])

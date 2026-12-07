@@ -7,7 +7,6 @@ now saying "dedup", and a check that ``lengths`` has one entry per row.
 
 from __future__ import annotations
 
-import contextlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -268,16 +267,18 @@ def dedup(
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
             kind is usable. A GPU duplicate check that fails once started is always redone on the CPU
-            (same FP32 answer, as in 0.1), reported in ``info["check_fallback_reason"]``.
+            (same FP32 answer, as in 0.1), reported in ``info["check_fallback_code"]`` and
+            ``info["check_fallback_reason"]``.
             Fallbacks are reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).
-        gpu_memory_fraction: Share of the free GPU memory a clustering run may need (see ``fit``).
-        gpu_memory_strict: Raise ``GpuMemoryError`` when a clustering run (a re-split included) needs
-            more than that and may not use the CPU, instead of training anyway (see ``fit``). The
-            duplicate check itself (and its neighbour-cluster lookup) is not covered: it falls back to
-            the CPU when it fails.
+        gpu_memory_fraction: Share of the free GPU memory a clustering run (see ``fit``), the duplicate
+            check or its neighbour-cluster lookup may need. Over it, the step goes to the CPU when
+            ``cpu_fallback`` allows it.
+        gpu_memory_strict: Raise ``GpuMemoryError`` when one of them (a re-split included) needs more
+            than that and may not use the CPU, instead of running on the GPU anyway. A check that fails
+            once started is still redone on the CPU.
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -607,11 +608,19 @@ def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
             raise RuntimeError(msg)
         _backend.warn_once("dedup-no-gpu", "%s; the duplicate check runs on the CPU", msg)
         info["check_device"] = "cpu"
+        info["check_fallback_code"] = "no_gpu"
         info["check_fallback_reason"] = msg.split(" was requested but ", 1)[-1]
     elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:
         info["check_device"] = "cpu"
+
+
+def _memory_budget(s: _Settings) -> _backend.MemoryBudget:
+    """The budget of the duplicate check and its lookup: ``fit``'s rule (the CPU is allowed by
+    ``cpu_fallback``, or with ``None`` by ``device="auto"``)."""
+    allow_cpu = s.device == "auto" if s.cpu_fallback is None else bool(s.cpu_fallback)
+    return _backend.MemoryBudget(float(s.gpu_memory_fraction), allow_cpu, bool(s.gpu_memory_strict))
 
 
 def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
@@ -646,16 +655,27 @@ def _probes(
     if m <= 0:
         return labels[:, None]
     near = None
+    refused = None
     if backend == "gpu":
+        n, d = unit.shape
+        refused = _backend.check_memory_refusal(
+            "the neighbour-cluster lookup",
+            lambda torch: _backend.lookup_bytes(torch, n, d, k, m + 1),
+            _memory_budget(s),
+        )
+        if refused is not None:
+            info["check_device"] = "cpu"
+            info["check_fallback_code"], info["check_fallback_reason"] = "gpu_memory", refused
+    if backend == "gpu" and refused is None:
         try:
             near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu")
         except Exception as error:  # as for the check itself: the CPU takes over, from here on
             _backend.warn_once("gpu-probes", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"
+            info["check_fallback_code"] = _backend.check_error_code(error)
             info["check_fallback_reason"] = f"GPU neighbour-cluster lookup failed ({type(error).__name__}: {error})"
         if near is None:  # outside the except block, whose traceback holds the lookup's tensors
-            with contextlib.suppress(Exception):
-                _backend._torch().cuda.empty_cache()
+            _backend.release_gpu_memory()
     if near is None:
         near = _backend.nearest_centroids(unit, centroids, m + 1)
     probes = np.empty((len(unit), m + 1), dtype=np.int64)
@@ -741,12 +761,15 @@ def _analyse(
     check = info.get("check_device") or ("gpu" if backend == "gpu" else "cpu")
     info["check_device"] = check
     info["grouping"] = s.grouping
+    budget = _memory_budget(s)
 
     def run(
         xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray]:
         if s.grouping == "components":
-            return components(xs, rows, ps, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info)
+            return components(
+                xs, rows, ps, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info, budget=budget
+            )
         return leader_dedup(
             xs,
             rows,
@@ -758,15 +781,20 @@ def _analyse(
             device=check,
             notes=info,
             tie_break=s.tie_break,
+            budget=budget,
         )
 
-    if s.types is None:
-        sub_absorber, sub_score = run(unit, order, probes, ref_x, ref_labels)
-    else:
-        sub_absorber, sub_score = _by_type(s, unit, probes, order, ref_x, ref_labels, run)
-        info["types"] = len(set(map(str, s.types)))
+    try:
+        if s.types is None:
+            sub_absorber, sub_score = run(unit, order, probes, ref_x, ref_labels)
+        else:
+            sub_absorber, sub_score = _by_type(s, unit, probes, order, ref_x, ref_labels, run)
+            info["types"] = len(set(map(str, s.types)))
+    finally:
+        if check == "gpu":  # once, not per type: a long-lived process must not keep the check's memory
+            _backend.release_gpu_memory()
     if check == "gpu" and info.get("check_fallback_reason"):
-        info["check_device"] = "cpu"  # the GPU check failed and the CPU redid it
+        info["check_device"] = "cpu"  # the GPU check failed or was over budget, and the CPU did it
     visited = np.zeros(n, dtype=bool)
     visited[order] = True
     absorber[visited] = sub_absorber[visited]
