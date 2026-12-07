@@ -81,6 +81,11 @@ within 0.004% of the FP32 CPU fit in every run). End-to-end times are within -3%
 2026-12-05. The fp16 run at 1,000,000 x 1024 was repeated: 9.2 s the first time (training time
 unchanged; probably host memory pressure, as on 2026-12-05), 7.9 s the second; both records stay
 in the file. The CPU reference of those tables is the CPU-only run of 2026-12-05.
+
+The GPU selection workload was run again on 2026-12-07 at emeans-core commit `c05babc`, development
+code after 0.2.0 (its table still says 0.2.0), with emeans-rocm 0.2.13: the memory check now covers
+the whole fit, and takes about 0.26 ms instead of 0.09. Both source trees were slower than on
+2026-12-05 (first fit: 0.1.1 at 1.73 s against 1.58 s).
 """
 
 
@@ -525,7 +530,7 @@ def selection(records: list[dict[str, Any]]) -> list[str]:
         ]
     memory = [r for r in ok if r["workload"] == "selection-memory"]
     if memory:
-        out += ["GPU memory check alone (estimate and free-memory query), warm process:", ""]
+        out += ["GPU memory check alone (estimates of every step and free-memory query), warm process:", ""]
         out += ["| n | d | k | estimate | check time |", "|---|---|---|---|---|"]
         for record in memory:
             if _latest(memory, n=record["params"]["n"]) is not record:

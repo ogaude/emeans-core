@@ -408,10 +408,10 @@ first `"auto"` rungs pick what 0.1 picked, so results at default settings are th
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 0.9 s on its own in a fresh process, but the first GPU fit pays only
-about 0.23 s more than with 0.1.1 (1.81 s against 1.58 s for 1,000 rows), because the probe also
+`rocm-triton` rung takes about 1.0 s on its own in a fresh process, but the first GPU fit pays only
+about 0.28 s more than with 0.1.1 (2.02 s against 1.73 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
-before, and the memory check takes well under a millisecond. Other GPUs and engines were not measured.
+before, and the memory check takes about 0.3 ms. Other GPUs and engines were not measured.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
 following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
