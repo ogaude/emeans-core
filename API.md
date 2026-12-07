@@ -160,7 +160,7 @@ What a check keeps and drops (a dataclass).
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Re-splitting rounds (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check failed, or a GPU device with `cpu_fallback=True` found no usable GPU of that kind |
+| `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check or its neighbour-cluster lookup failed, or a GPU device with `cpu_fallback=True` found no usable GPU of that kind |
 
 ### `DuplicateDrop`
 
@@ -235,7 +235,7 @@ training used.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here (50% with its graph replay: `0.66`). No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
@@ -279,16 +279,17 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
-| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs, or with `precision="bf16-centered"` what fitting the centre needs when that is more (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
+| `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
 
 ### `GpuMemoryError`
 
 A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_strict=True`, before the data is
-uploaded, when a GPU training run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
-memory and the CPU is not allowed. `estimate_bytes` is the estimate and `limit_bytes` the budget it
-exceeded.
+uploaded, when a GPU run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
+memory and the CPU is not allowed. `estimate_bytes` is the estimate (as `memory_estimate_bytes` in the
+[run report](#run-report)) and `limit_bytes` the budget it exceeded; the message names the step that
+needs the memory: training, fitting the centre or labelling.
 
 ### `nearest_centroids`
 

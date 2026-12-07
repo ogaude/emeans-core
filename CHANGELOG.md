@@ -16,13 +16,30 @@ the minor version.
 - The GPU memory check covers `precision="bf16-centered"` and `max_points_per_centroid` subsets
   with emeans-rocm 0.2.12 or later, so such a run can now go to the CPU
   (`fallback_code="gpu_memory"`) when `cpu_fallback` allows it. Earlier emeans-rocm versions still
-  skip the check for them. For `bf16-centered` the estimate also counts fitting the centre, which
-  emeans-rocm's estimate leaves out and which can need more memory than training.
+  skip the check for them.
+
+### Changed
+
+- The GPU memory check covers the whole run. emeans-rocm's estimate is for training only; fitting
+  the `bf16-centered` centre and labelling the rows can need more, and the largest of the three now
+  counts (and is `info["memory_estimate_bytes"]`). The message names the step.
+- `fit` frees the training data on the GPU before it labels the rows, which lowers the peak memory
+  of runs where labelling needed the most.
+- k-means++ seeding runs after the GPU memory check, so a refused run does not wait for it.
+
+### Fixed
+
+- The GPU memory check respects a cap set with `torch.cuda.set_per_process_memory_fraction`.
+- `dedup`: a GPU failure while looking up neighbouring clusters no longer ends the call. The CPU
+  does the lookup and the check, and `info["check_fallback_reason"]` says why.
+- Pre-release versions of emeans-rocm are compared correctly (`0.2.11rc1` counted as later than
+  0.2.12).
 
 ### Documentation
 
 - The memory estimate bounds allocated memory, not what torch reserves: README and API.md give the
-  `gpu_memory_fraction` that leaves the headroom emeans-rocm advises (0.8). The default stays 1.0.
+  `gpu_memory_fraction` that leaves the headroom emeans-rocm advises (0.8, or 0.66 with graph
+  replay, the default on NVIDIA GPUs). The default stays 1.0.
 
 ## [0.2.0] - 2026-12-06
 

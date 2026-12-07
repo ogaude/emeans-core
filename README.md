@@ -323,9 +323,12 @@ candidates. The CHANGELOG lists the details.
   warning), and otherwise trains on the GPU anyway (logged at info level). With
   `gpu_memory_strict=True` it raises `GpuMemoryError` instead of training anyway, before the
   upload, with the estimate and the budget (`estimate_bytes`, `limit_bytes`). The estimate is
-  reported in `info["memory_estimate_bytes"]`. It bounds the memory training allocates, and torch
-  reserves more than that: emeans-rocm advises leaving 25% above it, which is
-  `gpu_memory_fraction=0.8` (50% with its opt-in graph replay: `0.66`). Use emeans-rocm 0.2.12 or
+  reported in `info["memory_estimate_bytes"]`. It covers the whole run: training, fitting the
+  `bf16-centered` mean and labelling the rows, whichever needs the most. It bounds the memory the
+  run allocates, and torch reserves more than that: emeans-rocm advises leaving 25% above it, which
+  is `gpu_memory_fraction=0.8`, or 50% with its graph replay, which is `0.66`. Graph replay is the
+  default on NVIDIA GPUs and opt-in on AMD ones (`EMEANS_ROCM_GRAPH_REPLAY=1`). A cap set with
+  `torch.cuda.set_per_process_memory_fraction` counts as the limit of the free memory. Use emeans-rocm 0.2.12 or
   later for this check: its estimate counts memory that earlier versions missed, and covers
   `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked with
   earlier versions. There is no check with stock faiss (no estimate). A missing or failing estimate

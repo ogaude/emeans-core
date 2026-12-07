@@ -7,11 +7,13 @@ first use, once per process, under a lock.
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib
 import importlib.metadata
 import importlib.util
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -50,9 +52,17 @@ EMEANS_ROCM_SUPPORTED = (0, 2, 5), (0, 3, 0)
 # First emeans-rocm whose memory_estimate counts the copy of a max_points_per_centroid subset.
 _SUBSET_ESTIMATE_SINCE = (0, 2, 12)
 # GPU memory for fitting the bf16-centered cast, next to the uploaded rows: the engine averages the
-# sample in FP64. Measured at 9 bytes per sampled value plus 32 MiB (ROCm); rounded up.
+# sample in FP64. Measured on ROCm for 1 to 100,000 rows and 1 to 4096 dimensions: the FP64 copy, and
+# a reduction workspace of up to 2 bytes per value or 64 KiB per dimension. The fixed part covers the
+# 32 MiB BLAS workspace torch keeps once any product ran (a backend probe, training).
 _CENTER_FIT_BYTES_PER_VALUE = 10
+_CENTER_FIT_BYTES_PER_DIM = 64 << 10
 _CENTER_FIT_FIXED_BYTES = 64 << 20
+# Rows labelled per upload after training, and what labelling needs beyond its tensors (the same BLAS
+# workspace, kernel workspaces): measured up to 35 MiB with Triton and 93 MiB otherwise (ROCm).
+_LABEL_CHUNK = 65536
+_LABEL_FIXED_BYTES = {"triton": 64 << 20}
+_LABEL_FIXED_BYTES_OTHER = 128 << 20
 
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
@@ -147,12 +157,14 @@ def _dist_version(name: str) -> str | None:
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
+    """The release numbers: ``"0.2.11rc1"`` is ``(0, 2, 11)``."""
     parts: list[int] = []
     for piece in version.split("+")[0].split("."):
-        digits = "".join(ch for ch in piece if ch.isdigit())
-        if not digits:
+        digits = re.match("[0-9]*", piece)[0]  # type: ignore[index]  # always matches
+        if digits:
+            parts.append(int(digits))
+        if digits != piece:  # a pre-release or development suffix ends the release numbers
             break
-        parts.append(int(digits))
     return tuple(parts)
 
 
@@ -390,10 +402,11 @@ FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gp
 
 class GpuMemoryError(RuntimeError):
     """Raised by ``fit`` and ``dedup`` with ``gpu_memory_strict=True``, before the data is uploaded,
-    when the memory estimate of a GPU training run exceeds its budget and the CPU is not allowed."""
+    when the memory estimate of a GPU run exceeds its budget and the CPU is not allowed."""
 
     estimate_bytes: int
-    """The engine's estimate of the GPU memory training needs."""
+    """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
+    ``"bf16-centered"`` centre and labelling the rows. The message names the step."""
     limit_bytes: int
     """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
 
@@ -582,7 +595,8 @@ def fit(
     GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
     whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
     allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway, or raises
-    ``GpuMemoryError`` before the upload with ``gpu_memory_strict=True``; the estimate is reported in
+    ``GpuMemoryError`` before the upload with ``gpu_memory_strict=True``; the estimate, which also
+    covers fitting the ``"bf16-centered"`` centre and labelling, is reported in
     ``info["memory_estimate_bytes"]``. Without an estimate (``None`` there) nothing is checked,
     strict or not: stock faiss, and, before emeans-rocm 0.2.12, ``precision="bf16-centered"`` and
     ``max_points_per_centroid`` subsets. ``_init_centroids`` (private, for
@@ -639,22 +653,22 @@ def fit(
     if nepochs is None:
         nepochs = SMALL_NEPOCHS if small else 5.0
     x = np.ascontiguousarray(x, dtype=np.float32)
-    init_centroids: np.ndarray | None
+    seeds: Callable[[], np.ndarray | None]  # called after the GPU memory check: k-means++ can be slow
     if _init_centroids is not None:
-        init_centroids = np.ascontiguousarray(_init_centroids, dtype=np.float32)
-        if init_centroids.shape != (k, d) or not np.isfinite(init_centroids).all():
-            msg = f"_init_centroids must be a finite ({k}, {d}) array, got shape {init_centroids.shape}"
+        given = np.ascontiguousarray(_init_centroids, dtype=np.float32)
+        if given.shape != (k, d) or not np.isfinite(given).all():
+            msg = f"_init_centroids must be a finite ({k}, {d}) array, got shape {given.shape}"
             raise ValueError(msg)
         init_label = "given"
+        seeds = lambda: given  # noqa: E731
     else:
-        init_used = resolve_init(init, n, k)
-        init_centroids = kmeans_plusplus(x, k, seed) if init_used == "k-means++" else None
-        init_label = init_used
+        init_label = resolve_init(init, n, k)
+        # cached: a CPU fallback reuses the seeds of the GPU run that failed
+        seeds = functools.cache(lambda: kmeans_plusplus(x, k, seed) if init_label == "k-means++" else None)
     options: dict[str, Any] = {
         "spherical": spherical,
         "seed": seed,
         "nepochs": nepochs,
-        "init_centroids": init_centroids,
         "unused_threshold": threshold,
         "max_points_per_centroid": max_points_per_centroid,
     }
@@ -670,6 +684,7 @@ def fit(
                 memory_budget=(float(gpu_memory_fraction), allow_cpu),
                 memory_strict=bool(gpu_memory_strict),
                 attempt=attempt,
+                seeds=seeds,
                 **options,
             )
         except _GpuMemoryRefused as refused:
@@ -694,7 +709,7 @@ def fit(
         warn_once(
             f"cpu-precision:{precision}", "precision %r is not available on the CPU backend; using fp32", precision
         )
-    out = _fit_cpu(x, k, **options)
+    out = _fit_cpu(x, k, init_centroids=seeds(), **options)
     out.info["init"] = init_label
     out.info["memory_estimate_bytes"] = memory_estimate
     if fallback is not None:
@@ -812,7 +827,7 @@ def _fit_gpu(
     precision: str,
     nepochs: float,
     deterministic: bool,
-    init_centroids: np.ndarray | None = None,
+    seeds: Callable[[], np.ndarray | None] | None = None,
     unused_threshold: float,
     max_points_per_centroid: int | None = None,
     assignment_backend: str | None = None,
@@ -868,10 +883,14 @@ def _fit_gpu(
             budget=memory_budget,
             mpc=max_points_per_centroid,
             strict=memory_strict,
-            at_least=_center_fit_bytes(n, d) if centered else 0,
+            steps={
+                "fitting the centre": _center_fit_bytes(n, d) if centered else 0,
+                "labelling": _label_bytes(module, torch, n, d, k, spherical, assignment_backend),
+            },
         )
         if attempt is not None:  # what the CPU fallback reports if training then fails
             attempt["memory_estimate"] = estimate
+        init_centroids = None if seeds is None else seeds()
         start = time.perf_counter_ns()
         # fp16: converted on the host during the copy, so the GPU never holds a float32 copy as well
         x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(
@@ -894,6 +913,7 @@ def _fit_gpu(
         centroids_np = np.ascontiguousarray(centroids.detach().float().cpu().numpy(), dtype=np.float32)
         report = _engine_report(em, nepochs)
         recipe = report["recipe"]
+        x_gpu = init_gpu = em = centroids = None  # labelling uploads rows again: free training's memory first
         start = time.perf_counter_ns()
         scores, labels = gpu_assign_scored(
             centroids_np,
@@ -942,8 +962,32 @@ def _centered_cast(module: Any, torch: Any, d: int) -> Any:
 def _center_fit_bytes(n: int, d: int) -> int:
     """GPU memory needed while the ``"bf16-centered"`` cast is fitted: the FP32 rows and the fit's
     temporaries. They are freed before training, whose estimate does not count them."""
-    sample = min(n, CENTER_SAMPLE_ROWS) * d
-    return 4 * n * d + _CENTER_FIT_BYTES_PER_VALUE * sample + _CENTER_FIT_FIXED_BYTES
+    per_dim = _CENTER_FIT_BYTES_PER_VALUE * min(n, CENTER_SAMPLE_ROWS) + _CENTER_FIT_BYTES_PER_DIM
+    return 4 * n * d + per_dim * d + _CENTER_FIT_FIXED_BYTES
+
+
+def _label_bytes(
+    module: Any, torch: Any, n: int, d: int, k: int, spherical: bool, assignment_backend: str | None
+) -> int:
+    """GPU memory ``gpu_assign_scored`` needs for one chunk of rows, once training's is freed."""
+    from emeans_core import _assign
+
+    rows = min(n, _LABEL_CHUNK)
+    total = 4 * rows * d + 2 * 4 * k * d  # FP32 rows; centroids and a working copy
+    if fp32_matmul_reduced(torch):  # the temporaries of _assign.exact_top, one slice at a time
+        gathered = min(k, 1 + _assign.EXTRA_CANDIDATES) * d
+        part = min(rows, max(1, _assign.EXACT_BYTES // (4 * max(gathered, k))))
+        return total + (2 if spherical else 3) * 4 * part * (k + gathered) + _LABEL_FIXED_BYTES_OTHER
+    used = None
+    with contextlib.suppress(Exception):  # unknown: counted like the native path, which needs the most
+        used = module.supported(
+            "cuda", torch.float32, spherical=spherical, backend=assignment_backend or "auto", d=d, k=k
+        )
+    if used not in _LABEL_FIXED_BYTES:
+        # The native path's row norms or distance tiles (two blocks of 4096 centroids), per engine chunk.
+        part = min(rows, max(8192, 2**26 // max(d, min(k, 4096))))
+        return total + 4 * part * max(d, min(k, 8192)) + _LABEL_FIXED_BYTES_OTHER
+    return total + _LABEL_FIXED_BYTES[used]
 
 
 def _unfitted_centered(module: Any, torch: Any, d: int, k: int, common: dict[str, Any]) -> Any:
@@ -977,12 +1021,12 @@ def _memory_check(
     budget: tuple[float, bool],
     mpc: int | None,
     strict: bool = False,
-    at_least: int = 0,
+    steps: dict[str, int] | None = None,
 ) -> int | None:
     """Compare the engine's training-memory estimate with the free GPU memory.
 
-    ``at_least``: bytes a step outside the engine's estimate needs at its own peak (the centre fit);
-    the larger of the two counts.
+    ``steps``: bytes needed by the steps before and after training, which the engine's estimate does
+    not count. No two steps overlap, so the largest need counts.
 
     Returns the estimate, or ``None`` when the engine has no ``memory_estimate`` (stock faiss), when
     training runs on a subset that the installed emeans-rocm does not count, or when the estimate
@@ -996,8 +1040,7 @@ def _memory_check(
     fraction, allow_cpu = budget
     try:
         estimate = int(estimate_fn(em, n, torch.float16 if precision == "fp16" else torch.float32, "cuda"))
-        estimate = max(estimate, at_least)
-        free = int(torch.cuda.mem_get_info()[0])
+        free, total = (int(size) for size in torch.cuda.mem_get_info())
     except Exception as error:
         logger.debug("GPU memory estimate unavailable: %s", error)
         return None
@@ -1005,13 +1048,19 @@ def _memory_check(
     # model, say) is not free for the driver, but training can reuse it.
     with contextlib.suppress(Exception):
         free += max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
+    # A cap set by the host application (set_per_process_memory_fraction) is not in the driver's figure.
+    with contextlib.suppress(Exception):
+        cap = float(torch.cuda.get_per_process_memory_fraction()) * total
+        free = min(free, max(0, int(cap) - int(torch.cuda.memory_allocated())))
+    step = "training"
+    for name, size in (steps or {}).items():
+        if size > estimate:
+            step, estimate = name, size
     limit = fraction * free
     if estimate <= limit:
-        logger.debug("GPU memory estimate for training %s, free %s", _gib(estimate), _gib(free))
+        logger.debug("GPU memory estimate for %s %s, free %s", step, _gib(estimate), _gib(free))
         return estimate
-    detail = (
-        f"GPU memory estimate for training ({_gib(estimate)}) exceeds {fraction:g} of free GPU memory ({_gib(free)})"
-    )
+    detail = f"GPU memory estimate for {step} ({_gib(estimate)}) exceeds {fraction:g} of free GPU memory ({_gib(free)})"
     if allow_cpu:
         raise _GpuMemoryRefused(f"{detail}; used the CPU", estimate)
     if strict:
@@ -1033,7 +1082,7 @@ def gpu_assign(
     x: np.ndarray,
     *,
     spherical: bool,
-    chunk: int = 65536,
+    chunk: int = _LABEL_CHUNK,
     unused: float | None = None,
     assignment_backend: str | None = None,
     engine: str | None = None,
@@ -1055,7 +1104,7 @@ def gpu_assign_scored(
     x: np.ndarray,
     *,
     spherical: bool,
-    chunk: int = 65536,
+    chunk: int = _LABEL_CHUNK,
     unused: float | None = None,
     assignment_backend: str | None = None,
     engine: str | None = None,

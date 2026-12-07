@@ -282,13 +282,13 @@ def test_fit_runs_the_chosen_rung(monkeypatch: pytest.MonkeyPatch) -> None:
         out = _backend._fit_cpu(
             x,
             k,
+            init_centroids=kwargs["seeds"](),
             **{
                 key: kwargs[key]
                 for key in (
                     "spherical",
                     "seed",
                     "nepochs",
-                    "init_centroids",
                     "unused_threshold",
                     "max_points_per_centroid",
                 )
