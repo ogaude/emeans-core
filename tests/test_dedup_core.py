@@ -161,7 +161,7 @@ def test_probes_skip_own_cluster_and_pad() -> None:
             gpu_threshold=1e6,
             block_size=1024,
         )
-        probes = _dedup._probes(settings, unit, labels, centroids, "cpu")
+        probes = _dedup._probes(settings, unit, labels, centroids, "cpu", {})
         near = np.argsort(-(unit @ centroids.T), axis=1, kind="stable")[:, : neighbors + 1]
         for row in range(len(unit)):
             others = [int(c) for c in near[row] if c != labels[row]][:neighbors]

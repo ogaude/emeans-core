@@ -123,7 +123,17 @@ def test_auto_falls_back_to_cpu_when_gpu_fit_fails(
 
 def test_emeans_rocm_version_range(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_backend, "_find_spec", lambda name: True)
-    for version, ok in [("0.2.11", True), ("0.2.5", True), ("0.2.4", False), ("0.3.0", False)]:
+    for version, ok in [
+        ("0.2.11", True),
+        ("0.2.5", True),
+        ("0.2.4", False),
+        ("0.3.0", False),
+        ("0.3", False),
+        ("0.3rc1", False),
+        ("0.3.dev0", False),
+        ("0.3.0.dev0", False),
+        ("0.2.13rc1", True),
+    ]:
         monkeypatch.setattr(_backend, "_dist_version", lambda name, v=version: v)
         assert _backend.emeans_rocm_usable() is ok
 

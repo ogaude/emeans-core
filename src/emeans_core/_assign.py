@@ -94,6 +94,7 @@ def _exact_top_slice(
     c_sq = (c * c).sum(dim=1)
     key = ip if spherical else 2.0 * ip - c_sq[None, :]
     coarse_key, cand = torch.topk(key, t, dim=1)
+    del ip, key  # the largest temporaries when k is large: not needed next to the gathers below
     cand, _ = torch.sort(cand, dim=1)  # by id, so the stable sort below breaks ties by the lowest id
     picked = c[cand]
     if spherical:
@@ -101,6 +102,7 @@ def _exact_top_slice(
         exact_key = exact
     else:
         diff = rows[:, None, :] - picked
+        del picked
         exact = (diff * diff).sum(dim=2)
         exact_key = -exact
     order = torch.sort(exact_key, dim=1, descending=True, stable=True).indices[:, :m]

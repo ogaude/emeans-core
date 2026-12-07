@@ -149,7 +149,11 @@ def test_real_bf16_centered_trains_and_tracks_fp32() -> None:
     fp32 = fit(x, 16, spherical=True, device="gpu", seed=3)
     centered = fit(x, 16, spherical=True, device="gpu", seed=3, precision="bf16-centered")
     assert centered.precision == "bf16-centered"
-    assert centered.info["memory_estimate_bytes"] is None  # the estimate does not cover quantizers
+    version = _backend._dist_version("emeans-rocm")
+    if _backend.emeans_rocm_usable() and (version is None or _backend._version_tuple(version) >= (0, 2, 12)):
+        assert centered.info["memory_estimate_bytes"] > fp32.info["memory_estimate_bytes"]
+    else:  # stock faiss has no estimate; older emeans-rocm refuses quantizers
+        assert centered.info["memory_estimate_bytes"] is None
     assert adjusted_rand_score(fp32.labels, centered.labels) >= 0.9
 
 

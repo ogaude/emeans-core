@@ -7,6 +7,7 @@ now saying "dedup", and a check that ``lengths`` has one entry per row.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -181,6 +182,7 @@ class _Settings:
     unused_threshold: float | None = None
     backend: Any = None
     gpu_memory_fraction: float = 1.0
+    gpu_memory_strict: bool = False
     tie_break: str = "probe"
     ids: Sequence[Any] | None = None
     exact: bool = False
@@ -217,6 +219,7 @@ def dedup(
     unused_threshold: float | None = None,
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
+    gpu_memory_strict: bool = False,
     tie_break: Literal["probe", "index"] = "probe",
     ids: Sequence[Any] | None = None,
     exact: bool = False,
@@ -271,6 +274,10 @@ def dedup(
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).
         gpu_memory_fraction: Share of the free GPU memory a clustering run may need (see ``fit``).
+        gpu_memory_strict: Raise ``GpuMemoryError`` when a clustering run (a re-split included) needs
+            more than that and may not use the CPU, instead of training anyway (see ``fit``). The
+            duplicate check itself (and its neighbour-cluster lookup) is not covered: it falls back to
+            the CPU when it fails.
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -405,6 +412,7 @@ def dedup(
         unused_threshold=unused_threshold,
         backend=backend,
         gpu_memory_fraction=gpu_memory_fraction,
+        gpu_memory_strict=gpu_memory_strict,
         tie_break=tie_break,
         ids=ids,
         exact=exact,
@@ -437,6 +445,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         unused_threshold=s.unused_threshold,
         backend=s.backend,
         gpu_memory_fraction=s.gpu_memory_fraction,
+        gpu_memory_strict=s.gpu_memory_strict,
         _checked=True,  # dedup rejected NaN and infinite rows already
     )
 
@@ -629,12 +638,26 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
     return labels.astype(np.int64), centroids
 
 
-def _probes(s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str) -> np.ndarray:
+def _probes(
+    s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
+) -> np.ndarray:
     k = len(centroids)
     m = min(s.neighbor_clusters, k - 1)
     if m <= 0:
         return labels[:, None]
-    near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu" if backend == "gpu" else "cpu")
+    near = None
+    if backend == "gpu":
+        try:
+            near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu")
+        except Exception as error:  # as for the check itself: the CPU takes over, from here on
+            _backend.warn_once("gpu-probes", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
+            info["check_device"] = "cpu"
+            info["check_fallback_reason"] = f"GPU neighbour-cluster lookup failed ({type(error).__name__}: {error})"
+        if near is None:  # outside the except block, whose traceback holds the lookup's tensors
+            with contextlib.suppress(Exception):
+                _backend._torch().cuda.empty_cache()
+    if near is None:
+        near = _backend.nearest_centroids(unit, centroids, m + 1)
     probes = np.empty((len(unit), m + 1), dtype=np.int64)
     probes[:, 0] = labels
     # The nearest clusters other than the row's own, nearest first; padded with the own cluster.
@@ -695,7 +718,7 @@ def _analyse(
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
-    probes = _probes(s, unit, labels, centroids, backend)
+    probes = _probes(s, unit, labels, centroids, backend, info)
     ref_x = ref_labels = None
     ref_ids: Sequence[str] = []
     found = _reference_rows(s.reference, unit.shape[1]) if isinstance(s.reference, ReferenceVectors) else None

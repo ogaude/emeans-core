@@ -29,6 +29,7 @@ EXPECTED = {
     "EmbeddingCache",
     "ExternalMatches",
     "FitOutput",
+    "GpuMemoryError",
     "ReferenceVectors",
     "__version__",
     "as_matrix",
