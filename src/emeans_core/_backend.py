@@ -356,8 +356,8 @@ def gpu_engine(engine: str | None = None) -> Any:
     key = f"gpu_engine:{engine}"
     with _lock:
         if key not in _cache:
-            chosen = _default_engine()
-            name = "emeans_rocm" if engine is None and chosen[0] else "faiss.contrib.e_means"
+            chosen = _default_engine() if engine is None else (False, None)
+            name = "emeans_rocm" if chosen[0] else "faiss.contrib.e_means"
             _cache[key] = importlib.import_module(name)
             if engine is None:
                 _cache["default_engine"] = chosen

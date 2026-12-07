@@ -461,6 +461,16 @@ def test_reports_name_the_engine_that_was_loaded(monkeypatch: pytest.MonkeyPatch
     assert not _backend.runs_emeans_rocm("faiss")
 
 
+def test_the_stock_engine_does_not_check_emeans_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode() -> bool:
+        raise AssertionError("emeans-rocm was checked (and may warn) for the stock engine")
+
+    monkeypatch.setattr(_backend, "_cache", {})
+    monkeypatch.setattr(_backend, "emeans_rocm_usable", explode)
+    monkeypatch.setattr(_backend.importlib, "import_module", lambda name: name)
+    assert _backend.gpu_engine("faiss") == "faiss.contrib.e_means"
+
+
 def test_the_hint_is_in_the_run_report(monkeypatch: pytest.MonkeyPatch) -> None:
     def on_gpu(x: np.ndarray, k: int, **kwargs: Any) -> Any:
         options = {
