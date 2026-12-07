@@ -191,7 +191,8 @@ with the code). In short:
   integrations. Modules whose name starts with an underscore are private.
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
-Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions. 0.2 changes no result at
+Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
+`gpu_memory_strict` and `GpuMemoryError`). 0.2 changes no result at
 default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
@@ -322,8 +323,9 @@ candidates. The CHANGELOG lists the details.
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows. The estimate is in `info["memory_estimate_bytes"]`.
   - Over `gpu_memory_fraction` (default 1.0) of the free GPU memory, the run goes to the CPU when
-    `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a warning). Otherwise it trains on
-    the GPU anyway (logged at info level), or, with `gpu_memory_strict=True`, raises
+    `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with one warning per
+    process; `info["fallback_reason"]` has each run's details). Otherwise it trains on
+    the GPU anyway (logged at info level), or, with `gpu_memory_strict=True` (new in 0.2.1), raises
     `GpuMemoryError` before the upload, with the estimate and the budget (`estimate_bytes`,
     `limit_bytes`).
   - Free memory includes what torch's allocator holds for the process but does not use. A cap set

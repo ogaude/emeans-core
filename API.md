@@ -6,7 +6,8 @@ precision are chosen, and gives worked examples; this file is the reference.
 
 The public API is `emeans_core.__all__`, plus the `emeans_core.env` and `emeans_core.cache`
 modules. Modules whose name starts with an underscore are private. Versioning is semantic; while
-in 0.x a breaking change bumps the minor version, so integrations pin `emeans-core>=0.2,<0.3`.
+in 0.x a breaking change bumps the minor version, so integrations pin `emeans-core>=0.2,<0.3`
+(or a later 0.2 release as the floor, for names marked as new in it).
 `tests/test_api_doc.py` checks that every public name is documented here, that each signature
 below matches the code, and that the run report lists every key.
 
@@ -90,7 +91,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
-| `gpu_memory_strict` | `False` | `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check and its neighbour-cluster lookup are not covered: they fall back to the CPU when they fail |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check and its neighbour-cluster lookup are not covered: they fall back to the CPU when they fail |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -147,7 +148,7 @@ What a check keeps and drops (a dataclass).
 | `cluster_ids` | Each row's blocking cluster: the given labels with `blocking=`, all 0 when no clustering ran |
 | `num_clusters` | Number of blocking clusters: `k` with `blocking=`, 1 when no clustering ran, 0 for an empty input |
 | `backend` | Where clustering ran: `"cpu"`, `"gpu"`, or `"none"` (no clustering) |
-| `info` | The run report: the [clustering run report](#run-report) when clustering ran, plus the keys below |
+| `info` | The run report: the [clustering run report](#run-report) when clustering ran, plus the keys below. It describes the first clustering run; if only a re-split fell back to the CPU, `fallback_code` and `fallback_reason` are the re-split's and the other keys still the first run's |
 
 `info` keys of `dedup`:
 
@@ -236,7 +237,7 @@ training used.
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
 | `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
-| `gpu_memory_strict` | `False` | `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, a
@@ -285,7 +286,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 
 ### `GpuMemoryError`
 
-A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_strict=True`, before the data is
+New in 0.2.1. A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_strict=True`, before the data is
 uploaded, when a GPU run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
 memory and the CPU is not allowed. `estimate_bytes` is the estimate (as `memory_estimate_bytes` in the
 [run report](#run-report)) and `limit_bytes` the budget it exceeded; the message names the step that

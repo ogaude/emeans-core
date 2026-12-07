@@ -22,13 +22,16 @@ the minor version.
 
 - The GPU memory check covers the whole run. emeans-rocm's estimate is for training only; fitting
   the `bf16-centered` centre and labelling the rows can need more, and the largest of the three now
-  counts (and is `info["memory_estimate_bytes"]`). The message names the step.
+  counts (and is `info["memory_estimate_bytes"]`). The message names the step. A run whose labelling
+  needs more than its training can therefore go to the CPU (`fallback_code="gpu_memory"`) where 0.2.0
+  trained it on the GPU, when `cpu_fallback` allows it.
 - `fit` frees the training data and the model on the GPU before it labels the rows, which lowers
   the peak memory of runs where labelling needed the most.
 - GPU labels ranked again in FP32 (when torch may run products in reduced precision, such as TF32)
   need less memory: temporaries are freed as soon as they are used. Results are unchanged.
-- k-means++ seeding runs after the GPU memory check, so a refused run does not wait for it.
-  The free memory is checked again after it.
+- k-means++ seeding runs after the GPU memory check, so `GpuMemoryError` normally comes without
+  waiting for it (a run sent to the CPU still needs the seeds). When the run may raise or go to the
+  CPU, the free memory is checked again after seeding.
 
 ### Fixed
 
@@ -45,8 +48,8 @@ the minor version.
   `gpu_memory_fraction` that leaves the headroom emeans-rocm advises (0.8, or 0.66 with graph
   replay, the default on NVIDIA GPUs). The default stays 1.0.
 - `API.md`: `info["resplits"]` counts the clusters that were split again, not the rounds.
-- Benchmarks: the GPU selection workload re-run (emeans-rocm 0.2.13): the memory check takes about
-  0.26 ms now that it covers the whole run (0.09 ms before).
+- Benchmarks: the GPU selection workload re-run with emeans-rocm 0.2.13: the memory check, now for the
+  whole run, takes about 0.26 ms (0.09 ms before, for training only and with emeans-rocm 0.2.11).
 
 ## [0.2.0] - 2026-12-06
 

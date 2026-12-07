@@ -81,7 +81,7 @@ Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured
 ## Changes
 
 Small commits with clear messages; update `CHANGELOG.md` under *Unreleased*. The integrations
-depend on `emeans_core.__all__` and on `emeans_core.env` and `emeans_core.cache`: a change there, or in results, is a breaking change while in 0.x
-(minor version bump). A change to the public API updates `API.md` in the same commit:
+depend on `emeans_core.__all__` and on `emeans_core.env` and `emeans_core.cache`: an incompatible change there, or a
+change of results, is a breaking change (minor version bump while in 0.x). A change to the public API updates `API.md` in the same commit:
 `tests/test_api_doc.py` fails when a public name, a signature, a dataclass field or a run report
 key is missing from it.
