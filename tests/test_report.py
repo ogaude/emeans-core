@@ -250,7 +250,7 @@ def _memory_check(
     cached: int = 0,
     strict: bool = False,
     steps: dict[str, int] | None = None,
-    cap: float = 1.0,
+    cap: float | None = 1.0,  # None: a torch without the getter
 ) -> int | None:
     torch = type("torch", (), {"float16": "f16", "float32": "f32"})()
     torch.cuda = type(
@@ -260,7 +260,7 @@ def _memory_check(
             "mem_get_info": staticmethod(lambda: (free, 2 * free)),
             "memory_reserved": staticmethod(lambda: 100 + cached),
             "memory_allocated": staticmethod(lambda: 100),
-            "get_per_process_memory_fraction": staticmethod(lambda: cap),
+            **({} if cap is None else {"get_per_process_memory_fraction": staticmethod(lambda: cap)}),
         },
     )()
     engine = _EstimatingEngine(estimate)
@@ -313,7 +313,19 @@ def test_strict_memory_check_raises_only_over_budget_without_the_cpu() -> None:
         _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=True, strict=True)
 
 
-@pytest.mark.parametrize(("version", "covered"), [("0.2.11", False), ("0.2.12", True), (None, True)])
+@pytest.mark.parametrize(
+    ("version", "covered"),
+    [
+        ("0.2.11", False),
+        ("0.2.11rc1", False),
+        ("0.2.12.dev0", False),
+        ("0.2.12rc1", False),
+        ("0.2.12", True),
+        ("0.2.12.post1", True),
+        ("0.2.13rc1", True),
+        (None, True),
+    ],
+)
 def test_memory_check_covers_subsets_from_emeans_rocm_0_2_12(
     monkeypatch: pytest.MonkeyPatch, version: str | None, covered: bool
 ) -> None:
@@ -438,6 +450,9 @@ def test_memory_check_respects_the_process_cap() -> None:
         ("0.2.12", (0, 2, 12)),
         ("0.2.12.dev3", (0, 2, 12)),
         ("0.2.13+local.1", (0, 2, 13)),
+        ("0.3", (0, 3, 0)),
+        ("0.3rc1", (0, 3, 0)),
+        ("0.3.dev0", (0, 3, 0)),
     ],
 )
 def test_version_tuple(version: str, expected: tuple[int, ...]) -> None:
@@ -449,6 +464,44 @@ def test_a_refused_run_is_not_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("seeded before the memory check")
 
     _fit_gpu_until_upload(monkeypatch, 4000 * MIB, memory_strict=True, seeds=seeds, raises=GpuMemoryError)
+
+
+def test_memory_is_checked_again_after_seeding(monkeypatch: pytest.MonkeyPatch) -> None:
+    def seeds() -> np.ndarray:  # meanwhile, another process takes the GPU's memory
+        monkeypatch.setattr(_backend._torch().cuda, "mem_get_info", lambda: (10 * MIB, 2000 * MIB))
+        return np.zeros((4, 2), dtype=np.float32)
+
+    _fit_gpu_until_upload(monkeypatch, 400 * MIB, memory_strict=True, seeds=seeds, raises=GpuMemoryError)
+    _fit_gpu_until_upload(
+        monkeypatch, 400 * MIB, memory_budget=(1.0, True), seeds=seeds, raises=_backend._GpuMemoryRefused
+    )
+
+
+def test_a_seeding_error_is_told_apart_from_a_gpu_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def seeds() -> None:
+        raise MemoryError("no room for the seeds")
+
+    _fit_gpu_until_upload(monkeypatch, 400 * MIB, seeds=seeds, raises=_backend._SeedingFailed)
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_a_seeding_error_reaches_the_caller_without_a_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gpu_fit(*args: object, **kwargs: object) -> None:
+        raise _backend._SeedingFailed(MemoryError("no room for the seeds"))
+
+    def cpu_fit(*args: object, **kwargs: object) -> None:
+        raise AssertionError("fell back to the CPU")
+
+    monkeypatch.setattr(_backend, "_fit_gpu", gpu_fit)
+    monkeypatch.setattr(_backend, "_fit_cpu", cpu_fit)
+    with pytest.raises(MemoryError, match="no room for the seeds"):
+        fit(blobs(4, 10), 4, spherical=False, device="auto", init="k-means++", gpu_threshold=0.0)
+
+
+def test_memory_check_works_without_the_cap_getter(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG, logger="emeans_core"):
+        assert _memory_check(estimate=500, free=1000, fraction=1.0, allow_cpu=False, strict=True, cap=None) == 500
+    assert "memory cap, if any, is not counted" in caplog.text
 
 
 def test_dedup_probes_fall_back_to_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:

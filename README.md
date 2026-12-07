@@ -328,8 +328,9 @@ candidates. The CHANGELOG lists the details.
   run allocates, and torch reserves more than that: emeans-rocm advises leaving 25% above it, which
   is `gpu_memory_fraction=0.8`, or 50% with its graph replay, which is `0.66`. Graph replay is the
   default on NVIDIA GPUs and opt-in on AMD ones (`EMEANS_ROCM_GRAPH_REPLAY=1`). A cap set with
-  `torch.cuda.set_per_process_memory_fraction` counts as the limit of the free memory. Use emeans-rocm 0.2.12 or
-  later for this check: its estimate counts memory that earlier versions missed, and covers
+  `torch.cuda.set_per_process_memory_fraction` limits the free memory counted, if the installed torch
+  can report it (`torch.cuda.get_per_process_memory_fraction`, missing in older versions). Use
+  emeans-rocm 0.2.12 or later for this check: its estimate counts memory that earlier versions missed, and covers
   `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked with
   earlier versions. There is no check with stock faiss (no estimate). A missing or failing estimate
   never stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
@@ -409,7 +410,7 @@ Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 `rocm-triton` rung takes about 0.9 s on its own in a fresh process, but the first GPU fit pays only
 about 0.23 s more than with 0.1.1 (1.81 s against 1.58 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
-before, and the memory check takes about 90 µs. Other GPUs and engines were not measured.
+before, and the memory check takes well under a millisecond. Other GPUs and engines were not measured.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
 following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,

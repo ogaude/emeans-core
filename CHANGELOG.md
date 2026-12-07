@@ -26,14 +26,16 @@ the minor version.
 - `fit` frees the training data on the GPU before it labels the rows, which lowers the peak memory
   of runs where labelling needed the most.
 - k-means++ seeding runs after the GPU memory check, so a refused run does not wait for it.
+  The free memory is checked again after it.
 
 ### Fixed
 
-- The GPU memory check respects a cap set with `torch.cuda.set_per_process_memory_fraction`.
+- The GPU memory check respects a cap set with `torch.cuda.set_per_process_memory_fraction`,
+  if torch can report it (`get_per_process_memory_fraction`, missing in older versions).
 - `dedup`: a GPU failure while looking up neighbouring clusters no longer ends the call. The CPU
   does the lookup and the check, and `info["check_fallback_reason"]` says why.
-- Pre-release versions of emeans-rocm are compared correctly (`0.2.11rc1` counted as later than
-  0.2.12).
+- Pre-release and two-part versions of emeans-rocm are compared correctly (`0.2.11rc1` counted as
+  later than 0.2.12, and `0.3` as supported).
 
 ### Documentation
 

@@ -461,8 +461,16 @@ def run_selection(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
         try:
             em = module.QuantizedEmeans(d, k_check, spherical=True, quantizer=None, unused_threshold=0.1)
             estimate, measured = harness.measure(
-                lambda em=em, n_rows=n_rows, k_check=k_check: _backend._memory_check(
-                    module, torch, em, n=n_rows, k=k_check, precision="fp32", budget=(1.0, False), mpc=None
+                lambda em=em, n_rows=n_rows, d=d, k_check=k_check: _backend._memory_check(
+                    module,
+                    torch,
+                    em,
+                    n=n_rows,
+                    k=k_check,
+                    precision="fp32",
+                    budget=(1.0, False),
+                    mpc=None,
+                    steps=_backend._steps_outside_training(module, torch, n_rows, d, k_check, True, None, False),
                 ),
                 device="cuda",
                 warmup=3,

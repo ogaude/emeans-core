@@ -157,7 +157,7 @@ def _dist_version(name: str) -> str | None:
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
-    """The release numbers: ``"0.2.11rc1"`` is ``(0, 2, 11)``."""
+    """The release numbers, at least three: ``"0.2.11rc1"`` is ``(0, 2, 11)``, ``"0.3"`` is ``(0, 3, 0)``."""
     parts: list[int] = []
     for piece in version.split("+")[0].split("."):
         digits = re.match("[0-9]*", piece)[0]  # type: ignore[index]  # always matches
@@ -165,7 +165,12 @@ def _version_tuple(version: str) -> tuple[int, ...]:
             parts.append(int(digits))
         if digits != piece:  # a pre-release or development suffix ends the release numbers
             break
-    return tuple(parts)
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def _is_prerelease(version: str) -> bool:
+    """Whether ``version`` is a development, alpha, beta or candidate build (``"0.2.12.dev0"``)."""
+    return re.search("a|b|c|dev", version.split("+")[0]) is not None
 
 
 def _find_spec(name: str) -> bool:
@@ -423,6 +428,14 @@ class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the u
         super().__init__(reason)
         self.reason = reason
         self.estimate = estimate
+
+
+class _SeedingFailed(Exception):  # noqa: N818 - a signal, not an error the user sees
+    """Raised inside ``_fit_gpu`` when k-means++ seeding failed: not a GPU problem, so no CPU fallback."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 def _gib(size: float) -> str:
@@ -687,6 +700,8 @@ def fit(
                 seeds=seeds,
                 **options,
             )
+        except _SeedingFailed as failed:
+            raise failed.error from None
         except _GpuMemoryRefused as refused:
             warn_once("gpu-memory", "%s", refused.reason)  # details of later refusals: info["fallback_reason"]
             fallback = ("gpu_memory", refused.reason)
@@ -872,25 +887,29 @@ def _fit_gpu(
     else:
         em = module.Emeans(d, k, **common)
     x_gpu = init_gpu = None
+    check = functools.partial(
+        _memory_check,
+        module,
+        torch,
+        _unfitted_centered(module, torch, d, k, common) if centered else em,
+        n=n,
+        k=k,
+        precision=precision,
+        budget=memory_budget,
+        mpc=max_points_per_centroid,
+        strict=memory_strict,
+        steps=_steps_outside_training(module, torch, n, d, k, spherical, assignment_backend, centered),
+    )
     try:
-        estimate = _memory_check(
-            module,
-            torch,
-            _unfitted_centered(module, torch, d, k, common) if centered else em,
-            n=n,
-            k=k,
-            precision=precision,
-            budget=memory_budget,
-            mpc=max_points_per_centroid,
-            strict=memory_strict,
-            steps={
-                "fitting the centre": _center_fit_bytes(n, d) if centered else 0,
-                "labelling": _label_bytes(module, torch, n, d, k, spherical, assignment_backend),
-            },
-        )
+        estimate = check()
         if attempt is not None:  # what the CPU fallback reports if training then fails
             attempt["memory_estimate"] = estimate
-        init_centroids = None if seeds is None else seeds()
+        try:
+            init_centroids = None if seeds is None else seeds()
+        except Exception as error:
+            raise _SeedingFailed(error) from error
+        if init_centroids is not None and (memory_strict or memory_budget[1]):
+            check()  # seeding can take long enough for the free memory to change
         start = time.perf_counter_ns()
         # fp16: converted on the host during the copy, so the GPU never holds a float32 copy as well
         x_gpu = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(
@@ -990,6 +1009,16 @@ def _label_bytes(
     return total + _LABEL_FIXED_BYTES[used]
 
 
+def _steps_outside_training(
+    module: Any, torch: Any, n: int, d: int, k: int, spherical: bool, assignment_backend: str | None, centered: bool
+) -> dict[str, int]:
+    """GPU memory needed by the steps of a fit that the engine's training estimate does not count."""
+    return {
+        "fitting the centre": _center_fit_bytes(n, d) if centered else 0,
+        "labelling": _label_bytes(module, torch, n, d, k, spherical, assignment_backend),
+    }
+
+
 def _unfitted_centered(module: Any, torch: Any, d: int, k: int, common: dict[str, Any]) -> Any:
     """A ``"bf16-centered"`` model for the memory estimate only: the check runs before the upload,
     the cast is fitted after it, and the estimate needs only the cast's type. ``None`` when the engine
@@ -1005,9 +1034,13 @@ def _unfitted_centered(module: Any, torch: Any, d: int, k: int, common: dict[str
 
 def _estimate_covers_subsets() -> bool:
     """Whether the installed emeans-rocm's ``memory_estimate`` counts a ``max_points_per_centroid``
-    subset (a source checkout without version metadata is taken as current)."""
+    subset (a source checkout without version metadata is taken as current; a pre-release of the first
+    version that does may have been built before it did)."""
     version = _dist_version("emeans-rocm")
-    return version is None or _version_tuple(version) >= _SUBSET_ESTIMATE_SINCE
+    if version is None:
+        return True
+    release = _version_tuple(version)
+    return release > _SUBSET_ESTIMATE_SINCE or (release == _SUBSET_ESTIMATE_SINCE and not _is_prerelease(version))
 
 
 def _memory_check(
@@ -1049,9 +1082,11 @@ def _memory_check(
     with contextlib.suppress(Exception):
         free += max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
     # A cap set by the host application (set_per_process_memory_fraction) is not in the driver's figure.
-    with contextlib.suppress(Exception):
+    try:
         cap = float(torch.cuda.get_per_process_memory_fraction()) * total
         free = min(free, max(0, int(cap) - int(torch.cuda.memory_allocated())))
+    except Exception as error:  # an older torch has the setter only
+        logger.debug("a per-process GPU memory cap, if any, is not counted: %s", error)
     step = "training"
     for name, size in (steps or {}).items():
         if size > estimate:
