@@ -410,7 +410,7 @@ def test_hint_for_an_amd_gpu_without_emeans_rocm(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(_backend, "_find_spec", lambda name: installed)
     monkeypatch.setattr(_backend, "_dist_version", lambda name: "0.1.0")
     native = next(r for r in _select.default_rungs() if r.name == "native")
-    choice = _select._gpu_choice(native, env, [], {}, [], False)
+    choice = _select._gpu_choice(native, env, [], {"rocm-triton": "missing"}, [], False)
     assert choice.hint is not None
     assert "emeans-core[rocm]" in choice.hint
     assert ("0.1.0 is outside the supported range" if installed else "is not installed") in choice.hint
@@ -423,7 +423,7 @@ def test_hint_after_installing_emeans_rocm_in_a_running_process(monkeypatch: pyt
     monkeypatch.setattr(_backend, "_find_spec", lambda name: True)
     monkeypatch.setattr(_backend, "_dist_version", lambda name: "0.2.13")
     native = next(r for r in _select.default_rungs() if r.name == "native")
-    hint = _select._gpu_choice(native, env, [], {}, [], False).hint
+    hint = _select._gpu_choice(native, env, [], {"rocm-triton": "missing"}, [], False).hint
     assert hint is not None
     assert "restart the process" in hint
     assert "outside" not in hint
@@ -433,7 +433,32 @@ def test_no_hint_when_emeans_rocm_would_not_help() -> None:
     rungs = {r.name: r for r in _select.default_rungs()}
     nvidia = _select.EnvInfo(torch_importable=True, gpu_available=True, is_rocm=False, emeans_rocm=False)
     for rung, env in [("native", nvidia), ("native", ROCM_ENV), ("rocm-triton", ROCM_ENV)]:
-        assert _select._gpu_choice(rungs[rung], env, [], {}, [], False).hint is None
+        assert _select._gpu_choice(rungs[rung], env, [], {"rocm-triton": "x"}, [], False).hint is None
+    without = dataclasses.replace(ROCM_ENV, emeans_rocm=False)  # rungs chosen by the caller:
+    assert _select._gpu_choice(rungs["native"], without, [], {}, [], False).hint is None  # no Triton rung
+    stock = rungs["native-stock"]
+    assert _select._gpu_choice(stock, without, [], {"rocm-triton": "x"}, [], False).hint is None
+
+
+def test_reports_name_the_engine_that_was_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed: dict[str, str] = {}
+    monkeypatch.setattr(_backend, "_cache", {})
+    monkeypatch.setattr(_backend, "_find_spec", lambda name: name in installed)
+    monkeypatch.setattr(_backend, "_dist_version", lambda name: installed.get(name.replace("-", "_"), "1.0"))
+    monkeypatch.setattr(_backend.importlib, "import_module", lambda name: name)
+    assert _backend.gpu_engine() == "faiss.contrib.e_means"
+    installed["emeans_rocm"] = "0.2.12"  # installed after the engine was loaded
+    assert _backend.emeans_rocm_usable()
+    assert _backend.gpu_engine() == "faiss.contrib.e_means"
+    assert not _backend.runs_emeans_rocm()
+    assert _backend.gpu_engine_source().startswith("faiss.contrib.e_means")
+    _backend._cache.clear()
+    assert _backend.gpu_engine_source() == "emeans-rocm 0.2.12"  # not loaded yet: the one that would be
+    assert _backend.gpu_engine("faiss") == "faiss.contrib.e_means"
+    assert _backend.gpu_engine() == "emeans_rocm"
+    installed["emeans_rocm"] = "0.2.13"  # upgraded: the loaded module is still the old one
+    assert _backend.gpu_engine_source() == "emeans-rocm 0.2.12"
+    assert not _backend.runs_emeans_rocm("faiss")
 
 
 def test_the_hint_is_in_the_run_report(monkeypatch: pytest.MonkeyPatch) -> None:

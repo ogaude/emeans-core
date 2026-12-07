@@ -25,13 +25,17 @@ the minor version.
   converting and normalising all of them, which is then done once, after clustering. Preparing 100,000
   x 768 references given as an array takes 0.15 s instead of 0.65 (same machine, not recorded either);
   Python lists gain about 10%, since reading them is the slow part. Errors are unchanged.
-- `ReferenceVectors.matrix()` no longer always copies: when the result shares memory with the given
-  vectors, it is read-only.
+- `l2_normalize` and `prepare(x, True)` raise `ValueError` for input that is not a 2-D matrix. A 3-D array
+  used to be normalised along its second axis.
 
 ### Fixed
 
 - `ReferenceVectors` accepts an object array of equal-length rows (a pandas column's `to_numpy()`),
-  which failed with "setting an array element with a sequence".
+  which failed with "setting an array element with a sequence". A missing embedding in it raises
+  `ValueError` naming its id.
+- Run reports name the GPU engine that was loaded. When emeans-rocm was installed or upgraded in a
+  running process, they named the newly installed package.
+- Vectors of dimension 0 raise an error that gives the shape, not numpy's "zero-size array".
 
 ## [0.2.2] - 2026-12-07
 

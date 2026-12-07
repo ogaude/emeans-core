@@ -247,14 +247,47 @@ def test_references_as_an_object_array_of_rows() -> None:
     assert any(d.reference_id is not None for d in got.drops)
 
 
-def test_the_reference_matrix_cannot_change_the_callers_array() -> None:
+class _Wrapper:
+    """An array-like that hands out its own buffer."""
+
+    def __init__(self, x: np.ndarray) -> None:
+        self.x = x
+
+    def __len__(self) -> int:
+        return len(self.x)
+
+    def __array__(self, dtype: object = None, copy: bool | None = None) -> np.ndarray:
+        return self.x
+
+
+def test_the_reference_matrix_is_the_callers_to_change() -> None:
     from emeans_core import ReferenceVectors
 
     x = blobs(1, 4, dim=8)
-    ids = list("abcd")
-    for given in (x, x.view(), np.asfortranarray(x), x.astype(np.float64), x.tolist()):
-        m = ReferenceVectors(given, ids).matrix()
-        assert np.array_equal(m, x)
-        shared = isinstance(given, np.ndarray) and np.shares_memory(m, given)
-        assert not (shared and m.flags.writeable)
-    assert x.flags.writeable  # the caller's own array stays as it was
+    before = x.copy()
+    for given in (x, x.view(), _Wrapper(x), np.asfortranarray(x), x.astype(np.float64), x.tolist()):
+        m = ReferenceVectors(given, list("abcd")).matrix()
+        assert np.array_equal(m, before)
+        assert m.flags.c_contiguous
+        m /= 2  # writable, and never the caller's memory
+        assert np.array_equal(x, before)
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+@pytest.mark.parametrize("as_list", [True, False])
+def test_a_missing_reference_embedding_is_named(missing: object, as_list: bool) -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(4, 50, dim=8)
+    column = np.empty(5, dtype=object)
+    for i in range(5):
+        column[i] = x[i]
+    column[3] = missing
+    given = list(column) if as_list else column
+    with pytest.raises(ValueError, match=r"ReferenceVectors: missing or scalar .*ref-3"):
+        dedup(x, device="cpu", reference=ReferenceVectors(given, [f"ref-{i}" for i in range(5)]))
+
+
+def test_empty_vectors_are_named() -> None:
+    with pytest.raises(ValueError, match=r"non-empty rows, got shape \(3, 0\)"):
+        dedup([[], [], []], device="cpu")

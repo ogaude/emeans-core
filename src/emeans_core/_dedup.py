@@ -38,12 +38,21 @@ class ReferenceVectors:
     types: Sequence[Any] | None = None
 
     def matrix(self) -> np.ndarray:
-        """The vectors as a checked float32 matrix: read-only when it shares memory with ``vectors``."""
+        """The vectors as a checked float32 matrix, always a copy."""
+        return np.array(self._shared_matrix())
+
+    def _shared_matrix(self) -> np.ndarray:
+        """``matrix()`` without the copy: it can be the caller's own memory, so it must not be written to."""
         try:
             vectors = np.asarray(self.vectors, dtype=np.float32)
-        except ValueError:  # an object array of rows, or ragged rows: as_matrix names the dimensions
+        except (TypeError, ValueError):  # an object array of rows, or ragged rows: as_matrix names the dimensions
+            rows = list(self.vectors)
+            missing = np.flatnonzero([not hasattr(row, "__len__") for row in rows])
+            if missing.size and len(rows) == len(self.ids):
+                msg = f"ReferenceVectors: missing or scalar embedding(s) at {where(missing, list(self.ids))}"
+                raise ValueError(msg) from None
             try:
-                vectors = as_matrix(list(self.vectors), ids=list(self.ids))
+                vectors = as_matrix(rows, ids=list(self.ids))
             except ValueError as error:
                 msg = f"ReferenceVectors: {error}"
                 raise ValueError(msg) from error
@@ -57,11 +66,7 @@ class ReferenceVectors:
         if bad.size:
             msg = f"ReferenceVectors: embeddings contain NaN or infinite values at {where(bad, list(self.ids))}"
             raise ValueError(msg)
-        x = np.ascontiguousarray(vectors)
-        if x is self.vectors or not x.flags.owndata:  # the caller's memory: not to be written through this
-            x = x.view()
-            x.flags.writeable = False
-        return x
+        return np.ascontiguousarray(vectors)
 
 
 @dataclass(frozen=True)
@@ -708,7 +713,7 @@ def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
 def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np.ndarray] | None:
     """The reference rows and their normalised copy (``None`` when there are none), after checking
     their count, dimension, values and norms."""
-    ref_raw = reference.matrix()
+    ref_raw = reference._shared_matrix()
     if not len(ref_raw):
         return None
     if ref_raw.shape[1] != d:

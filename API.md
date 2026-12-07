@@ -189,8 +189,7 @@ Vectors already indexed, to check new rows against (incremental ingestion). `vec
 `(m, d)` array-like from the same embedding model as the rows; `ids` has one id per vector,
 reported as the absorber; `types` (optional) is one type per vector, for `dedup(types=...)`.
 `matrix()` returns the vectors as a float32 matrix; it raises `ValueError` when the vector and
-id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` calls it). From 0.2.3 the
-matrix can share memory with `vectors`, and is then read-only: copy it before changing it.
+id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` calls it).
 
 ### `match_external`
 
@@ -479,7 +478,7 @@ Unit-norm float32 rows. Each row is divided by its largest absolute value, then 
 row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
-zero, so their similarity to every row is 0. `ValueError` also for input that is not 2-D, `ids` of the wrong length, an unknown
+zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
 `zero_rows`, and a `dtype` other than float32 or float64. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values.
 

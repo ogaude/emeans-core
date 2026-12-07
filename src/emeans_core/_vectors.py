@@ -85,11 +85,11 @@ def l2_normalize(
         msg = f"dtype must be float32 or float64, got {work}"
         raise ValueError(msg)
     x = np.asarray(x, dtype=work)
+    if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
+        msg = f"vectors must be a 2-D matrix of non-empty rows, got shape {x.shape}"
+        raise ValueError(msg)
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
-    if x.ndim != 2 and x.size:
-        msg = f"vectors must be a 2-D matrix, got shape {x.shape}"
-        raise ValueError(msg)
     zero: list[np.ndarray] = []
     step = _CHUNK
     if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change

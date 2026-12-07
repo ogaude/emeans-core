@@ -225,10 +225,26 @@ def emeans_rocm_usable() -> bool:
     return ok
 
 
+def _default_engine() -> tuple[bool, str | None]:
+    """Whether the default GPU engine is emeans-rocm, and its version. Once ``gpu_engine`` has loaded the
+    engine, this describes that one, whatever is installed since; before, the one it would load."""
+    with _lock:
+        if "default_engine" in _cache:
+            rocm, version = _cache["default_engine"]
+            return rocm, version
+        rocm = emeans_rocm_usable()
+        return rocm, _dist_version("emeans-rocm") if rocm else None
+
+
+def runs_emeans_rocm(engine: str | None = None) -> bool:
+    """Whether ``gpu_engine(engine)`` is emeans-rocm (no import)."""
+    return engine is None and _default_engine()[0]
+
+
 def gpu_engine_source(engine: str | None = None) -> str:
-    """Label of the GPU e-means engine that would run (no import); ``engine="faiss"``: the stock one."""
-    if engine is None and emeans_rocm_usable():
-        return f"emeans-rocm {_dist_version('emeans-rocm') or '(source checkout)'}"
+    """Label of the GPU e-means engine that runs, or would run (no import); ``engine="faiss"``: the stock one."""
+    if runs_emeans_rocm(engine):
+        return f"emeans-rocm {_default_engine()[1] or '(source checkout)'}"
     return f"faiss.contrib.e_means (faiss {_dist_version('faiss-cpu') or _dist_version('faiss-gpu') or '?'})"
 
 
@@ -340,8 +356,11 @@ def gpu_engine(engine: str | None = None) -> Any:
     key = f"gpu_engine:{engine}"
     with _lock:
         if key not in _cache:
-            name = "emeans_rocm" if engine is None and emeans_rocm_usable() else "faiss.contrib.e_means"
+            chosen = _default_engine()
+            name = "emeans_rocm" if engine is None and chosen[0] else "faiss.contrib.e_means"
             _cache[key] = importlib.import_module(name)
+            if engine is None:
+                _cache["default_engine"] = chosen
         return _cache[key]
 
 
@@ -915,7 +934,7 @@ def _fit_gpu(
     torch = _torch()
     module = gpu_engine(engine)
     n, d = x.shape
-    if precision == "bf16-centered" and spherical and not (engine is None and emeans_rocm_usable()):
+    if precision == "bf16-centered" and spherical and not runs_emeans_rocm(engine):
         warn_once(
             "centered-spherical",
             "precision 'bf16-centered' with spherical=True needs emeans-rocm (stock faiss centres "
@@ -1025,9 +1044,7 @@ def _fit_gpu(
                 "engine": gpu_engine_source(engine),
                 "assignment_backend": label,
                 "torch_version": str(getattr(torch, "__version__", "")) or None,
-                "emeans_rocm_version": (
-                    _dist_version("emeans-rocm") if engine is None and emeans_rocm_usable() else None
-                ),
+                "emeans_rocm_version": _default_engine()[1] if runs_emeans_rocm(engine) else None,
                 "memory_estimate_bytes": estimate,
             }
         )
