@@ -400,6 +400,7 @@ INFO_KEYS: tuple[str, ...] = (
     "emeans_rocm_version",
     "rung",
     "selection_note",
+    "hint",
     "memory_estimate_bytes",
     "fallback_code",
     "fallback_reason",
@@ -757,6 +758,7 @@ def fit(
             out.info["labels"] = labels
             out.info["rung"] = backend.name
             out.info["selection_note"] = backend.fallback_reason
+            out.info["hint"] = backend.hint
             return out
     if precision != "fp32":
         warn_once(

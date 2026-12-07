@@ -167,6 +167,48 @@ def test_bad_arguments_are_rejected_before_clustering(
         dedup(x, normalize=normalize, **kwargs)
 
 
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("kind", ["float32", "float64", "fortran", "list", "rows", "tuple"])
+def test_valid_references_are_converted_once(monkeypatch: pytest.MonkeyPatch, kind: str, normalize: bool) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    monkeypatch.setattr(_dedup, "_CHUNK", 7)  # several chunks and a partial last one
+    x = blobs(4, 50, dim=8)
+    ref = x[:30] * 1.5
+    given = {
+        "float32": ref,
+        "float64": ref.astype(np.float64),
+        "fortran": np.asfortranarray(ref),
+        "list": ref.tolist(),
+        "rows": list(ref),
+        "tuple": tuple(ref.tolist()),
+    }[kind]
+    before = np.array(given, copy=True)
+    calls: list[str] = []
+    convert, cluster = _dedup._reference_rows, _dedup._block
+    monkeypatch.setattr(_dedup, "_reference_rows", lambda *a: calls.append("convert") or convert(*a))
+    monkeypatch.setattr(_dedup, "_block", lambda *a: calls.append("cluster") or cluster(*a))
+    ids = [f"ref-{i}" for i in range(30)]
+    report = dedup(x, threshold=0.9, normalize=normalize, device="cpu", reference=ReferenceVectors(given, ids))
+    assert calls == ["cluster", "convert"]
+    assert {d.index for d in report.drops if d.reference_id is not None} >= set(range(30))
+    assert np.array_equal(np.array(given), before)
+
+
+def test_a_bad_reference_row_in_a_later_chunk_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    monkeypatch.setattr(_dedup, "_CHUNK", 7)
+    monkeypatch.setattr(_dedup, "_block", None)  # never reached
+    x = blobs(4, 50, dim=8)
+    ids = [f"ref-{i}" for i in range(30)]
+    for value, message in [(0.0, "all-zero .*ref-20"), (np.nan, "NaN or infinite .*ref-20"), (1e300, "NaN .*ref-20")]:
+        ref = x[:30].astype(np.float64)
+        ref[20] = value
+        with np.errstate(over="ignore"), pytest.raises(ValueError, match=message):
+            dedup(x, reference=ReferenceVectors(ref, ids))
+
+
 def test_put_many_rejects_strings() -> None:
     cache = EmbeddingCache()
     with pytest.raises(ValueError, match="not strings"):

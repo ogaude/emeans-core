@@ -27,7 +27,15 @@ from emeans_core._dedup import (
     match_external,
 )
 from emeans_core._info import backend_info, fp32_matmul_reduced, nearest_centroids
-from emeans_core._select import Backend, EnvInfo, GpuRung, clear_probe_cache, default_rungs, select_backend
+from emeans_core._select import (
+    Backend,
+    EnvInfo,
+    GpuRung,
+    clear_probe_cache,
+    default_rungs,
+    detect_environment,
+    select_backend,
+)
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
 
@@ -55,6 +63,7 @@ __all__ = [
     "collect_env",
     "dedup",
     "default_rungs",
+    "detect_environment",
     "fit",
     "fp32_matmul_reduced",
     "l2_normalize",

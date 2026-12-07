@@ -60,6 +60,9 @@ class Backend:
     fallback_reason: str | None = None
     """Why the CPU was chosen. For a GPU choice, set only when the stock faiss engine ran because
     the emeans-rocm rungs failed, or a native rung ran because ``rocm-triton`` failed on ROCm."""
+    hint: str | None = None
+    """What to install for more: set when an AMD GPU runs a native rung because emeans-rocm is missing
+    or outside the supported range, otherwise ``None``."""
 
     @property
     def kind(self) -> str:
@@ -230,9 +233,11 @@ def hidden_gpu_reason(
 
 
 def detect_environment() -> EnvInfo:
-    """Inspect the environment once per process (``reset_backend_cache`` forgets it).
+    """What torch, the GPU and emeans-rocm offer in this process, as ``select_backend`` sees it.
 
-    torch is imported only when installed. GPU availability is ``gpu_available()``'s answer.
+    Inspected once per process (``reset_backend_cache`` forgets it). Imports torch when it is
+    installed, and starts the GPU to read its name; never raises for a missing or broken GPU or
+    torch (see ``EnvInfo.mismatch_reason``).
     """
     with _backend._lock:
         cached = _backend._cache.get("env")
@@ -627,6 +632,21 @@ def select_backend(
     return Backend("cpu", "cpu", fallback_code="no_gpu_backend", fallback_reason=f"{text}; used the CPU")
 
 
+def _install_hint(rung: GpuRung, env: EnvInfo) -> str | None:
+    """``Backend.hint``: emeans-rocm would give this AMD GPU more than the native rung that runs."""
+    if rung.assignment_backend != "native" or not env.is_rocm or env.emeans_rocm:
+        return None
+    low, high = (".".join(map(str, version)) for version in _backend.EMEANS_ROCM_SUPPORTED)
+    why = "is not installed"
+    if _backend._find_spec("emeans_rocm"):
+        version = _backend._dist_version("emeans-rocm")
+        why = f"{version} is outside the supported range >={low},<{high}"
+    return (
+        f"emeans-rocm {why}, so this AMD GPU trains in FP32 with PyTorch's native kernels; "
+        "pip install 'emeans-core[rocm]' adds Triton kernels, and BF16/FP16 training on GPUs that support it"
+    )
+
+
 def _gpu_choice(
     rung: GpuRung, env: EnvInfo, reasons: list[str], failed: dict[str, str], oom: list[str], warn: bool
 ) -> Backend:
@@ -658,4 +678,5 @@ def _gpu_choice(
         assignment_backend=rung.assignment_backend,
         engine=engine,
         fallback_reason=note,
+        hint=_install_hint(rung, env),
     )

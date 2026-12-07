@@ -46,6 +46,7 @@ EXPECTED = {
     "warn_once",
     "Backend",
     "EnvInfo",
+    "detect_environment",
     "GpuRung",
     "clear_probe_cache",
     "default_rungs",

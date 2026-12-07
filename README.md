@@ -176,7 +176,8 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 `FitOutput.info` and `DedupReport.info` report how a run went: the backend and GPU rung that ran,
 timings, e-means' recipe, versions, and why a run that could use a GPU ran on the CPU
 (`fallback_code`, `fallback_reason`; for the duplicate check, `check_device`,
-`check_fallback_code` and `check_fallback_reason`). Every key, and when it is present, is in
+`check_fallback_code` and `check_fallback_reason`). On an AMD GPU without emeans-rocm, `hint` (new in
+0.2.3) says what to install. Every key, and when it is present, is in
 [API.md](https://github.com/ogaude/emeans-core/blob/main/API.md#run-report).
 
 ## API
@@ -190,7 +191,7 @@ with the code). In short:
   store's hits.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
-- `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `clear_probe_cache`,
+- `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`, `clear_probe_cache`,
   `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`: GPU selection.
 - `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`, `BlockSimilarities`: vectors and blocks.
 - `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`, `reset_backend_cache`,

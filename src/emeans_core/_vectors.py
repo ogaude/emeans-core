@@ -52,19 +52,34 @@ _CHUNK = 16384
 """Rows per step of the whole-matrix passes: their temporaries stay small (a 1M x 1024 matrix is
 4 GB; whole-matrix temporaries would need several times that)."""
 
+_NORMALIZE_VALUES = 1 << 18
+"""Values per step of ``l2_normalize``: its temporaries then stay in the CPU cache, which makes it
+about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768."""
+
+ZERO_ROWS: tuple[str, ...] = ("raise", "keep")
+"""Values of ``l2_normalize``'s ``zero_rows``."""
+
 
 def l2_normalize(
-    x: np.ndarray, *, dtype: type[np.floating[Any]] | np.dtype[Any] = np.float32, ids: Sequence[Any] | None = None
+    x: np.ndarray,
+    *,
+    dtype: type[np.floating[Any]] | np.dtype[Any] = np.float32,
+    ids: Sequence[Any] | None = None,
+    zero_rows: str = "raise",
 ) -> np.ndarray:
-    """Return unit-norm FP32 rows; all-zero rows raise ``ValueError`` (they have no direction).
+    """Return unit-norm FP32 rows. All-zero rows have no direction: they raise ``ValueError``, or stay
+    zero with ``zero_rows="keep"`` (their similarity to every row is then 0).
 
     Each row is divided by its largest absolute value, then by its norm. ``dtype`` is the
     arithmetic's precision: ``np.float32`` (default) works on the FP32 input; ``np.float64`` reads
     the input as float64, computes in float64 and casts the result to FP32 (emeans-haystack's
     steps, bit for bit). ``ids`` (one per row) makes errors name document ids instead of indexes.
 
-    Rows go ``_CHUNK`` at a time into one output array; each row's arithmetic does not depend on
-    the chunking."""
+    Rows go a block at a time into one output array; each row's arithmetic does not depend on the
+    blocks."""
+    if zero_rows not in ZERO_ROWS:
+        msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
+        raise ValueError(msg)
     work = np.dtype(dtype)
     if work not in (np.float32, np.float64):
         msg = f"dtype must be float32 or float64, got {work}"
@@ -73,16 +88,25 @@ def l2_normalize(
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
     zero: list[np.ndarray] = []
-    for c0 in range(0, len(x), _CHUNK):
-        rows = x[c0 : c0 + _CHUNK]
+    step = _CHUNK
+    if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change
+        step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1]))
+    for c0 in range(0, len(x), step):
+        rows = x[c0 : c0 + step]
         # Scale by the max first so that very large or tiny values do not overflow or underflow.
         peak = np.max(np.abs(rows), axis=1, keepdims=True)
         is_zero = peak[:, 0] == 0
-        if is_zero.any():
-            zero.append(c0 + np.flatnonzero(is_zero))
-            continue
+        any_zero = bool(is_zero.any())
+        if any_zero:
+            if zero_rows == "raise":
+                zero.append(c0 + np.flatnonzero(is_zero))
+                continue
+            peak[is_zero] = 1
         scaled = rows / peak
-        scaled /= np.linalg.norm(scaled, axis=1, keepdims=True)
+        norm = np.linalg.norm(scaled, axis=1, keepdims=True)
+        if any_zero:
+            norm[is_zero] = 1
+        scaled /= norm
         out[c0 : c0 + len(rows)] = scaled
     if zero:
         idx = np.concatenate(zero)

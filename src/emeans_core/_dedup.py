@@ -51,15 +51,13 @@ class ReferenceVectors:
         if count != len(self.ids):
             msg = f"ReferenceVectors: {count if count >= 0 else 'malformed'} vectors but {len(self.ids)} ids"
             raise ValueError(msg)
-        try:
-            x = as_matrix(list(vectors), ids=list(self.ids)) if count else np.zeros((0, 0), dtype=np.float32)
-        except ValueError as error:
-            msg = f"ReferenceVectors: {error}"
-            raise ValueError(msg) from error
-        if len(x) != len(self.ids):
-            msg = f"ReferenceVectors: {len(x)} vectors but {len(self.ids)} ids"
+        if not count:
+            return np.zeros((0, 0), dtype=np.float32)
+        bad = _backend.nonfinite_rows(vectors)
+        if bad.size:
+            msg = f"ReferenceVectors: embeddings contain NaN or infinite values at {where(bad, list(self.ids))}"
             raise ValueError(msg)
-        return x
+        return np.ascontiguousarray(vectors)
 
 
 @dataclass(frozen=True)
@@ -719,6 +717,25 @@ def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np
         raise ValueError(msg) from error
 
 
+def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
+    """Whether the reference vectors pass ``_reference_rows``' checks, read a chunk at a time without
+    building its copies. ``False`` also when this cannot tell (other array types)."""
+    vectors, count = reference.vectors, len(reference.ids)
+    if not isinstance(vectors, np.ndarray | list | tuple) or len(vectors) != count or count == 0:
+        return False
+    try:
+        for c0 in range(0, count, _CHUNK):
+            with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf
+                part = np.ascontiguousarray(vectors[c0 : c0 + _CHUNK], dtype=np.float32)
+            if part.ndim != 2 or part.shape[1] != d or _backend.nonfinite_rows(part).size:
+                return False
+            if not part.any(axis=1).all():  # an all-zero row
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _analyse(
     s: _Settings,
     lengths: np.ndarray | None,
@@ -728,11 +745,10 @@ def _analyse(
     raw = rows.pop()  # the only reference: rebinding it below frees the converted copy
     n = len(raw)
     # Everything that can reject the arguments runs before clustering, which may take minutes. The
-    # reference copies made to check them are dropped before it and rebuilt after it, so they do
-    # not add to clustering's memory; they are checked before the input is normalised, so they do
-    # not add to that step's memory either.
+    # reference vectors are converted after it, so their copies do not add to its memory. Before it,
+    # they are only read; the conversion runs early just to raise its error (its copies are dropped).
     order = _keep_order(s, lengths, n)
-    if isinstance(s.reference, ReferenceVectors):
+    if isinstance(s.reference, ReferenceVectors) and not _reference_looks_valid(s.reference, raw.shape[1]):
         _reference_rows(s.reference, raw.shape[1])
     unit = l2_normalize(raw, ids=s.ids)
     if s.normalize:

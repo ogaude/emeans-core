@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
 import threading
@@ -400,3 +401,45 @@ def test_out_of_memory_is_recognised_under_both_torch_names(monkeypatch: pytest.
     monkeypatch.setitem(sys.modules, "torch", old_torch)  # older torch: only torch.cuda.OutOfMemoryError
     assert _select._is_out_of_memory(OldOom("out of memory"))
     assert not _select._is_out_of_memory(NewOom("out of memory"))
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_hint_for_an_amd_gpu_without_emeans_rocm(monkeypatch: pytest.MonkeyPatch, installed: bool) -> None:
+    env = dataclasses.replace(ROCM_ENV, emeans_rocm=False)
+    monkeypatch.setattr(_backend, "_find_spec", lambda name: installed)
+    monkeypatch.setattr(_backend, "_dist_version", lambda name: "0.1.0")
+    native = next(r for r in _select.default_rungs() if r.name == "native")
+    choice = _select._gpu_choice(native, env, [], {}, [], False)
+    assert choice.hint is not None
+    assert "emeans-core[rocm]" in choice.hint
+    assert ("0.1.0 is outside the supported range" if installed else "is not installed") in choice.hint
+    assert choice.fallback_reason is None  # nothing failed
+
+
+def test_no_hint_when_emeans_rocm_would_not_help() -> None:
+    rungs = {r.name: r for r in _select.default_rungs()}
+    nvidia = _select.EnvInfo(torch_importable=True, gpu_available=True, is_rocm=False, emeans_rocm=False)
+    for rung, env in [("native", nvidia), ("native", ROCM_ENV), ("rocm-triton", ROCM_ENV)]:
+        assert _select._gpu_choice(rungs[rung], env, [], {}, [], False).hint is None
+
+
+def test_the_hint_is_in_the_run_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    def on_gpu(x: np.ndarray, k: int, **kwargs: Any) -> Any:
+        options = {
+            n: kwargs[n] for n in ("spherical", "seed", "nepochs", "unused_threshold", "max_points_per_centroid")
+        }
+        return _backend._fit_cpu(x, k, init_centroids=None, **options)
+
+    monkeypatch.setattr(_backend, "_fit_gpu", on_gpu)
+    chosen = Backend("native", "Fake AMD", assignment_backend="native", hint="install it")
+    x = np.random.default_rng(0).standard_normal((100, 8), dtype=np.float32)
+    assert fit(x, 4, spherical=False, backend=chosen).info["hint"] == "install it"
+    assert fit(x, 4, spherical=False, device="cpu").info["hint"] is None
+
+
+def test_detect_environment_is_public_and_cached() -> None:
+    import emeans_core
+
+    env = emeans_core.detect_environment()
+    assert isinstance(env, emeans_core.EnvInfo)
+    assert emeans_core.detect_environment() is env
