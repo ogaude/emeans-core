@@ -85,7 +85,9 @@ in the file. The CPU reference of those tables is the CPU-only run of 2026-12-05
 The GPU selection workload was run again on 2026-12-07 at emeans-core commit `c05babc`, development
 code after 0.2.0 (its table still says 0.2.0), with emeans-rocm 0.2.13: the memory check now covers
 the whole fit, and takes about 0.26 ms instead of 0.09. Both source trees were slower than on
-2026-12-05 (first fit: 0.1.1 at 1.73 s against 1.58 s).
+2026-12-05 (first fit: 0.1.1 at 1.73 s against 1.58 s). The other tables were not re-run: that code
+also frees the training data on the GPU before labelling, so their peak VRAM can be higher than it
+would be now.
 """
 
 

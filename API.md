@@ -90,7 +90,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
-| `gpu_memory_strict` | `False` | `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check itself is not covered |
+| `gpu_memory_strict` | `False` | `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check and its neighbour-cluster lookup are not covered: they fall back to the CPU when they fail |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -110,7 +110,7 @@ faster at that size than starting a GPU. A GPU device is still checked for it: w
 GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
-started is redone on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`. A
+started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer), reported in `info["check_fallback_reason"]`. A
 given `backend` takes precedence over `device`: with `exact=True` or `blocking=`, its kind
 decides where the check runs; clustering runs check where clustering ran; small inputs and a single
 small cluster stay on the CPU whatever the backend, and the small-input check of a GPU `device` is
@@ -157,7 +157,7 @@ What a check keeps and drops (a dataclass).
 | `grouping` | always | `"leader"` or `"components"` |
 | `neighbor_clusters` | always | Extra clusters actually searched per row: the parameter, at most `k - 1` (0 for an exact comparison or a single cluster) |
 | `exact` | the input was compared as one block (`exact=True`, or a small input) | `True`; there is then no clustering report |
-| `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Re-splitting rounds (0 for a given blocking) |
+| `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
 | `check_fallback_reason` | the CPU ran a check meant for the GPU | Why: the GPU check or its neighbour-cluster lookup failed, or a GPU device with `cpu_fallback=True` found no usable GPU of that kind |
@@ -235,11 +235,11 @@ training used.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected if torch has `get_per_process_memory_fraction`) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
-`unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
+`unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, a
 `max_points_per_centroid` that is not a positive integer, or NaN or infinite values in `x`
 (naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
 when no GPU rung passes its probe, when `cpu_fallback` is not `True`. `GpuMemoryError` with

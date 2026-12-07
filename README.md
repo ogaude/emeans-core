@@ -181,8 +181,8 @@ with the code). In short:
 - `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
-- `fit`, `FitOutput`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means clustering on
-  prepared data and nearest-centroid assignment.
+- `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
+  clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `clear_probe_cache`,
   `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`: GPU selection.
 - `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`, `BlockSimilarities`: vectors and blocks.
@@ -204,7 +204,7 @@ candidate hide a real match); `dedup(external=...)` of the wrong type raises `Va
 `AttributeError`, and `nearest_centroids` rows of the wrong dimension raise `ValueError` instead of
 `AssertionError`; errors about reference vectors start with `ReferenceVectors:` and name reference
 ids (a NaN reference row used to be reported as `... at document index(es) [0]`); the first GPU fit of a process takes about
-0.23 s longer (GPU selection's probe); a GPU whose first engine fails its probe now runs on the
+0.2 to 0.3 s longer (GPU selection's probe); a GPU whose first engine fails its probe now runs on the
 next rung of the GPU ladder instead of failing; and hosts that set
 `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the slower FP32 re-check of GPU labels and
 candidates. The CHANGELOG lists the details.
@@ -227,7 +227,7 @@ candidates. The CHANGELOG lists the details.
   Three alternatives to that default: `exact=True` skips blocking whatever the size: every row is
   compared with every earlier kept row (every pair with `grouping="components"`), up to `n²`
   similarities, in blocks, on the GPU with a GPU `device`, a GPU `backend`, or `device="auto"`
-  when torch sees a GPU and `n² >= gpu_threshold`); `cluster_size` asks for clusters of about that
+  when torch sees a GPU and `n² >= gpu_threshold`; `cluster_size` asks for clusters of about that
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
   blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
   clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
@@ -298,7 +298,7 @@ candidates. The CHANGELOG lists the details.
   1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
   only at `n × k = 1e3`; against a process that had not imported torch the CPU was also faster at 1.1e4 for
   d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
-  cost (torch import, GPU initialisation and GPU selection, about 1.8 s here) that the threshold is meant to pay
+  cost (torch import, GPU initialisation and GPU selection, about 2 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is
@@ -318,23 +318,27 @@ candidates. The CHANGELOG lists the details.
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
   why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
   the check, reported the same way.
-- Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
-  memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory
-  (memory torch's allocator holds for the process but does not use counts as free), the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
-  warning), and otherwise trains on the GPU anyway (logged at info level). With
-  `gpu_memory_strict=True` it raises `GpuMemoryError` instead of training anyway, before the
-  upload, with the estimate and the budget (`estimate_bytes`, `limit_bytes`). The estimate is
-  reported in `info["memory_estimate_bytes"]`. It covers the whole run: training, fitting the
-  `bf16-centered` mean and labelling the rows, whichever needs the most. It bounds the memory the
-  run allocates, and torch reserves more than that: emeans-rocm advises leaving 25% above it, which
-  is `gpu_memory_fraction=0.8`, or 50% with its graph replay, which is `0.66`. Graph replay is the
-  default on NVIDIA GPUs and opt-in on AMD ones (`EMEANS_ROCM_GRAPH_REPLAY=1`). A cap set with
-  `torch.cuda.set_per_process_memory_fraction` limits the free memory counted, if the installed torch
-  can report it (`torch.cuda.get_per_process_memory_fraction`, missing in older versions). Use
-  emeans-rocm 0.2.12 or later for this check: its estimate counts memory that earlier versions missed, and covers
-  `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked with
-  earlier versions. There is no check with stock faiss (no estimate). A missing or failing estimate
-  never stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
+- **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
+  run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
+  mean and labelling the rows. The estimate is in `info["memory_estimate_bytes"]`.
+  - Over `gpu_memory_fraction` (default 1.0) of the free GPU memory, the run goes to the CPU when
+    `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a warning). Otherwise it trains on
+    the GPU anyway (logged at info level), or, with `gpu_memory_strict=True`, raises
+    `GpuMemoryError` before the upload, with the estimate and the budget (`estimate_bytes`,
+    `limit_bytes`).
+  - Free memory includes what torch's allocator holds for the process but does not use. A cap set
+    with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, which
+    can report it.
+  - The estimate bounds the memory the run allocates, and torch reserves more than that.
+    emeans-rocm advises leaving 25% above its estimate, which is `gpu_memory_fraction=0.8`, or 50% with its graph
+    replay, which is `0.66`. Graph replay is opt-in on AMD GPUs (`EMEANS_ROCM_GRAPH_REPLAY=1`) and
+    the default on NVIDIA ones, where emeans-rocm runs only if you install it.
+  - Use emeans-rocm 0.2.12 or later: its estimate counts memory that earlier versions missed, and
+    covers `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked
+    with earlier versions.
+  - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
+    stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
+  - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
@@ -347,8 +351,7 @@ candidates. The CHANGELOG lists the details.
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
   a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
   needs emeans-rocm: stock faiss centres Euclidean data only, and the run then trains in fp32 with
-  a warning. The GPU memory check covers it with emeans-rocm 0.2.12 or later, and counts
-  fitting the mean, which can need more memory than training.
+  a warning.
 - `Backend.supported_precisions()` says which precisions a backend can train in, so an
   integration can choose one itself (for example bf16 when it is listed, fp32 otherwise). The CPU
   and the `native` rungs answer `("fp32",)`. With emeans-rocm the answer comes from its
@@ -432,8 +435,8 @@ run on an RX 9060 XT in the GPU tests.
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
 seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
 each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05,
-except the GPU runs of the synthetic dedup tables, re-run on 2026-12-06 on the final code; the
-earlier runs (emeans-langchain's, on the code that moved here, two CPU-only backend runs of
+except the GPU runs of the synthetic dedup tables, re-run on 2026-12-06 on the final 0.2.0 code, and
+the GPU selection section, re-run on 2026-12-07 on later code; the earlier runs (emeans-langchain's, on the code that moved here, two CPU-only backend runs of
 emeans-core 0.1.0, and the superseded 0.2.0 runs) stay in `benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports

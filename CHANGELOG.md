@@ -9,7 +9,7 @@ the minor version.
 
 ### Added
 
-- `gpu_memory_strict` (`fit` and `dedup`, default `False`): when a GPU training run's memory
+- `gpu_memory_strict` (`fit` and `dedup`, default `False`): when a GPU run's memory
   estimate exceeds `gpu_memory_fraction` of the free GPU memory and the CPU is not allowed, raise
   the new `GpuMemoryError` (a `RuntimeError` with `estimate_bytes` and `limit_bytes`) before the
   data is uploaded, instead of training anyway. Runs without an estimate still train.
@@ -23,8 +23,8 @@ the minor version.
 - The GPU memory check covers the whole run. emeans-rocm's estimate is for training only; fitting
   the `bf16-centered` centre and labelling the rows can need more, and the largest of the three now
   counts (and is `info["memory_estimate_bytes"]`). The message names the step.
-- `fit` frees the training data and the model on the GPU before it labels the rows, which lowers the peak memory
-  of runs where labelling needed the most.
+- `fit` frees the training data and the model on the GPU before it labels the rows, which lowers
+  the peak memory of runs where labelling needed the most.
 - GPU labels ranked again in FP32 (when torch may run products in reduced precision, such as TF32)
   need less memory: temporaries are freed as soon as they are used. Results are unchanged.
 - k-means++ seeding runs after the GPU memory check, so a refused run does not wait for it.
@@ -33,7 +33,7 @@ the minor version.
 ### Fixed
 
 - The GPU memory check respects a cap set with `torch.cuda.set_per_process_memory_fraction`,
-  if torch can report it (`get_per_process_memory_fraction`, missing in older versions).
+  with torch 2.6 or later (earlier versions cannot report it).
 - `dedup`: a GPU failure while looking up neighbouring clusters no longer ends the call. The CPU
   does the lookup and the check, and `info["check_fallback_reason"]` says why.
 - Pre-release and two-part versions of emeans-rocm are compared correctly (`0.2.11rc1` counted as
@@ -44,6 +44,9 @@ the minor version.
 - The memory estimate bounds allocated memory, not what torch reserves: README and API.md give the
   `gpu_memory_fraction` that leaves the headroom emeans-rocm advises (0.8, or 0.66 with graph
   replay, the default on NVIDIA GPUs). The default stays 1.0.
+- `API.md`: `info["resplits"]` counts the clusters that were split again, not the rounds.
+- Benchmarks: the GPU selection workload re-run (emeans-rocm 0.2.13): the memory check takes about
+  0.26 ms now that it covers the whole run (0.09 ms before).
 
 ## [0.2.0] - 2026-12-06
 

@@ -1090,7 +1090,7 @@ def _memory_check(
     try:
         cap = float(torch.cuda.get_per_process_memory_fraction()) * total
         free = min(free, max(0, int(cap) - int(torch.cuda.memory_allocated())))
-    except Exception as error:  # an older torch has the setter only
+    except Exception as error:  # before torch 2.6 there is only the setter
         logger.debug("a per-process GPU memory cap, if any, is not counted: %s", error)
     step = "training"
     for name, size in (steps or {}).items():
