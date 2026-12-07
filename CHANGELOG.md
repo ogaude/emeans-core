@@ -30,7 +30,9 @@ the minor version.
 ### Fixed
 
 - `dedup` returns the GPU memory its duplicate check reserved to the driver when the check ends, as
-  `fit` does. Before, torch's allocator kept it until something else emptied its cache.
+  `fit` does. Before, torch's allocator kept it until something else emptied its cache: after an exact
+  check of 50,000 x 384 rows on an RX 9060 XT, 706 MiB (leader) and 756 MiB (components) stayed reserved,
+  against 80 MiB now (the workspace torch keeps for matrix products).
 - `fit` (and `dedup` when it clusters) rejects a `nepochs` that is zero, negative, infinite or NaN
   with a `ValueError`. Such values raised unrelated engine errors (`ZeroDivisionError` for 0), with
   `device="auto"` on a GPU after a misleading warning that the GPU had failed.

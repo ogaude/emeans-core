@@ -113,7 +113,8 @@ reported, since the check was going to run on the CPU anyway (in 0.1 the device 
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
-reserved on the GPU is returned to the driver when it ends. A
+reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
+measured on ROCm). A
 given `backend` takes precedence over `device`: with `exact=True` or `blocking=`, its kind
 decides where the check runs; clustering runs check where clustering ran; small inputs and a single
 small cluster stay on the CPU whatever the backend, and the small-input check of a GPU `device` is

@@ -24,10 +24,10 @@ GPU_BLOCK = 4096
 """Fewest rows per block of a GPU check."""
 _REFS_UPLOAD_BYTES = 2**26
 """Reference rows of a cluster up to this size are uploaded once, larger ones tile by tile."""
-_TILE_CELL_BYTES = 40
-"""Bound on the bytes per (query, filed row) cell of a GPU tile: similarities and masks (about 10),
-and, when every query has more than ``top`` candidates, their masked copy and its negation (8) and a
-stable sort's values, int64 indexes and workspace (about 20)."""
+_TILE_CELL_BYTES = 48
+"""Bound on the bytes per (query, filed row) cell of a GPU tile: similarities, masks and, when every
+query has more than ``top`` candidates, the masked copy, its negation and a stable sort. Measured up
+to about 45 on ROCm (a pile of near-identical rows)."""
 _GPU_FIXED_BYTES = 128 << 20
 """Kernel workspaces and small index tensors."""
 TIE_BREAKS: tuple[str, ...] = ("probe", "index")

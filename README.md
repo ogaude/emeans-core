@@ -349,8 +349,8 @@ candidates. The CHANGELOG lists the details.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
   - From 0.2.2, `dedup` applies the same budget, with any engine, to the duplicate check and to the
     neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over).
-    Their bounds are computed from the sizes of the tensors, for the worst case, and have not been
-    measured on a GPU. They are not in `info["memory_estimate_bytes"]`.
+    Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
+    less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16

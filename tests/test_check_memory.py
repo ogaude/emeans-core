@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from emeans_core import GpuMemoryError, _backend, _blocks, _dedup_core, dedup
+from emeans_core import GpuMemoryError, ReferenceVectors, _backend, _blocks, _dedup_core, dedup
 from tests.conftest import blobs
 
 GIB = 1 << 30
@@ -202,7 +202,9 @@ def test_real_check_stays_within_its_bound_and_is_released(
 ) -> None:
     import torch
 
-    x = blobs(1, 12_000, dim=384, spread=1e-4) if pile else blobs(12_000, 1, dim=384)
+    # 20,000 rows: full blocks and tiles (4096 x 8192), where a pile needs the most per cell.
+    x = blobs(1, 20_000, dim=384, spread=1e-4) if pile else blobs(20_000, 1, dim=384)
+    reference = ReferenceVectors(blobs(8_000, 1, dim=384, seed=1), [str(i) for i in range(8_000)])
     bounds: list[int] = []
     refusal = _backend.check_memory_refusal
 
@@ -212,9 +214,32 @@ def test_real_check_stays_within_its_bound_and_is_released(
 
     monkeypatch.setattr(_backend, "check_memory_refusal", recorded)
     torch.cuda.empty_cache()
-    before, reserved = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+    before = torch.cuda.memory_allocated()
+    warm = torch.ones(4096, 384, device="cuda")
+    warm = warm @ warm.T  # torch keeps a workspace for matrix products (80 MiB on ROCm): not the check's to free
+    del warm
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
     torch.cuda.reset_peak_memory_stats()
-    report = dedup(x, threshold=0.95, exact=True, device="gpu", grouping=grouping)
+    report = dedup(x, threshold=0.95, exact=True, device="gpu", grouping=grouping, reference=reference)
     assert report.info["check_device"] == "gpu"
     assert torch.cuda.max_memory_allocated() - before <= max(bounds)
     assert torch.cuda.memory_reserved() <= reserved
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("reduced", [False, True])
+@pytest.mark.parametrize(("n", "d", "k"), [(40_000, 384, 200), (40_000, 64, 20_000), (3_000, 2048, 1_000)])
+def test_real_lookup_stays_within_its_bound(
+    monkeypatch: pytest.MonkeyPatch, reduced: bool, n: int, d: int, k: int
+) -> None:
+    import torch
+
+    monkeypatch.setattr(_backend, "fp32_matmul_reduced", lambda torch: reduced)
+    x = blobs(n, 1, dim=d)
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    _backend.nearest_centroids(x, x[:k], 3, backend="gpu")
+    peak = torch.cuda.max_memory_allocated() - before
+    assert 0 < peak <= _backend.lookup_bytes(torch, n, d, k, 3)
