@@ -29,7 +29,7 @@ class _RocmModule:
 
 def _engine(monkeypatch: pytest.MonkeyPatch, module: Any, *, rocm: bool) -> None:
     monkeypatch.setattr(_backend, "gpu_engine", lambda engine=None: module)
-    monkeypatch.setattr(_backend, "emeans_rocm_usable", lambda: rocm)
+    monkeypatch.setattr(_backend, "runs_emeans_rocm", lambda engine=None: engine is None and rocm)
 
 
 def test_cpu_and_native_backends_are_fp32_only() -> None:

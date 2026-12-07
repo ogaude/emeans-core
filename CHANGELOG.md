@@ -7,6 +7,36 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `l2_normalize(zero_rows="keep")` leaves all-zero rows at zero instead of raising (`"raise"`, the
+  default, unchanged).
+- `detect_environment()` is public: the `EnvInfo` that `select_backend` uses (GPU, torch build,
+  emeans-rocm, and why a GPU cannot be used).
+- `Backend.hint` and `info["hint"]` say what to install when an AMD GPU trains on a native rung
+  because emeans-rocm is missing or outside the supported range.
+
+### Changed
+
+- `l2_normalize` works on smaller blocks of rows, which stay in the CPU cache: 0.35 s instead
+  of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md). Results are
+  bit-identical.
+- `dedup` with `reference`: the check before clustering reads the vectors in chunks instead of
+  converting and normalising all of them, which is then done once, after clustering. Preparing 100,000
+  x 768 references given as an array takes 0.15 s instead of 0.65 (same machine, not recorded either);
+  Python lists gain about 10%, since reading them is the slow part. Errors are unchanged.
+- `l2_normalize` and `prepare(x, True)` raise `ValueError` for input that is not a 2-D matrix. A 3-D array
+  used to be normalised along its second axis.
+
+### Fixed
+
+- `ReferenceVectors` accepts an object array of equal-length rows (a pandas column's `to_numpy()`),
+  which failed with "setting an array element with a sequence". A missing embedding in it raises
+  `ValueError` naming its id.
+- Run reports name the GPU engine that was loaded. When emeans-rocm was installed or upgraded in a
+  running process, they named the newly installed package.
+- Vectors of dimension 0 raise an error that gives the shape, not numpy's "zero-size array".
+
 ## [0.2.2] - 2026-12-07
 
 ### Added

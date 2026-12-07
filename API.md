@@ -19,7 +19,7 @@ Contents:
 - [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `GpuMemoryError`,
   `nearest_centroids`, `make_assigner`, `Assigner`
 - [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
-  `EnvInfo`, `clear_probe_cache`, `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`
+  `EnvInfo`, `detect_environment`, `clear_probe_cache`, `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`
 - [Vectors and blocks](#vectors-and-blocks): `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`,
   `BlockSimilarities`
 - [Utilities](#utilities): `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`,
@@ -288,6 +288,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
+| `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 | `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
@@ -375,6 +376,7 @@ The backend chosen for a run (a frozen dataclass).
 | `engine` | GPU engine: `None` for the default (emeans-rocm when usable), `"faiss"` for stock faiss |
 | `fallback_code` | For a CPU choice although a GPU was considered: `"no_gpu"` or `"no_gpu_backend"` |
 | `fallback_reason` | Why the CPU was chosen; for a GPU choice, set only when the stock faiss engine or a native rung was chosen after emeans-rocm rungs failed |
+| `hint` | New in 0.2.3. What to install when an AMD GPU gets a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 
 `kind` (property): `"cpu"` or `"gpu"`.
 
@@ -415,6 +417,16 @@ What the environment offers, as `select_backend` and the rungs see it (a frozen 
 `hip_version`, `cuda_version`, `arch` (of the current GPU) and `mismatch_reason` (why a GPU that
 seems present cannot be used: a torch build for the other vendor, a hidden device, a GPU that
 could not start..., or `None`).
+
+### `detect_environment`
+
+```python
+detect_environment()
+```
+
+New in 0.2.3. The [`EnvInfo`](#envinfo) of this process, as `select_backend` sees it. Inspected once per process
+(`reset_backend_cache()` forgets it). Imports torch when it is installed, and starts the GPU to read
+its name; a missing or broken GPU or torch does not raise (see `mismatch_reason`).
 
 ### `clear_probe_cache`
 
@@ -459,13 +471,15 @@ or infinite values.
 ### `l2_normalize`
 
 ```python
-l2_normalize(x, *, dtype=np.float32, ids=None)
+l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise")
 ```
 
 Unit-norm float32 rows. Each row is divided by its largest absolute value, then by its norm, in
 row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
-result to float32 (emeans-haystack's steps, bit for bit). Raises `ValueError` for all-zero rows
-(naming rows, or `ids`), `ids` of the wrong length, and a `dtype` other than float32 or float64.
+result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
+`zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
+zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
+`zero_rows`, and a `dtype` other than float32 or float64. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values.
 
 ### `as_matrix`

@@ -167,6 +167,48 @@ def test_bad_arguments_are_rejected_before_clustering(
         dedup(x, normalize=normalize, **kwargs)
 
 
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("kind", ["float32", "float64", "fortran", "list", "rows", "tuple"])
+def test_valid_references_are_converted_once(monkeypatch: pytest.MonkeyPatch, kind: str, normalize: bool) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    monkeypatch.setattr(_dedup, "_CHUNK", 7)  # several chunks and a partial last one
+    x = blobs(4, 50, dim=8)
+    ref = x[:30] * 1.5
+    given = {
+        "float32": ref,
+        "float64": ref.astype(np.float64),
+        "fortran": np.asfortranarray(ref),
+        "list": ref.tolist(),
+        "rows": list(ref),
+        "tuple": tuple(ref.tolist()),
+    }[kind]
+    before = np.array(given, copy=True)
+    calls: list[str] = []
+    convert, cluster = _dedup._reference_rows, _dedup._block
+    monkeypatch.setattr(_dedup, "_reference_rows", lambda *a: calls.append("convert") or convert(*a))
+    monkeypatch.setattr(_dedup, "_block", lambda *a: calls.append("cluster") or cluster(*a))
+    ids = [f"ref-{i}" for i in range(30)]
+    report = dedup(x, threshold=0.9, normalize=normalize, device="cpu", reference=ReferenceVectors(given, ids))
+    assert calls == ["cluster", "convert"]
+    assert {d.index for d in report.drops if d.reference_id is not None} >= set(range(30))
+    assert np.array_equal(np.array(given), before)
+
+
+def test_a_bad_reference_row_in_a_later_chunk_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+
+    monkeypatch.setattr(_dedup, "_CHUNK", 7)
+    monkeypatch.setattr(_dedup, "_block", None)  # never reached
+    x = blobs(4, 50, dim=8)
+    ids = [f"ref-{i}" for i in range(30)]
+    for value, message in [(0.0, "all-zero .*ref-20"), (np.nan, "NaN or infinite .*ref-20"), (1e300, "NaN .*ref-20")]:
+        ref = x[:30].astype(np.float64)
+        ref[20] = value
+        with np.errstate(over="ignore"), pytest.raises(ValueError, match=message):
+            dedup(x, reference=ReferenceVectors(ref, ids))
+
+
 def test_put_many_rejects_strings() -> None:
     cache = EmbeddingCache()
     with pytest.raises(ValueError, match="not strings"):
@@ -181,3 +223,71 @@ def test_keep_longest_with_any_numeric_lengths(dtype: type) -> None:
     x = np.repeat(blobs(1, 1, dim=8), 3, axis=0)  # three identical rows
     report = dedup(x, keep="longest", lengths=np.array([0, 5, 10], dtype=dtype), device="cpu")
     assert report.kept == [2]  # the longest text, whatever the dtype of lengths
+
+
+@pytest.mark.parametrize("shape", [(), (8,), (1, 2, 4)])
+def test_references_that_are_not_2d_raise_value_error(shape: tuple[int, ...]) -> None:
+    from emeans_core import ReferenceVectors
+
+    with pytest.raises(ValueError, match="ReferenceVectors: malformed vectors but 1 ids"):
+        dedup(blobs(4, 50, dim=8), device="cpu", reference=ReferenceVectors(np.ones(shape), ["a"]))
+
+
+def test_references_as_an_object_array_of_rows() -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(4, 50, dim=8)
+    column = np.empty(3, dtype=object)
+    for i in range(3):
+        column[i] = x[i]
+    ids = ["a", "b", "c"]
+    got = dedup(x, device="cpu", reference=ReferenceVectors(column, ids))
+    want = dedup(x, device="cpu", reference=ReferenceVectors(list(x[:3]), ids))
+    assert got.drops == want.drops
+    assert any(d.reference_id is not None for d in got.drops)
+
+
+class _Wrapper:
+    """An array-like that hands out its own buffer."""
+
+    def __init__(self, x: np.ndarray) -> None:
+        self.x = x
+
+    def __len__(self) -> int:
+        return len(self.x)
+
+    def __array__(self, dtype: object = None, copy: bool | None = None) -> np.ndarray:
+        return self.x
+
+
+def test_the_reference_matrix_is_the_callers_to_change() -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(1, 4, dim=8)
+    before = x.copy()
+    for given in (x, x.view(), _Wrapper(x), np.asfortranarray(x), x.astype(np.float64), x.tolist()):
+        m = ReferenceVectors(given, list("abcd")).matrix()
+        assert np.array_equal(m, before)
+        assert m.flags.c_contiguous
+        m /= 2  # writable, and never the caller's memory
+        assert np.array_equal(x, before)
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+@pytest.mark.parametrize("as_list", [True, False])
+def test_a_missing_reference_embedding_is_named(missing: object, as_list: bool) -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(4, 50, dim=8)
+    column = np.empty(5, dtype=object)
+    for i in range(5):
+        column[i] = x[i]
+    column[3] = missing
+    given = list(column) if as_list else column
+    with pytest.raises(ValueError, match=r"ReferenceVectors: missing or scalar .*ref-3"):
+        dedup(x, device="cpu", reference=ReferenceVectors(given, [f"ref-{i}" for i in range(5)]))
+
+
+def test_empty_vectors_are_named() -> None:
+    with pytest.raises(ValueError, match=r"non-empty rows, got shape \(3, 0\)"):
+        dedup([[], [], []], device="cpu")
