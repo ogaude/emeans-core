@@ -11,13 +11,15 @@ integrations add the framework layer: documents, embedding models, vector stores
 Use emeans-core directly when you already have embedding matrices, or to build another
 integration.
 
-Status: alpha (0.2.1). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
+Status: alpha (0.2.2). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
 results (only the logger name, some messages and the argument interface differ) and exposed as a
 small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
 gives bit-identical results through it on the CPU. 0.2.0 adds what the integrations asked for
 (GPU selection and fallback control, a run report, a precision query, reusable assigners,
 result-identity options) and leaves results at default settings unchanged. 0.2.1 extends the
 GPU memory check to the whole run and can refuse a run that does not fit (`gpu_memory_strict`).
+0.2.2 can return the labels of the training pass (`fit(labels="train")`), which skips a labelling
+pass that can take longer than training, and applies the GPU memory budget to `dedup`'s duplicate check.
 
 ## Install
 
@@ -197,7 +199,7 @@ with the code). In short:
 
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
-`gpu_memory_strict` and `GpuMemoryError`). 0.2 changes no result at
+`gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`). 0.2 changes no result at
 default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
@@ -318,8 +320,9 @@ candidates. The CHANGELOG lists the details.
   under `"auto"`; `cpu_fallback=True` lets a GPU `device` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
-- In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
-  the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input). A GPU duplicate check
+- In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for
+  the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a
+  check over the memory budget (below) goes to the CPU. A GPU duplicate check
   that fails once started (out of memory, a driver error) is always redone on the CPU, which
   gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_code"]` (new in
   0.2.2) and `info["check_fallback_reason"]` say why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and

@@ -266,10 +266,10 @@ def dedup(
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
-            kind is usable. A GPU duplicate check that fails once started is always redone on the CPU
-            (same FP32 answer, as in 0.1), reported in ``info["check_fallback_code"]`` and
-            ``info["check_fallback_reason"]``.
-            Fallbacks are reported in ``info``.
+            kind is usable. Also whether a check over the memory budget goes to the CPU. A GPU duplicate
+            check that fails once started is always redone on the CPU (same FP32 answer, as in 0.1),
+            reported in ``info["check_fallback_code"]`` and ``info["check_fallback_reason"]``. Fallbacks are
+            reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).

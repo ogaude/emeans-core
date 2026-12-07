@@ -87,7 +87,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
 | `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not results (leader grouping only) |
-| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable |
+| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`) |
@@ -571,7 +571,7 @@ remembered GPU probe outcomes (for tests, or after a driver change).
 
 ### `__version__`
 
-The installed emeans-core version, e.g. `"0.2.1"`.
+The installed emeans-core version, e.g. `"0.2.2"`.
 
 ### `emeans_core.env`
 
