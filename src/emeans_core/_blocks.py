@@ -20,6 +20,8 @@ import numpy as np
 from emeans_core import _backend
 
 KEPT = -1
+CHECK_NAMES = {"dedup": "the duplicate check", "connected_pairs": "the pair comparison"}
+"""What messages call the comparison each public function makes."""
 _CELL_BYTES = 64
 """Bound on the bytes per cell of a GPU block: similarities and masks (about 8) and, if every cell is a
 pair, two sets of three int64 indexes (48) and the values read back (4)."""
@@ -287,10 +289,11 @@ def scan_pairs(
     max_elements: int,
     notes: dict[str, Any] | None,
     budget: _backend.MemoryBudget | None,
+    op: str = "dedup",
 ) -> _Sink:
     """Give every pair of the blocks at or above ``cut`` to a sink from ``start()``, and return it. A
     GPU scan over the memory budget, or that fails, runs on the CPU from the beginning, with a new sink
-    (``notes`` gets the reason)."""
+    (``notes`` gets the reason). Running out of host memory raises: the CPU scan needs as much."""
 
     def scan(sims: BlockSimilarities) -> _Sink:
         sink = start()
@@ -302,7 +305,10 @@ def scan_pairs(
 
     if device == "gpu":
         refused = _backend.check_memory_refusal(
-            "the duplicate check", lambda torch: _pairs_bytes(torch, x, blocks_v, blocks_h, max_elements), budget
+            CHECK_NAMES[op],
+            lambda torch: _pairs_bytes(torch, x, blocks_v, blocks_h, max_elements),
+            budget,
+            op,
         )
         if refused is not None:
             if notes is not None:
@@ -310,8 +316,10 @@ def scan_pairs(
         else:
             try:
                 return scan(BlockSimilarities(x, cut, device="gpu"))
+            except MemoryError:  # the host's; the GPU's is a RuntimeError
+                raise
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
-                _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
+                _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
                 if notes is not None:
                     notes["check_fallback_code"] = _backend.check_error_code(error)
                     notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"

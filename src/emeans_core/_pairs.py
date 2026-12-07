@@ -10,13 +10,17 @@ import numpy as np
 
 from emeans_core import _backend
 from emeans_core._blocks import Parts, _cluster_blocks, _Forest, scan_pairs
-from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes
+from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes, type_codes
 from emeans_core._vectors import ZERO_ROWS, l2_normalize, where
 
+_OP = "connected_pairs"
 _MAX_ELEMENTS = 1 << 24
 """Cells per batch of similarities, as in ``components``."""
 _HELD_PAIRS = 1 << 20
 """Listed pairs held before those of groups that have grown too large are first dropped."""
+
+_CHECKED_PAIRS = 1 << 18
+"""Pairs checked at a time for being found twice."""
 
 
 @dataclass
@@ -28,7 +32,8 @@ class PairGroups:
     highest: np.ndarray
     """float32, per row: its highest similarity among its pairs, NaN without one."""
     partner: np.ndarray
-    """int64, per row: the row that gives ``highest`` (the lowest one on a tie), -1 without one."""
+    """int64, per row: the row that gives ``highest`` (the lowest one when computed similarities are
+    equal; rounding can tell identical rows apart), -1 without one."""
     lowest: np.ndarray
     """float32, per row: its lowest similarity among its pairs (all at or above the threshold), NaN without one."""
     pair_count: int
@@ -62,9 +67,10 @@ class _PairStats:
         # i visits j's cluster. With i > j, the pair also comes as (j, i) when they share a cluster or
         # j visits i's: that one is kept.
         back = np.flatnonzero(i > j)
-        twice = (self.probes[j[back]] == self.own[i[back]][:, None]).any(axis=1)
         keep = np.ones(i.size, dtype=bool)
-        keep[back[twice]] = False
+        for at in range(0, back.size, _CHECKED_PAIRS):  # a row of probes per pair: a part at a time
+            part = back[at : at + _CHECKED_PAIRS]
+            keep[part] = ~(self.probes[j[part]] == self.own[i[part]][:, None]).any(axis=1)
         i, j, s = i[keep], j[keep], np.clip(s[keep], -1.0, 1.0)
         if i.size == 0:
             return
@@ -137,8 +143,8 @@ def _count_comparisons(own: np.ndarray, probes: np.ndarray) -> int:
 def _split_types(types: Sequence[Any], probes: np.ndarray) -> tuple[np.ndarray, int]:
     """``probes`` with every cluster split by type, renumbered from 0, and the number of types. A visit to
     a cluster without rows of the visitor's type becomes one to its own cluster."""
-    names, codes = np.unique(np.asarray([str(t) for t in types]), return_inverse=True)
-    split = codes.reshape(-1, 1).astype(np.int64) * (int(probes.max()) + 1) + probes
+    codes, names = type_codes(types)
+    split = codes[:, None] * (int(probes.max()) + 1) + probes
     homes, own = np.unique(split[:, 0], return_inverse=True)
     at = np.minimum(np.searchsorted(homes, split), len(homes) - 1)
     return np.where(homes[at] == split, at, own.reshape(-1, 1)), len(names)
@@ -252,7 +258,7 @@ def connected_pairs(
 
     info: dict[str, Any] = {}
     work = float(n) * (n if given is None else len(given[1]))
-    choose_check_device(device, cpu_fallback, gpu_threshold, work, info)
+    choose_check_device(device, cpu_fallback, gpu_threshold, work, info, _OP)
     budget = check_budget(device, cpu_fallback, gpu_memory_fraction, gpu_memory_strict)
     started = info["check_device"] == "gpu"
     try:
@@ -265,7 +271,7 @@ def connected_pairs(
             norms = np.linalg.norm(space, axis=1, keepdims=True)
             centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
             probes = find_probes(
-                unit, labels, centroids, neighbor_clusters, started, budget, info, precision=neighbor_precision
+                unit, labels, centroids, neighbor_clusters, started, budget, info, neighbor_precision, _OP
             )
         info["neighbor_clusters"] = int(probes.shape[1] - 1)
         if types is not None:
@@ -275,7 +281,7 @@ def connected_pairs(
         blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
         stats = scan_pairs(
             unit,
-            float(np.float32(threshold)),
+            float(np.float32(threshold)) if threshold > -1 else -np.inf,  # opposite rows can round below -1
             blocks_v,
             blocks_h,
             lambda: _PairStats(own, probes, list_pairs_up_to),
@@ -283,6 +289,7 @@ def connected_pairs(
             max_elements=_MAX_ELEMENTS,
             notes=info,
             budget=budget,
+            op=_OP,
         )
     finally:
         if started:  # a long-lived process must not keep the check's memory

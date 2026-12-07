@@ -225,7 +225,9 @@ connected_pairs(
 
 New in 0.2.4. Groups the rows connected by pairs whose FP32 cosine similarity is at least `threshold`, and
 returns [`PairGroups`](#pairgroups): the groups, each row's highest and lowest similarity, and optionally the
-pairs. The groups are those of `dedup(grouping="components")`, but nothing is dropped. They are transitive:
+pairs. Nothing is dropped. The groups follow the rule of `dedup(grouping="components")`, with two differences:
+the threshold has no tolerance (`dedup` accepts pairs down to `threshold - 1e-6`), and without `blocking`
+every pair is compared (`dedup` clusters inputs above `max_cluster_size` rows). They are transitive:
 in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 
 | Parameter | Default | Meaning |
@@ -242,7 +244,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 | `ids` | `None` | One id per row, named in errors |
 
 Without listed pairs, or with a fixed `list_pairs_up_to`, memory follows the number of rows, however many
-pairs there are. Time follows the number of pairs compared: a large pile of near-identical rows costs every
+pairs there are, plus one batch of at most about 17 million pairs (1 to 2 GB when all are similar). Time follows the number of pairs compared: a large pile of near-identical rows costs every
 pair of its rows. Similarities can differ in the last bits between the CPU and the GPU, and with them which
 of two equally similar rows is `partner`, or a pair exactly at the threshold.
 
@@ -258,7 +260,7 @@ The result of `connected_pairs` (a dataclass). Rows are indexes of `x`.
 |---|---|
 | `group` | int64, per row: the lowest row of its group (itself when nothing is similar to it) |
 | `highest` | float32, per row: its highest similarity among its pairs, NaN without one |
-| `partner` | int64, per row: the row that gives `highest` (the lowest one on a tie), -1 without one |
+| `partner` | int64, per row: the row that gives `highest` (the lowest one when the computed similarities are equal; rounding can give identical rows slightly different ones), -1 without one |
 | `lowest` | float32, per row: its lowest similarity among its pairs (all at or above the threshold), NaN without one |
 | `pair_count` | Distinct pairs at or above the threshold |
 | `comparisons` | Distinct pairs of rows compared |

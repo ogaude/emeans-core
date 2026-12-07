@@ -208,7 +208,7 @@ def test_real_check_stays_within_its_bound_and_is_released(
     bounds: list[int] = []
     refusal = _backend.check_memory_refusal
 
-    def recorded(step: str, need: Any, budget: Any) -> str | None:
+    def recorded(step: str, need: Any, budget: Any, *op: str) -> str | None:
         bounds.append(need(torch))
         return refusal(step, need, budget)
 

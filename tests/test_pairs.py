@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from typing import Any
 
 import numpy as np
 import pytest
 
-from emeans_core import GpuMemoryError, PairGroups, _backend, _blocks, _pairs, connected_pairs, dedup, fit
+from emeans_core import (
+    GpuMemoryError,
+    PairGroups,
+    ReferenceVectors,
+    _backend,
+    _blocks,
+    _pairs,
+    connected_pairs,
+    dedup,
+    fit,
+)
 from tests.conftest import blobs, near_duplicates
 
 
@@ -247,3 +258,100 @@ def test_gpu_memory_budget_and_fp16_lookup() -> None:
         connected_pairs(x, 0.92, device="gpu", gpu_memory_fraction=1e-6, gpu_memory_strict=True)
     over = connected_pairs(x, 0.92, device="gpu", gpu_memory_fraction=1e-6, cpu_fallback=True)
     assert (over.info["check_device"], over.info["check_fallback_code"]) == ("cpu", "gpu_memory")
+
+
+def test_types_are_compared_as_whole_strings() -> None:
+    x = np.ones((4, 4), dtype=np.float32)
+    types = ["a", "a\0", "b", "a"]
+    got = connected_pairs(x, 0.9, types=types)
+    assert (got.group.tolist(), got.info["types"]) == ([0, 1, 2, 0], 3)
+    for grouping in ("leader", "components"):
+        assert dedup(x, threshold=0.9, types=types, grouping=grouping).kept == [0, 1, 2]
+        ref = ReferenceVectors(x[:2], ["r", "s"], types=["a\0", "other"])
+        report = dedup(x, threshold=0.9, types=types, grouping=grouping, reference=ref)
+        assert [(d.index, d.reference_id) for d in report.drops] == [(1, "r"), (3, None)]
+
+
+def test_opposite_rows_reach_a_threshold_of_minus_one() -> None:
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        a = rng.standard_normal(16).astype(np.float32)
+        got = connected_pairs(np.stack([a, -a]), -1.0, list_pairs_up_to=None, device="cpu")
+        assert (got.pair_count, got.comparisons) == (1, 1)
+        assert got.lowest.min() >= -1
+
+
+def test_host_memory_does_not_follow_the_neighbor_clusters() -> None:
+    n, k = 2000, 64
+    x = np.ones((n, 16), dtype=np.float32)
+    centroids = np.random.default_rng(0).standard_normal((k, 16)).astype(np.float32)
+    peaks = []
+    for m in (2, k - 1):
+        tracemalloc.start()
+        got = connected_pairs(x, 0.9, blocking=(np.arange(n) % 2, centroids), neighbor_clusters=m, device="cpu")
+        peaks.append(tracemalloc.get_traced_memory()[1])
+        tracemalloc.stop()
+    assert got.pair_count == n * (n - 1) // 2
+    assert peaks[1] < peaks[0] + 250e6  # 1.0 GB more when every pair of a batch is checked at once
+
+
+def test_running_out_of_host_memory_raises(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    started = []
+
+    class Sims(_blocks.BlockSimilarities):
+        def __init__(self, x: np.ndarray, threshold: float, *, device: str = "cpu") -> None:
+            started.append(device)
+            super().__init__(x, threshold)
+
+    def full(*args: Any) -> None:
+        raise MemoryError("Unable to allocate 9 GiB")
+
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_blocks, "BlockSimilarities", Sims)
+    monkeypatch.setattr(_pairs._PairStats, "add", full)
+    with pytest.raises(MemoryError, match="9 GiB"):
+        connected_pairs(blobs(2, 20), 0.9, device="gpu")
+    assert started == ["gpu"]  # not again on the CPU
+
+
+def test_each_function_warns_for_itself(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
+    x = blobs(2, 10)
+    for _ in range(2):
+        dedup(x, exact=True, device="gpu", cpu_fallback=True)
+        connected_pairs(x, 0.9, device="gpu", cpu_fallback=True)
+    said = [r.getMessage() for r in caplog.records if "runs on the CPU" in r.getMessage()]
+    assert len(said) == 2
+    assert "the duplicate check" in said[0]
+    assert "the pair comparison" in said[1]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [2, 6])
+def test_the_fp16_lookup_stays_within_its_bound(m: int) -> None:
+    torch = _backend._torch()
+    n, d, k = 250_000, 64, 4000  # three chunks
+    rng = np.random.default_rng(0)
+    x, c = (
+        a / np.linalg.norm(a, axis=1, keepdims=True) for a in (rng.standard_normal((s, d), np.float32) for s in (n, k))
+    )
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    _backend.nearest_centroids(x, c, m, backend="gpu", precision="fp16")
+    peak = torch.cuda.max_memory_allocated() - before
+    bound = _backend.lookup_bytes(torch, n, d, k, m, precision="fp16")
+    assert 0 < peak <= bound
+    assert bound < 1.5 * peak
+    with pytest.raises(GpuMemoryError, match="neighbour-cluster lookup"):
+        connected_pairs(
+            x,
+            0.9,
+            blocking=(np.arange(n) % k, c),
+            neighbor_clusters=m - 1,
+            neighbor_precision="fp16",
+            device="gpu",
+            gpu_memory_fraction=peak / 2 / torch.cuda.mem_get_info()[0],
+            gpu_memory_strict=True,
+        )
