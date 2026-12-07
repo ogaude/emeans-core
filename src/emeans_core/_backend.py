@@ -441,7 +441,8 @@ class GpuMemoryError(RuntimeError):
     estimate_bytes: int
     """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
     ``"bf16-centered"`` centre and labelling the rows (not with ``labels="train"``); in ``dedup``, also
-    the neighbour-cluster lookup or the duplicate check. The message names the step."""
+    the neighbour-cluster lookup or the duplicate check, and in ``connected_pairs`` that lookup or the
+    pair comparison. The message names the step."""
     limit_bytes: int
     """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
 
@@ -1200,6 +1201,15 @@ def check_error_code(error: BaseException) -> str:
     from emeans_core._select import _is_out_of_memory
 
     return "gpu_memory" if _is_out_of_memory(error) or "out of memory" in str(error).lower() else "gpu_error"
+
+
+def raise_host_memory(error: BaseException) -> None:
+    """Raise ``MemoryError`` when ``error`` is the host running out of memory (numpy's error, or torch's
+    ``RuntimeError`` for it): not a GPU failure, and the CPU needs as much."""
+    if isinstance(error, MemoryError):
+        raise error
+    if "DefaultCPUAllocator" in str(error):
+        raise MemoryError(str(error)) from error
 
 
 def release_gpu_memory() -> None:

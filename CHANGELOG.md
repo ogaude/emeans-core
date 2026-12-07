@@ -21,8 +21,8 @@ the minor version.
   type name took its width in memory for every row.
 - `nearest_centroids(precision="fp16")` frees each chunk's scores before the next one, about 1 GB less GPU
   memory at its peak.
-- `dedup(grouping="components")` on a GPU raises `MemoryError` when the host runs out of memory, instead of
-  reporting a GPU failure and starting again on the CPU.
+- `dedup`'s check on a GPU raises `MemoryError` when the host runs out of memory, instead of reporting a GPU
+  failure and starting again on the CPU.
 
 ## [0.2.3] - 2026-12-07
 

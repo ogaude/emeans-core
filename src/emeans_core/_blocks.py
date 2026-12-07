@@ -316,9 +316,8 @@ def scan_pairs(
         else:
             try:
                 return scan(BlockSimilarities(x, cut, device="gpu"))
-            except MemoryError:  # the host's; the GPU's is a RuntimeError
-                raise
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
+                _backend.raise_host_memory(error)
                 _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
                 if notes is not None:
                     notes["check_fallback_code"] = _backend.check_error_code(error)

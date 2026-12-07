@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -19,8 +20,13 @@ _MAX_ELEMENTS = 1 << 24
 _HELD_PAIRS = 1 << 20
 """Listed pairs held before those of groups that have grown too large are first dropped."""
 
-_CHECKED_PAIRS = 1 << 18
-"""Pairs checked at a time for being found twice."""
+_CHECKED_CELLS = 1 << 20
+"""Values gathered at a time to find the pairs that come twice: one per cluster a row is compared in."""
+_EXACT_VALUES = 1 << 22
+"""Values per side gathered at a time to compute similarities near the threshold again."""
+_BAND = 2e-5
+"""Similarities this close to the threshold are computed again: well above the rounding of an FP32 product,
+which depends on the position of the rows in their block."""
 
 
 @dataclass
@@ -49,10 +55,15 @@ class PairGroups:
 class _PairStats:
     """The sink of ``connected_pairs``. The blocks can hold a pair twice: in a chunk of one cluster, or
     in both rows' clusters when each visits the other's. ``add`` keeps one of the two, so that every
-    figure comes from the same computed similarity."""
+    figure comes from the same similarity. The scan goes down to ``cut - _BAND``, and the pairs near
+    ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i)."""
 
-    def __init__(self, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
+    def __init__(self, x: np.ndarray, cut: np.float32, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
         n = len(own)
+        self.x, self.cut = x, cut
+        self.squares = np.full(n, np.nan)  # squared norms in float64, computed when needed
+        self.content: np.ndarray | None = None
+        self.recomputed = 0
         self.own, self.probes, self.limit = own, probes, limit
         self.forest = _Forest(n)
         self.highest = np.full(n, -np.inf, dtype=np.float32)
@@ -68,10 +79,16 @@ class _PairStats:
         # j visits i's: that one is kept.
         back = np.flatnonzero(i > j)
         keep = np.ones(i.size, dtype=bool)
-        for at in range(0, back.size, _CHECKED_PAIRS):  # a row of probes per pair: a part at a time
-            part = back[at : at + _CHECKED_PAIRS]
+        step = max(1, _CHECKED_CELLS // self.probes.shape[1])
+        for at in range(0, back.size, step):
+            part = back[at : at + step]
             keep[part] = ~(self.probes[j[part]] == self.own[i[part]][:, None]).any(axis=1)
-        i, j, s = i[keep], j[keep], np.clip(s[keep], -1.0, 1.0)
+        i, j, s = i[keep], j[keep], s[keep]
+        near = np.flatnonzero(np.abs(s - self.cut) <= _BAND)
+        s[near] = self._cosines(i[near], j[near])
+        s = np.clip(s, -1.0, 1.0)
+        keep = s >= self.cut
+        i, j, s = i[keep], j[keep], s[keep]
         if i.size == 0:
             return
         self.count += i.size
@@ -90,6 +107,27 @@ class _PairStats:
             if self.limit is not None and self.held >= self.prune_at:
                 self._prune()
                 self.prune_at = max(_HELD_PAIRS, 2 * self.held)
+
+    def _cosines(self, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+        """Cosine similarities in float64, rounded to float32: 1 for identical rows."""
+        out = np.ones(i.size, dtype=np.float32)
+        self.recomputed += i.size
+        todo = np.arange(i.size)
+        if self.recomputed > len(self.x):  # many: a pile of identical rows, perhaps
+            if self.content is None:
+                self.content = _same_content(self.x)
+            todo = np.flatnonzero(self.content[i] != self.content[j])
+        rows = np.unique(np.concatenate([i[todo], j[todo]]))
+        rows = rows[np.isnan(self.squares[rows])]
+        step = max(1, _EXACT_VALUES // self.x.shape[1])
+        for at in range(0, rows.size, step):
+            a = self.x[rows[at : at + step]].astype(np.float64)
+            self.squares[rows[at : at + step]] = np.einsum("ij,ij->i", a, a)
+        for at in range(0, todo.size, step):
+            part = todo[at : at + step]
+            dot = np.einsum("ij,ij->i", self.x[i[part]], self.x[j[part]], dtype=np.float64)
+            out[part] = dot / np.sqrt(self.squares[i[part]] * self.squares[j[part]])
+        return out
 
     def _prune(self) -> None:
         """Drop the pairs of groups above the limit. Groups only grow, so none of them is needed later,
@@ -112,6 +150,13 @@ class _PairStats:
         i, j, s = self._all()
         order = np.lexsort((j, i))
         return i[order], j[order], s[order]
+
+
+def _same_content(x: np.ndarray) -> np.ndarray:
+    """A number per row, equal for rows with the same bytes."""
+    seen: dict[bytes, int] = {}
+    digests = (hashlib.blake2b(row, digest_size=16).digest() for row in x)
+    return np.fromiter((seen.setdefault(digest, len(seen)) for digest in digests), dtype=np.int64, count=len(x))
 
 
 def _no_pairs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -199,8 +244,8 @@ def connected_pairs(
 
     Args:
         x: ``(n, d)`` embeddings, normalised here.
-        threshold: Used as given, in FP32 (``dedup`` allows a tolerance of 1e-6). Rounding can put
-            identical rows just below 1.
+        threshold: Used as given, without ``dedup``'s tolerance of 1e-6. Similarities near it are computed
+            again in float64, so identical rows reach 1.
         blocking: ``(labels, centroids)``, for example from ``fit``: rows are compared within their
             cluster and their nearest other clusters. ``None`` compares every pair.
         neighbor_clusters: How many other clusters, with ``blocking``.
@@ -256,6 +301,9 @@ def connected_pairs(
     unit = l2_normalize(raw, ids=ids, zero_rows=zero_rows)
     del raw
 
+    cut = np.float32(threshold)
+    if float(cut) < threshold:  # 0.9 rounds down: the lowest float32 at or above it
+        cut = np.nextafter(cut, np.float32(2))
     info: dict[str, Any] = {}
     work = float(n) * (n if given is None else len(given[1]))
     choose_check_device(device, cpu_fallback, gpu_threshold, work, info, _OP)
@@ -281,10 +329,10 @@ def connected_pairs(
         blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
         stats = scan_pairs(
             unit,
-            float(np.float32(threshold)) if threshold > -1 else -np.inf,  # opposite rows can round below -1
+            float(cut) - _BAND,
             blocks_v,
             blocks_h,
-            lambda: _PairStats(own, probes, list_pairs_up_to),
+            lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to),
             device=info["check_device"],
             max_elements=_MAX_ELEMENTS,
             notes=info,

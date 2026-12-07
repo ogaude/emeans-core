@@ -14,6 +14,7 @@ from emeans_core import (
     ReferenceVectors,
     _backend,
     _blocks,
+    _dedup_core,
     _pairs,
     connected_pairs,
     dedup,
@@ -282,17 +283,17 @@ def test_opposite_rows_reach_a_threshold_of_minus_one() -> None:
 
 
 def test_host_memory_does_not_follow_the_neighbor_clusters() -> None:
-    n, k = 2000, 64
+    n, k = 2000, 1001
     x = np.ones((n, 16), dtype=np.float32)
     centroids = np.random.default_rng(0).standard_normal((k, 16)).astype(np.float32)
     peaks = []
-    for m in (2, k - 1):
+    for m in (2, k - 1):  # the clusters of each row alone take 16 MB
         tracemalloc.start()
         got = connected_pairs(x, 0.9, blocking=(np.arange(n) % 2, centroids), neighbor_clusters=m, device="cpu")
         peaks.append(tracemalloc.get_traced_memory()[1])
         tracemalloc.stop()
     assert got.pair_count == n * (n - 1) // 2
-    assert peaks[1] < peaks[0] + 250e6  # 1.0 GB more when every pair of a batch is checked at once
+    assert peaks[1] < peaks[0] + 250e6  # 2.1 GB more for the check of 2^18 pairs at once
 
 
 def test_running_out_of_host_memory_raises(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
@@ -355,3 +356,62 @@ def test_the_fp16_lookup_stays_within_its_bound(m: int) -> None:
             gpu_memory_fraction=peak / 2 / torch.cuda.mem_get_info()[0],
             gpu_memory_strict=True,
         )
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("d", [8, 384, 768])
+def test_exact_duplicates_reach_a_threshold_of_one(d: int, device: str) -> None:
+    rng = np.random.default_rng(d)
+    half = rng.standard_normal((700, d), dtype=np.float32)
+    x = np.concatenate([half, half])
+    k = 6
+    blocking = (rng.integers(0, k, len(x)), rng.standard_normal((k, d), dtype=np.float32))
+    for kwargs in ({}, {"blocking": blocking, "neighbor_clusters": k - 1}):  # every pair, and each of them twice
+        got = connected_pairs(x, 1.0, device=device, list_pairs_up_to=None, **kwargs)
+        assert got.pair_count == 700
+        assert got.group.tolist() == [*range(700), *range(700)]
+        assert got.partner.tolist() == [*range(700, 1400), *range(700)]
+        assert (got.highest == 1).all()
+
+
+def test_no_pair_is_below_the_threshold() -> None:
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((4000, 16))
+    a /= np.linalg.norm(a, axis=1, keepdims=True)
+    b = rng.standard_normal((4000, 16))
+    b -= (a * b).sum(1, keepdims=True) * a
+    b /= np.linalg.norm(b, axis=1, keepdims=True)
+    y = 0.9 * a + np.sqrt(1 - 0.81) * b  # similarity 0.9 up to rounding, on both sides
+    x = np.concatenate([a, y]).astype(np.float32)
+    types = [*range(4000), *range(4000)]
+    got = connected_pairs(x, 0.9, types=types, list_pairs_up_to=None, device="cpu")
+    assert 400 < got.pair_count < 3600
+    assert min(got.pairs[2].tolist()) >= 0.9
+
+
+HOST_ERRORS = [
+    MemoryError("Unable to allocate 9 GiB"),
+    RuntimeError("[enforce fail at alloc_cpu.cpp:121] err == 0. DefaultCPUAllocator: can't allocate memory: 9 GiB"),
+]
+
+
+@pytest.mark.parametrize("error", HOST_ERRORS, ids=["numpy", "torch"])
+@pytest.mark.parametrize("step", ["lookup", "leader", "components"])
+def test_host_memory_is_not_a_gpu_failure(
+    monkeypatch: pytest.MonkeyPatch, fake_gpu: None, step: str, error: Exception
+) -> None:
+    def full(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    x = blobs(3, 20)
+    if step == "lookup":
+        monkeypatch.setattr(_backend, "nearest_centroids", full)
+        with pytest.raises(MemoryError, match="9 GiB"):
+            connected_pairs(x, 0.9, device="gpu", blocking=(np.repeat([0, 1, 2], 20), x[::20]))
+        return
+    monkeypatch.setattr(_dedup_core, "_GpuSims", full)
+    monkeypatch.setattr(_blocks, "BlockSimilarities", full)
+    with pytest.raises(MemoryError, match="9 GiB"):
+        dedup(x, exact=True, device="gpu", grouping=step)

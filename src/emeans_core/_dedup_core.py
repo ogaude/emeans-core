@@ -310,6 +310,7 @@ def _by_row(
                 found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, gpu)
                 exact_lists = not gpu.verify
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
+                _backend.raise_host_memory(error)
                 _backend.warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
                 if notes is not None:
                     notes["check_fallback_code"] = _backend.check_error_code(error)

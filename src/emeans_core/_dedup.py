@@ -274,7 +274,8 @@ def dedup(
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
             kind is usable. Also whether a check over the memory budget goes to the CPU. A GPU duplicate
-            check that fails once started is always redone on the CPU (same FP32 answer, as in 0.1),
+            check that fails once started is redone on the CPU (same FP32 answer, as in 0.1), unless
+            the host ran out of memory (``MemoryError``),
             reported in ``info["check_fallback_code"]`` and ``info["check_fallback_reason"]``. Fallbacks are
             reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
@@ -285,7 +286,7 @@ def dedup(
             ``cpu_fallback`` allows it.
         gpu_memory_strict: Raise ``GpuMemoryError`` when one of them (a re-split included) needs more
             than that and may not use the CPU, instead of running on the GPU anyway. A check that fails
-            once started is still redone on the CPU.
+            once started is still redone on the CPU (but see ``cpu_fallback`` on host memory).
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -714,6 +715,7 @@ def find_probes(
         try:
             near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu", precision=precision)
         except Exception as error:  # as for the check itself: the CPU takes over, from here on
+            _backend.raise_host_memory(error)
             _backend.warn_once(f"gpu-probes:{op}", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"
             info["check_fallback_code"] = _backend.check_error_code(error)

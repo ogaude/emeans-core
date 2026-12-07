@@ -331,8 +331,9 @@ candidates. The CHANGELOG lists the details.
 - In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for
   the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a
   check over the memory budget (below) goes to the CPU. A GPU duplicate check
-  that fails once started (out of memory, a driver error) is always redone on the CPU, which
-  gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_code"]` (new in
+  that fails once started (out of GPU memory, a driver error) is redone on the CPU, which
+  gives the same FP32 answer, as in 0.1 (when the host itself runs out of memory, `MemoryError` is raised
+  instead, from 0.2.4): one warning, and `info["check_fallback_code"]` (new in
   0.2.2) and `info["check_fallback_reason"]` say why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
   the check, reported the same way.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
@@ -358,7 +359,7 @@ candidates. The CHANGELOG lists the details.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
-  - From 0.2.2, `dedup` applies the same budget, with any engine, to the duplicate check and to the
+  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the duplicate check and to the
     neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over).
     Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
     less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
@@ -395,7 +396,7 @@ candidates. The CHANGELOG lists the details.
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
-  installed; for `dedup(exact=True)` the work is `n²`, so from about 1,000 rows at the default
+  installed; for `dedup(exact=True)` and `connected_pairs` the work is `n²`, so from about 1,000 rows at the default
   threshold, and `n × k` for a given `blocking=`), in `detect_environment()`, and in `backend_info()` and
   `collect_env()` unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
   first (unless torch is already loaded), so its own import does not slow the CPU fits: on the
