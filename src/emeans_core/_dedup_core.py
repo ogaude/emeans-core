@@ -12,11 +12,24 @@ never as an N x N matrix.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+if TYPE_CHECKING:
+    from emeans_core._backend import MemoryBudget
+
 TOL = 1e-6
+GPU_BLOCK = 4096
+"""Fewest rows per block of a GPU check."""
+_REFS_UPLOAD_BYTES = 2**26
+"""Reference rows of a cluster up to this size are uploaded once, larger ones tile by tile."""
+_TILE_CELL_BYTES = 48
+"""Bound on the bytes per (query, filed row) cell of a GPU tile: similarities, masks and, when every
+query has more than ``top`` candidates, the masked copy, its negation and a stable sort. Measured up
+to about 45 on ROCm (a pile of near-identical rows)."""
+_GPU_FIXED_BYTES = 128 << 20
+"""Kernel workspaces and small index tensors."""
 TIE_BREAKS: tuple[str, ...] = ("probe", "index")
 KEPT = -1
 """``absorber`` value of a kept row. Values >= 0 are input rows; values <= -2 encode reference row ``-(v + 2)``."""
@@ -92,6 +105,7 @@ def leader_dedup(
     device: str = "cpu",
     notes: dict[str, Any] | None = None,
     tie_break: str = "probe",
+    budget: MemoryBudget | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(absorber, score)`` for every row of ``x``.
 
@@ -108,11 +122,12 @@ def leader_dedup(
         tile: Kept rows compared per matrix product.
         device: ``"gpu"`` computes the candidate similarities on the GPU (FP32, torch; any probe
             count); the CPU is used otherwise, and if the GPU fails.
-        notes: When given, receives ``check_fallback_reason`` if the GPU check failed and the CPU
-            redid it.
+        notes: When given, receives ``check_fallback_code`` and ``check_fallback_reason`` if the GPU
+            check failed or was over ``budget`` and the CPU did it.
         tie_break: Which kept row absorbs a row when several are equally similar: ``"probe"``, the
             one in the earliest probe column, then the earliest filed; ``"index"``, the earliest in
             keep order (reference rows first, by reference index). Which rows drop never changes.
+        budget: GPU memory the check may need (``None``: not checked).
     """
     if tie_break not in TIE_BREAKS:
         msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
@@ -138,6 +153,7 @@ def leader_dedup(
         device=device,
         notes=notes,
         by_index=tie_break == "index",
+        budget=budget,
     )
     np.clip(score, -1.0, 1.0, out=score)
     return absorber, score
@@ -216,6 +232,7 @@ def _by_row(
     device: str = "cpu",
     notes: dict[str, Any] | None = None,
     by_index: bool = False,
+    budget: MemoryBudget | None = None,
 ) -> None:
     """The leader rule in two passes (one or several probes per row).
 
@@ -277,17 +294,29 @@ def _by_row(
     found: _Found | None = None
     exact_lists = True  # False when the lists were ranked with reduced-precision GPU products
     if device == "gpu":
-        try:
-            gpu = _GpuSims(x)
-            found = _candidate_pass(x, kept, index, cut, max(block, 4096), tile, top, gpu)
-            exact_lists = not gpu.verify
-        except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
-            from emeans_core._backend import warn_once
+        from emeans_core import _backend
 
-            warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
+        gpu_block = max(block, GPU_BLOCK)
+        refused = _backend.check_memory_refusal(
+            "the duplicate check", lambda torch: _check_bytes(torch, x, kept, index, gpu_block, tile), budget
+        )
+        if refused is not None:
             if notes is not None:
-                notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
-            found = None
+                notes["check_fallback_code"], notes["check_fallback_reason"] = "gpu_memory", refused
+        else:
+            gpu: _GpuSims | None = None
+            try:
+                gpu = _GpuSims(x)
+                found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, gpu)
+                exact_lists = not gpu.verify
+            except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
+                _backend.warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
+                if notes is not None:
+                    notes["check_fallback_code"] = _backend.check_error_code(error)
+                    notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
+            gpu = None  # the resolution pass runs on the CPU: free the uploaded rows before it
+            if found is None:  # outside the except block, whose traceback holds the check's tensors
+                _backend.release_gpu_memory()
     if found is None:
         found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
     parts, trunc, dense = found
@@ -446,6 +475,21 @@ class _ClusterIndex:
         ) = arrays
 
 
+def _check_bytes(torch: Any, x: np.ndarray, kept: dict[int, _Kept], index: _ClusterIndex, block: int, tile: int) -> int:
+    """Bound on the GPU memory ``_candidate_pass`` allocates, from the sizes of its tensors."""
+    d = x.shape[1]
+    refs = max((store.count for store in kept.values()), default=0)
+    filed = int((index.m_hi - index.m_lo).max(initial=0)) + refs
+    rows = min(block, int((index.q_hi - index.q_lo).max(initial=0)))
+    cols = min(tile, filed)
+    uploaded = x.nbytes if _GpuSims.uploads_whole(torch, x) else 0
+    # A block's query rows (the next block's are made before the last ones are freed), a tile's filed
+    # rows (pieces and their concatenation), and the reference rows of two clusters, likewise.
+    vectors = 4 * d * (2 * rows + 2 * cols) + 2 * min(4 * d * refs, _REFS_UPLOAD_BYTES)
+    positions = 8 * (2 * filed + 2 * rows)
+    return int(uploaded + vectors + positions + _TILE_CELL_BYTES * rows * cols + _GPU_FIXED_BYTES)
+
+
 def _candidate_pass(
     x: np.ndarray,
     kept: dict[int, _Kept],
@@ -536,7 +580,7 @@ class _GpuFiled:
         self.members = members
         self.n_ref = store.count if store is not None else 0
         self.ref_mat = store.mat[: self.n_ref] if store is not None else np.empty((0, 0), dtype=np.float32)
-        small = self.ref_mat.nbytes <= 2**26
+        small = self.ref_mat.nbytes <= _REFS_UPLOAD_BYTES
         self.refs = gpu.tensor(self.ref_mat) if small and self.n_ref else None  # else uploaded per tile
 
     def rows(self, t0: int, t1: int) -> Any:
@@ -562,14 +606,18 @@ class _GpuSims:
         torch = _torch()
         self.torch = torch
         self.x = x
-        free, _ = torch.cuda.mem_get_info()
-        self.xg = torch.from_numpy(np.ascontiguousarray(x)).to("cuda") if x.nbytes <= free / 3 else None
+        self.xg = torch.from_numpy(np.ascontiguousarray(x)).to("cuda") if self.uploads_whole(torch, x) else None
         # Reduced-precision FP32 products (TF32 and the like) could put a pair on the wrong side of
         # the threshold: then similarities are recomputed on the CPU.
         self.verify = fp32_matmul_reduced(torch)
         # Then pairs are kept down to ``cut - margin`` on the GPU (TF32 errs by about 1e-3, bf16 by
         # about 8e-3 on unit vectors), and ``_verify`` applies the exact cut.
         self.margin = 2e-2 if self.verify else 0.0
+
+    @staticmethod
+    def uploads_whole(torch: Any, x: np.ndarray) -> bool:
+        free, _ = torch.cuda.mem_get_info()
+        return bool(x.nbytes <= free / 3)
 
     def tensor(self, a: np.ndarray) -> Any:
         return self.torch.from_numpy(np.ascontiguousarray(a)).to("cuda")

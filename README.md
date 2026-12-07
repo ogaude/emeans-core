@@ -37,8 +37,8 @@ pip install "emeans-core[rocm]"
 # NVIDIA GPU: install a CUDA build of torch; emeans-core then uses the stock faiss e-means GPU code.
 ```
 
-Python 3.11 to 3.14. `[rocm]` adds `emeans-rocm` (`>=0.2.5,<0.3`, the range emeans-core accepts
-as its GPU engine; AMD kernels through Triton) and does not install torch. There is no
+Python 3.11 to 3.14. `[rocm]` adds `emeans-rocm` (`>=0.2.12,<0.3`; AMD kernels through Triton; emeans-core
+accepts an installed 0.2.5 or later, with a less complete GPU memory check) and does not install torch. There is no
 extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a CUDA
 build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
 emeans-rocm are detected the first time a run considers a GPU; `import emeans_core` imports neither, nor
@@ -173,8 +173,8 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 
 `FitOutput.info` and `DedupReport.info` report how a run went: the backend and GPU rung that ran,
 timings, e-means' recipe, versions, and why a run that could use a GPU ran on the CPU
-(`fallback_code`, `fallback_reason`; for the duplicate check, `check_device` and
-`check_fallback_reason`). Every key, and when it is present, is in
+(`fallback_code`, `fallback_reason`; for the duplicate check, `check_device`,
+`check_fallback_code` and `check_fallback_reason`). Every key, and when it is present, is in
 [API.md](https://github.com/ogaude/emeans-core/blob/main/API.md#run-report).
 
 ## API
@@ -321,8 +321,8 @@ candidates. The CHANGELOG lists the details.
 - In `dedup`, `cpu_fallback` covers the clustering run, and whether a GPU must be present for
   the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input). A GPU duplicate check
   that fails once started (out of memory, a driver error) is always redone on the CPU, which
-  gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_reason"]` says
-  why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
+  gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_code"]` (new in
+  0.2.2) and `info["check_fallback_reason"]` say why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
   the check, reported the same way.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
@@ -347,6 +347,10 @@ candidates. The CHANGELOG lists the details.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
+  - From 0.2.2, `dedup` applies the same budget, with any engine, to the duplicate check and to the
+    neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over).
+    Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
+    less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16

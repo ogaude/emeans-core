@@ -38,7 +38,7 @@ On a machine with a ROCm (or CUDA) build of torch:
 
 ```bash
 uv sync --group bench --inexact
-uv pip install "emeans-rocm>=0.2.5,<0.3"         # AMD; skip for NVIDIA (stock faiss e-means)
+uv pip install "emeans-rocm>=0.2.12,<0.3"        # AMD; skip for NVIDIA (stock faiss e-means)
 uv run --no-sync pytest -m gpu -ra                # GPU tests (fits by tolerance, duplicate decisions exact)
 uv run --no-sync python benchmarks/run.py --alias <host-alias> --device cuda \
     --precisions fp32,bf16,fp16 dedup-synth backend
