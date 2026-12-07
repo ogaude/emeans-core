@@ -11,12 +11,13 @@ integrations add the framework layer: documents, embedding models, vector stores
 Use emeans-core directly when you already have embedding matrices, or to build another
 integration.
 
-Status: alpha (0.2.0). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
+Status: alpha (0.2.1). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
 results (only the logger name, some messages and the argument interface differ) and exposed as a
 small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
 gives bit-identical results through it on the CPU. 0.2.0 adds what the integrations asked for
 (GPU selection and fallback control, a run report, a precision query, reusable assigners,
-result-identity options) and leaves results at default settings unchanged.
+result-identity options) and leaves results at default settings unchanged. 0.2.1 extends the
+GPU memory check to the whole run and can refuse a run that does not fit (`gpu_memory_strict`).
 
 ## Install
 
