@@ -181,6 +181,7 @@ class _Settings:
     unused_threshold: float | None = None
     backend: Any = None
     gpu_memory_fraction: float = 1.0
+    gpu_memory_strict: bool = False
     tie_break: str = "probe"
     ids: Sequence[Any] | None = None
     exact: bool = False
@@ -217,6 +218,7 @@ def dedup(
     unused_threshold: float | None = None,
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
+    gpu_memory_strict: bool = False,
     tie_break: Literal["probe", "index"] = "probe",
     ids: Sequence[Any] | None = None,
     exact: bool = False,
@@ -271,6 +273,9 @@ def dedup(
         backend: A ``Backend`` from ``select_backend`` for every clustering run (``None``: chosen
             per run from ``device`` and ``gpu_threshold``).
         gpu_memory_fraction: Share of the free GPU memory a clustering run may need (see ``fit``).
+        gpu_memory_strict: Raise ``GpuMemoryError`` when a clustering run (a re-split included) needs
+            more than that and may not use the CPU, instead of training anyway (see ``fit``). The
+            duplicate check itself is not covered: it falls back to the CPU when it fails.
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -405,6 +410,7 @@ def dedup(
         unused_threshold=unused_threshold,
         backend=backend,
         gpu_memory_fraction=gpu_memory_fraction,
+        gpu_memory_strict=gpu_memory_strict,
         tie_break=tie_break,
         ids=ids,
         exact=exact,
@@ -437,6 +443,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         unused_threshold=s.unused_threshold,
         backend=s.backend,
         gpu_memory_fraction=s.gpu_memory_fraction,
+        gpu_memory_strict=s.gpu_memory_strict,
         _checked=True,  # dedup rejected NaN and infinite rows already
     )
 

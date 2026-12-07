@@ -47,6 +47,12 @@ _NO_REVIVAL_MAX_D = 2
 
 # emeans-rocm releases this package is tested against; others fall back to stock faiss.
 EMEANS_ROCM_SUPPORTED = (0, 2, 5), (0, 3, 0)
+# First emeans-rocm whose memory_estimate counts the copy of a max_points_per_centroid subset.
+_SUBSET_ESTIMATE_SINCE = (0, 2, 12)
+# GPU memory for fitting the bf16-centered cast, next to the uploaded rows: the engine averages the
+# sample in FP64. Measured at 9 bytes per sampled value plus 32 MiB (ROCm); rounded up.
+_CENTER_FIT_BYTES_PER_VALUE = 10
+_CENTER_FIT_FIXED_BYTES = 64 << 20
 
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
@@ -382,6 +388,21 @@ FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gp
 """Values of ``info["fallback_code"]`` when a run that could use a GPU ran on the CPU."""
 
 
+class GpuMemoryError(RuntimeError):
+    """Raised by ``fit`` and ``dedup`` with ``gpu_memory_strict=True``, before the data is uploaded,
+    when the memory estimate of a GPU training run exceeds its budget and the CPU is not allowed."""
+
+    estimate_bytes: int
+    """The engine's estimate of the GPU memory training needs."""
+    limit_bytes: int
+    """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
+
+    def __init__(self, message: str, estimate_bytes: int = 0, limit_bytes: int = 0) -> None:
+        super().__init__(message)  # the defaults keep the error picklable (process pools)
+        self.estimate_bytes = estimate_bytes
+        self.limit_bytes = limit_bytes
+
+
 class _GpuMemoryRefused(Exception):  # noqa: N818 - a signal, not an error the user sees
     """Raised inside ``_fit_gpu`` before the upload when the memory estimate exceeds the budget."""
 
@@ -534,6 +555,7 @@ def fit(
     max_points_per_centroid: int | None = None,
     backend: Any = None,
     gpu_memory_fraction: float = 1.0,
+    gpu_memory_strict: bool = False,
     _init_centroids: np.ndarray | None = None,
     _checked: bool = False,
 ) -> FitOutput:
@@ -559,9 +581,11 @@ def fit(
     every row; ``info["n_train"]`` says how many rows trained). ``gpu_memory_fraction``: when the
     GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
     whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
-    allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway; the estimate
-    is reported in ``info["memory_estimate_bytes"]``. There is no check with
-    ``precision="bf16-centered"`` (the estimate does not cover the centred cast). ``_init_centroids`` (private, for
+    allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway, or raises
+    ``GpuMemoryError`` before the upload with ``gpu_memory_strict=True``; the estimate is reported in
+    ``info["memory_estimate_bytes"]``. Without an estimate (``None`` there) nothing is checked,
+    strict or not: stock faiss, and, before emeans-rocm 0.2.12, ``precision="bf16-centered"`` and
+    ``max_points_per_centroid`` subsets. ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``. ``_checked`` (private):
     the caller (``dedup``) already rejected NaN and infinite values. ``x`` with NaN or infinite
     values raises ``ValueError``.
@@ -644,6 +668,7 @@ def fit(
                 assignment_backend=backend.assignment_backend,
                 engine=backend.engine,
                 memory_budget=(float(gpu_memory_fraction), allow_cpu),
+                memory_strict=bool(gpu_memory_strict),
                 attempt=attempt,
                 **options,
             )
@@ -793,6 +818,7 @@ def _fit_gpu(
     assignment_backend: str | None = None,
     engine: str | None = None,
     memory_budget: tuple[float, bool] = (1.0, False),
+    memory_strict: bool = False,
     attempt: dict[str, Any] | None = None,
 ) -> FitOutput:
     """GPU training, following emeans-haystack: FP32 through ``QuantizedEmeans(quantizer=None)``
@@ -832,12 +858,17 @@ def _fit_gpu(
         em = module.Emeans(d, k, **common)
     x_gpu = init_gpu = None
     try:
-        estimate = (
-            None
-            if centered
-            else _memory_check(
-                module, torch, em, n=n, k=k, precision=precision, budget=memory_budget, mpc=max_points_per_centroid
-            )
+        estimate = _memory_check(
+            module,
+            torch,
+            _unfitted_centered(module, torch, d, k, common) if centered else em,
+            n=n,
+            k=k,
+            precision=precision,
+            budget=memory_budget,
+            mpc=max_points_per_centroid,
+            strict=memory_strict,
+            at_least=_center_fit_bytes(n, d) if centered else 0,
         )
         if attempt is not None:  # what the CPU fallback reports if training then fails
             attempt["memory_estimate"] = estimate
@@ -851,7 +882,7 @@ def _fit_gpu(
         torch.cuda.synchronize()
         transfer_ns = time.perf_counter_ns() - start
         if centered:
-            cast = importlib.import_module(module.__name__ + ".quantizer").CastQuantizer(d, torch.bfloat16, center=True)
+            cast = _centered_cast(module, torch, d)
             cast.train(x_gpu[:CENTER_SAMPLE_ROWS])
             cast.to(x_gpu.device)
             em = module.QuantizedEmeans(d, k, quantizer=cast, **common)
@@ -903,6 +934,38 @@ def _fit_gpu(
             torch.cuda.empty_cache()
 
 
+def _centered_cast(module: Any, torch: Any, d: int) -> Any:
+    """The engine's ``"bf16-centered"`` quantizer, not fitted yet."""
+    return importlib.import_module(module.__name__ + ".quantizer").CastQuantizer(d, torch.bfloat16, center=True)
+
+
+def _center_fit_bytes(n: int, d: int) -> int:
+    """GPU memory needed while the ``"bf16-centered"`` cast is fitted: the FP32 rows and the fit's
+    temporaries. They are freed before training, whose estimate does not count them."""
+    sample = min(n, CENTER_SAMPLE_ROWS) * d
+    return 4 * n * d + _CENTER_FIT_BYTES_PER_VALUE * sample + _CENTER_FIT_FIXED_BYTES
+
+
+def _unfitted_centered(module: Any, torch: Any, d: int, k: int, common: dict[str, Any]) -> Any:
+    """A ``"bf16-centered"`` model for the memory estimate only: the check runs before the upload,
+    the cast is fitted after it, and the estimate needs only the cast's type. ``None`` when the engine
+    has no estimate or cannot build the model."""
+    if getattr(module, "memory_estimate", None) is None:
+        return None
+    try:
+        return module.QuantizedEmeans(d, k, quantizer=_centered_cast(module, torch, d), **common)
+    except Exception as error:  # the check must not break a fit that would have run
+        logger.debug("no model for the GPU memory estimate: %s", error)
+        return None
+
+
+def _estimate_covers_subsets() -> bool:
+    """Whether the installed emeans-rocm's ``memory_estimate`` counts a ``max_points_per_centroid``
+    subset (a source checkout without version metadata is taken as current)."""
+    version = _dist_version("emeans-rocm")
+    return version is None or _version_tuple(version) >= _SUBSET_ESTIMATE_SINCE
+
+
 def _memory_check(
     module: Any,
     torch: Any,
@@ -913,20 +976,27 @@ def _memory_check(
     precision: str,
     budget: tuple[float, bool],
     mpc: int | None,
+    strict: bool = False,
+    at_least: int = 0,
 ) -> int | None:
     """Compare the engine's training-memory estimate with the free GPU memory.
 
+    ``at_least``: bytes a step outside the engine's estimate needs at its own peak (the centre fit);
+    the larger of the two counts.
+
     Returns the estimate, or ``None`` when the engine has no ``memory_estimate`` (stock faiss), when
-    training runs on a subset (the estimate does not cover the subset copy), or when the estimate
-    fails: the check never breaks a fit that would have run. Raises ``_GpuMemoryRefused`` when the
-    estimate exceeds the budget and the CPU is allowed.
+    training runs on a subset that the installed emeans-rocm does not count, or when the estimate
+    fails (a centred cast before emeans-rocm 0.2.12): a missing estimate never breaks a fit. When the
+    estimate exceeds the budget, raises ``_GpuMemoryRefused`` if the CPU is allowed, otherwise
+    ``GpuMemoryError`` if ``strict``.
     """
     estimate_fn = getattr(module, "memory_estimate", None)
-    if estimate_fn is None or n_train(n, k, mpc) < n:
+    if estimate_fn is None or em is None or (n_train(n, k, mpc) < n and not _estimate_covers_subsets()):
         return None
     fraction, allow_cpu = budget
     try:
         estimate = int(estimate_fn(em, n, torch.float16 if precision == "fp16" else torch.float32, "cuda"))
+        estimate = max(estimate, at_least)
         free = int(torch.cuda.mem_get_info()[0])
     except Exception as error:
         logger.debug("GPU memory estimate unavailable: %s", error)
@@ -944,6 +1014,9 @@ def _memory_check(
     )
     if allow_cpu:
         raise _GpuMemoryRefused(f"{detail}; used the CPU", estimate)
+    if strict:
+        msg = f"{detail}; not trained (gpu_memory_strict=True and the CPU fallback is off)"
+        raise GpuMemoryError(msg, estimate, int(limit))
     logger.info("%s; training on the GPU anyway (the CPU fallback is off)", detail)
     return estimate
 

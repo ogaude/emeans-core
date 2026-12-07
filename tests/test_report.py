@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import pickle
+import sys
 import threading
+import types
 from typing import Any
 
 import numpy as np
 import pytest
 
-from emeans_core import _backend, _dedup_core, _select, dedup, fit
+from emeans_core import GpuMemoryError, _backend, _dedup_core, _select, dedup, fit
 from tests.conftest import blobs, near_duplicates
 
 
@@ -238,7 +241,13 @@ class _EstimatingEngine:
 
 
 def _memory_check(
-    estimate: int, free: int, fraction: float, allow_cpu: bool, mpc: int | None = None, cached: int = 0
+    estimate: int,
+    free: int,
+    fraction: float,
+    allow_cpu: bool,
+    mpc: int | None = None,
+    cached: int = 0,
+    strict: bool = False,
 ) -> int | None:
     torch = type("torch", (), {"float16": "f16", "float32": "f32"})()
     torch.cuda = type(
@@ -252,7 +261,7 @@ def _memory_check(
     )()
     engine = _EstimatingEngine(estimate)
     return _backend._memory_check(
-        engine, torch, object(), n=1000, k=10, precision="fp32", budget=(fraction, allow_cpu), mpc=mpc
+        engine, torch, object(), n=1000, k=10, precision="fp32", budget=(fraction, allow_cpu), mpc=mpc, strict=strict
     )
 
 
@@ -279,8 +288,167 @@ def test_memory_check_counts_memory_torch_holds_unused() -> None:
         _memory_check(estimate=600, free=500, fraction=1.0, allow_cpu=True, cached=0)
 
 
-def test_memory_check_is_skipped_without_an_estimate_or_on_a_subset() -> None:
-    assert _memory_check(estimate=10**12, free=1000, fraction=1.0, allow_cpu=True, mpc=50) is None  # subset
+def test_strict_memory_check_raises_only_over_budget_without_the_cpu() -> None:
+    with pytest.raises(GpuMemoryError, match="gpu_memory_strict") as raised:
+        _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=False, strict=True)
+    assert isinstance(raised.value, RuntimeError)
+    assert (raised.value.estimate_bytes, raised.value.limit_bytes) == (600, 500)
+    copy = pickle.loads(pickle.dumps(raised.value))  # crosses a process pool intact
+    assert (str(copy), copy.estimate_bytes, copy.limit_bytes) == (str(raised.value), 600, 500)
+    assert _memory_check(estimate=500, free=1000, fraction=0.5, allow_cpu=False, strict=True) == 500
+    with pytest.raises(_backend._GpuMemoryRefused):  # the CPU is allowed: it runs there, strict or not
+        _memory_check(estimate=600, free=1000, fraction=0.5, allow_cpu=True, strict=True)
+
+
+@pytest.mark.parametrize(("version", "covered"), [("0.2.11", False), ("0.2.12", True), (None, True)])
+def test_memory_check_covers_subsets_from_emeans_rocm_0_2_12(
+    monkeypatch: pytest.MonkeyPatch, version: str | None, covered: bool
+) -> None:
+    monkeypatch.setattr(_backend, "_dist_version", lambda name: version)
+    got = _memory_check(estimate=400, free=1000, fraction=1.0, allow_cpu=True, mpc=50)
+    assert got == (400 if covered else None)
+    assert _memory_check(estimate=400, free=1000, fraction=1.0, allow_cpu=True, mpc=100) == 400  # every row trains
+
+
+MIB = 1 << 20
+
+
+class _Uploaded(Exception):
+    """Raised by the fake torch when the data would be uploaded."""
+
+
+def _fit_gpu_until_upload(monkeypatch: pytest.MonkeyPatch, estimate: Any, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+    """Run ``_fit_gpu`` in bf16-centered on fakes up to the upload; returns the model the estimate saw
+    and what was recorded for the run report."""
+    seen: list[Any] = []
+
+    class Cast:
+        def __init__(self, d: int, dtype: object, *, center: bool) -> None:
+            self.d, self.dtype, self.center, self.fitted = d, dtype, center, False
+
+        def train(self, sample: object) -> None:
+            self.fitted = True
+
+    class Model:
+        def __init__(self, d: int, k: int, *, quantizer: Any, **options: Any) -> None:
+            self.quantizer, self.options = quantizer, options
+
+    def memory_estimate(em: Any, n: int, dtype: object, device: str) -> int:
+        seen.append(em)
+        assert (n, dtype, device) == (40, "f32", "cuda")
+        if isinstance(estimate, Exception):
+            raise estimate
+        return int(estimate)
+
+    def upload(array: object) -> None:
+        raise _Uploaded
+
+    engine = types.ModuleType("fake_engine")
+    engine.QuantizedEmeans, engine.memory_estimate = Model, memory_estimate  # type: ignore[attr-defined]
+    quantizer = types.ModuleType("fake_engine.quantizer")
+    quantizer.CastQuantizer = Cast  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fake_engine", engine)
+    monkeypatch.setitem(sys.modules, "fake_engine.quantizer", quantizer)
+    cuda = types.SimpleNamespace(
+        mem_get_info=lambda: (1000 * MIB, 2000 * MIB),
+        memory_reserved=lambda: 0,
+        memory_allocated=lambda: 0,
+        empty_cache=lambda: None,
+    )
+    torch = types.SimpleNamespace(float16="f16", float32="f32", bfloat16="bf16", cuda=cuda, from_numpy=upload)
+    monkeypatch.setattr(_backend, "_torch", lambda: torch)
+    monkeypatch.setattr(_backend, "gpu_engine", lambda engine_name=None: engine)
+    attempt: dict[str, Any] = {}
+    with pytest.raises(kwargs.pop("raises", _Uploaded)):
+        _backend._fit_gpu(
+            blobs(4, 10),
+            4,
+            spherical=False,
+            seed=0,
+            precision="bf16-centered",
+            nepochs=5.0,
+            deterministic=False,
+            unused_threshold=0.1,
+            attempt=attempt,
+            **kwargs,
+        )
+    return (seen[0] if seen else None), attempt
+
+
+def test_centered_runs_are_checked_before_the_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    em, attempt = _fit_gpu_until_upload(monkeypatch, 400 * MIB)
+    assert attempt["memory_estimate"] == 400 * MIB
+    assert em.quantizer.center and em.quantizer.dtype == "bf16"
+    assert not em.quantizer.fitted  # the rows it is fitted on are not on the GPU yet
+    assert em.options["unused_threshold"] == 0.1  # the settings training will use
+    _fit_gpu_until_upload(monkeypatch, 4000 * MIB, memory_budget=(1.0, True), raises=_backend._GpuMemoryRefused)
+    _fit_gpu_until_upload(monkeypatch, 4000 * MIB, memory_strict=True, raises=GpuMemoryError)
+    _, over = _fit_gpu_until_upload(monkeypatch, 4000 * MIB)  # not strict: trains anyway
+    assert over["memory_estimate"] == 4000 * MIB
+
+
+def test_centered_estimate_counts_the_centre_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Fitting the centre can need more than training, which is all the engine's estimate counts.
+    n, d = blobs(4, 10).shape
+    need = _backend._center_fit_bytes(n, d)
+    assert _fit_gpu_until_upload(monkeypatch, 1)[1]["memory_estimate"] == need
+    monkeypatch.setattr(_backend, "_CENTER_FIT_FIXED_BYTES", 1001 * MIB)
+    _fit_gpu_until_upload(monkeypatch, 1, memory_strict=True, raises=GpuMemoryError)
+    # Only the sample is averaged, whatever the number of rows; the rows themselves are all uploaded.
+    rows = _backend.CENTER_SAMPLE_ROWS
+    assert _backend._center_fit_bytes(5 * rows, 8) - _backend._center_fit_bytes(rows, 8) == 4 * rows * 4 * 8
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mpc", [None, 64])
+def test_real_centered_estimate_covers_the_peak(monkeypatch: pytest.MonkeyPatch, mpc: int | None) -> None:
+    version = _backend._dist_version("emeans-rocm")
+    if not _backend.emeans_rocm_usable() or (version and _backend._version_tuple(version) < (0, 2, 12)):
+        pytest.skip("needs emeans-rocm 0.2.12 or later")
+    import torch
+
+    peaks: list[int] = []
+    assign = _backend.gpu_assign_scored
+
+    def after_training(*args: Any, **kwargs: Any) -> Any:
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+        return assign(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "gpu_assign_scored", after_training)
+    x = np.random.default_rng(0).standard_normal((120_000, 256), dtype=np.float32)
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = fit(x, 346, spherical=False, device="gpu", precision="bf16-centered", max_points_per_centroid=mpc)
+    assert out.precision == "bf16-centered"
+    assert out.info["memory_estimate_bytes"] >= peaks[-1]
+
+
+def test_centered_runs_train_unchecked_when_the_engine_refuses_the_cast(monkeypatch: pytest.MonkeyPatch) -> None:
+    refusal = ValueError("memory_estimate covers models without a quantizer")  # emeans-rocm before 0.2.12
+    _, attempt = _fit_gpu_until_upload(monkeypatch, refusal, memory_strict=True)
+    assert attempt["memory_estimate"] is None
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_strict_refusal_reaches_the_caller_of_fit_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    strict: list[object] = []
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        strict.append(kwargs["memory_strict"])
+        raise GpuMemoryError("over budget", 9, 5)
+
+    monkeypatch.setattr(_backend, "_fit_gpu", refuse)
+    with pytest.raises(GpuMemoryError) as raised:
+        fit(blobs(2, 3), 2, spherical=True, device="gpu", gpu_memory_strict=True)
+    assert (raised.value.estimate_bytes, raised.value.limit_bytes) == (9, 5)
+    with pytest.raises(GpuMemoryError):
+        dedup(blobs(2, 30), num_clusters=2, device="gpu", gpu_memory_strict=True)
+    with pytest.raises(GpuMemoryError):
+        fit(blobs(2, 3), 2, spherical=True, device="gpu")
+    assert strict == [True, True, False]  # off by default
+
+
+def test_memory_check_is_skipped_without_an_estimate() -> None:
     torch = type("torch", (), {"float32": "f32"})()
     assert (
         _backend._memory_check(object(), torch, object(), n=10, k=2, precision="fp32", budget=(1.0, True), mpc=None)
@@ -327,6 +495,15 @@ def test_real_memory_estimate_is_reported() -> None:
     )
     if _backend.emeans_rocm_usable():
         assert tiny.backend == "cpu" and tiny.info["fallback_code"] == "gpu_memory"
+        with pytest.raises(GpuMemoryError):
+            fit(
+                blobs(8, 100, dim=32, spread=0.2),
+                8,
+                spherical=True,
+                device="gpu",
+                gpu_memory_fraction=1e-9,
+                gpu_memory_strict=True,
+            )
 
 
 def _check_scores(out: object, x: np.ndarray, spherical: bool, atol: float) -> None:

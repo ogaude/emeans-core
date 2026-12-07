@@ -15,8 +15,8 @@ Contents:
 - [Device names](#device-names): `"cpu"`, `"auto"`, `"gpu"`, `"rocm"`, `"cuda"`
 - [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
   `ReferenceVectors`, `match_external`, `ExternalMatches`
-- [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `nearest_centroids`,
-  `make_assigner`, `Assigner`
+- [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `GpuMemoryError`,
+  `nearest_centroids`, `make_assigner`, `Assigner`
 - [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
   `EnvInfo`, `clear_probe_cache`, `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`
 - [Vectors and blocks](#vectors-and-blocks): `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`,
@@ -29,7 +29,7 @@ a 2-D numpy array. Duplicate similarities are FP32 cosine similarities of L2-nor
 (`BlockSimilarities` computes raw inner products of what it is given). Errors are `ValueError` for
 bad arguments (Python's own `TypeError` or `AttributeError` for inputs of the wrong type, such as
 scalar entries in `as_matrix` or a list given to `fit`) and `RuntimeError` for a GPU that was
-required but is not usable.
+required but is not usable, or (its subclass `GpuMemoryError`, opt-in) has too little free memory.
 
 ## Device names
 
@@ -53,7 +53,7 @@ real hardware here (see the README).
 ### `dedup`
 
 ```python
-dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)
+dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)
 ```
 
 Near-duplicate rows of an `(n, d)` embedding matrix. Returns a [`DedupReport`](#dedupreport).
@@ -90,6 +90,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run may need, in `(0, 1]` (see `fit`) |
+| `gpu_memory_strict` | `False` | `True`: a clustering run (a re-split included) that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of training anyway (see `fit`). The duplicate check itself is not covered |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -127,7 +128,8 @@ different lengths (checked when `types` is given); `types` without reference typ
 a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe, and
 `cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
-that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`.
+that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
+`GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate is over budget.
 
 An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
 types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
@@ -210,7 +212,7 @@ scores and ids, and does not compare them with the batch.
 ### `fit`
 
 ```python
-fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0)
+fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False)
 ```
 
 e-means on prepared data (float32; unit rows when `spherical`), labelling every row. Returns a
@@ -233,14 +235,15 @@ training used.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway. No check with stock faiss (no estimate), on a `max_points_per_centroid` subset, or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing more than this share of the free GPU memory (memory torch's allocator holds unused counts as free) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here (50% with its graph replay: `0.66`). No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
+| `gpu_memory_strict` | `False` | `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, or a
 `max_points_per_centroid` that is not a positive integer, or NaN or infinite values in `x`
 (naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
-when no GPU rung passes its probe, when `cpu_fallback` is not `True`. A GPU run that fails when the CPU is not
-allowed raises its own error.
+when no GPU rung passes its probe, when `cpu_fallback` is not `True`. `GpuMemoryError` with
+`gpu_memory_strict=True` (above). A GPU run that fails when the CPU is not allowed raises its own error.
 
 ### `FitOutput`
 
@@ -276,9 +279,16 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
-| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs (emeans-rocm only; `None` with stock faiss, on a `max_points_per_centroid` subset, with `precision="bf16-centered"`, or when no GPU was tried) |
+| `memory_estimate_bytes` | The engine's estimate of the GPU memory training needs, or with `precision="bf16-centered"` what fitting the centre needs when that is more (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
+
+### `GpuMemoryError`
+
+A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_strict=True`, before the data is
+uploaded, when a GPU training run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
+memory and the CPU is not allowed. `estimate_bytes` is the estimate and `limit_bytes` the budget it
+exceeded.
 
 ### `nearest_centroids`
 

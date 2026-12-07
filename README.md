@@ -320,10 +320,16 @@ candidates. The CHANGELOG lists the details.
 - Before a GPU run uploads the data, emeans-rocm's `memory_estimate` gives an upper bound of the
   memory training needs. If it exceeds `gpu_memory_fraction` (default 1.0) of the free GPU memory
   (memory torch's allocator holds for the process but does not use counts as free), the run goes to the CPU when `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a
-  warning), and otherwise trains on the GPU anyway (logged at info level). The estimate is
-  reported in `info["memory_estimate_bytes"]`. There is no check with stock faiss (no estimate),
-  nor when training on a `max_points_per_centroid` subset (the estimate does not cover its copy);
-  a failing estimate never stops a run.
+  warning), and otherwise trains on the GPU anyway (logged at info level). With
+  `gpu_memory_strict=True` it raises `GpuMemoryError` instead of training anyway, before the
+  upload, with the estimate and the budget (`estimate_bytes`, `limit_bytes`). The estimate is
+  reported in `info["memory_estimate_bytes"]`. It bounds the memory training allocates, and torch
+  reserves more than that: emeans-rocm advises leaving 25% above it, which is
+  `gpu_memory_fraction=0.8` (50% with its opt-in graph replay: `0.66`). Use emeans-rocm 0.2.12 or
+  later for this check: its estimate counts memory that earlier versions missed, and covers
+  `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked with
+  earlier versions. There is no check with stock faiss (no estimate). A missing or failing estimate
+  never stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
@@ -336,7 +342,8 @@ candidates. The CHANGELOG lists the details.
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
   a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
   needs emeans-rocm: stock faiss centres Euclidean data only, and the run then trains in fp32 with
-  a warning. The GPU memory check is skipped for it (the estimate does not cover quantizers).
+  a warning. The GPU memory check covers it with emeans-rocm 0.2.12 or later, and counts
+  fitting the mean, which can need more memory than training.
 - `Backend.supported_precisions()` says which precisions a backend can train in, so an
   integration can choose one itself (for example bf16 when it is listed, fp32 otherwise). The CPU
   and the `native` rungs answer `("fp32",)`. With emeans-rocm the answer comes from its

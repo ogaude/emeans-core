@@ -9,7 +9,14 @@ may change in any release.
 from typing import Any
 
 from emeans_core._assign import Assigner, make_assigner
-from emeans_core._backend import DEFAULT_GPU_THRESHOLD, FitOutput, fit, reset_backend_cache, warn_once
+from emeans_core._backend import (
+    DEFAULT_GPU_THRESHOLD,
+    FitOutput,
+    GpuMemoryError,
+    fit,
+    reset_backend_cache,
+    warn_once,
+)
 from emeans_core._blocks import BlockSimilarities
 from emeans_core._dedup import (
     DedupReport,
@@ -37,6 +44,7 @@ __all__ = [
     "EnvInfo",
     "ExternalMatches",
     "FitOutput",
+    "GpuMemoryError",
     "GpuRung",
     "ReferenceVectors",
     "__version__",

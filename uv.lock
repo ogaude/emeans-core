@@ -155,16 +155,16 @@ test = [
 
 [[package]]
 name = "emeans-rocm"
-version = "0.2.11"
+version = "0.2.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "faiss-cpu" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/97/b9/97e7c30c98efba04769c29961eccf102031e89c8885f79f81d4681fd0ff5/emeans_rocm-0.2.11.tar.gz", hash = "sha256:42cbbc4e75adb65213d434f4e9c08d1e25d4bc0de501ede8e40153a8a6451408", size = 233500, upload-time = "2026-12-01T11:06:50.549Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/23/ac/3a2d11c0a02be4ba7f30685d97a018023d0130661352dfd1a5477e303133/emeans_rocm-0.2.13.tar.gz", hash = "sha256:27907470e75580d2f161b5f26d8442c90b302b39314d67c4b892675156568385", size = 276073, upload-time = "2026-12-07T14:02:22.988Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/70/7c3be1bca7e3c02a1c1009006d7d893ab5e33e12f15ca29ef3cdea9a5cae/emeans_rocm-0.2.11-py3-none-any.whl", hash = "sha256:8242e9fca50aff3f00e950869d2340ce360a4be1c60e8649effb86e21d8490fc", size = 235243, upload-time = "2026-12-01T11:06:48.897Z" },
+    { url = "https://files.pythonhosted.org/packages/37/fb/9ecbfa7597cdc6dea82f85e007e47937f44efd5bdd18776782923354cac3/emeans_rocm-0.2.13-py3-none-any.whl", hash = "sha256:a8cc0eaee4f626d02a40fa0502e832b3049b991398b328be4a280e360cddf9e8", size = 287097, upload-time = "2026-12-07T14:02:21.487Z" },
 ]
 
 [[package]]

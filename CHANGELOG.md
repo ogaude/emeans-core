@@ -7,6 +7,23 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `gpu_memory_strict` (`fit` and `dedup`, default `False`): when a GPU training run's memory
+  estimate exceeds `gpu_memory_fraction` of the free GPU memory and the CPU is not allowed, raise
+  the new `GpuMemoryError` (a `RuntimeError` with `estimate_bytes` and `limit_bytes`) before the
+  data is uploaded, instead of training anyway. Runs without an estimate still train.
+- The GPU memory check covers `precision="bf16-centered"` and `max_points_per_centroid` subsets
+  with emeans-rocm 0.2.12 or later, so such a run can now go to the CPU
+  (`fallback_code="gpu_memory"`) when `cpu_fallback` allows it. Earlier emeans-rocm versions still
+  skip the check for them. For `bf16-centered` the estimate also counts fitting the centre, which
+  emeans-rocm's estimate leaves out and which can need more memory than training.
+
+### Documentation
+
+- The memory estimate bounds allocated memory, not what torch reserves: README and API.md give the
+  `gpu_memory_fraction` that leaves the headroom emeans-rocm advises (0.8). The default stays 1.0.
+
 ## [0.2.0] - 2026-12-06
 
 Additions requested by the integrations (emeans-haystack, emeans-dify, emeans-lightrag). Results at
