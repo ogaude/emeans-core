@@ -600,34 +600,45 @@ def _validate_gpu_device(s: _Settings) -> None:
 
 
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
+    if s.backend is not None:
+        info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
+    else:
+        choose_check_device(s.device, s.cpu_fallback, s.gpu_threshold, work, info)
+
+
+def choose_check_device(
+    device: str, cpu_fallback: bool | None, gpu_threshold: float, work: float, info: dict[str, Any]
+) -> None:
     """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
     device (exact or given blocking). A GPU ``device`` without a usable GPU of that kind raises, as in ``fit``,
     unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why)."""
-    if s.backend is not None:
-        info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
-    elif s.device in _backend.GPU_DEVICES:
-        problem = _backend.gpu_problem(s.device)
+    if device in _backend.GPU_DEVICES:
+        problem = _backend.gpu_problem(device)
         if problem is None:
             info["check_device"] = "gpu"
             return
         msg = problem
-        if not s.cpu_fallback:  # None means False with a GPU device, as in fit
+        if not cpu_fallback:  # None means False with a GPU device, as in fit
             raise RuntimeError(msg)
         _backend.warn_once("dedup-no-gpu", "%s; the duplicate check runs on the CPU", msg)
         info["check_device"] = "cpu"
         info["check_fallback_code"] = "no_gpu"
         info["check_fallback_reason"] = msg.split(" was requested but ", 1)[-1]
-    elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
+    elif device == "auto" and work >= gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:
         info["check_device"] = "cpu"
 
 
 def _memory_budget(s: _Settings) -> _backend.MemoryBudget:
+    return check_budget(s.device, s.cpu_fallback, s.gpu_memory_fraction, s.gpu_memory_strict)
+
+
+def check_budget(device: str, cpu_fallback: bool | None, fraction: float, strict: bool) -> _backend.MemoryBudget:
     """The budget of the duplicate check and its lookup: ``fit``'s rule (the CPU is allowed by
     ``cpu_fallback``, or with ``None`` by ``device="auto"``)."""
-    allow_cpu = s.device == "auto" if s.cpu_fallback is None else bool(s.cpu_fallback)
-    return _backend.MemoryBudget(float(s.gpu_memory_fraction), allow_cpu, bool(s.gpu_memory_strict))
+    allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
+    return _backend.MemoryBudget(float(fraction), allow_cpu, bool(strict))
 
 
 def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
@@ -657,25 +668,40 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
+    return find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+
+
+def find_probes(
+    unit: np.ndarray,
+    labels: np.ndarray,
+    centroids: np.ndarray,
+    neighbor_clusters: int,
+    gpu: bool,
+    budget: _backend.MemoryBudget,
+    info: dict[str, Any],
+    precision: Literal["fp32", "fp16"] = "fp32",
+) -> np.ndarray:
+    """The clusters each row is compared in: its own (column 0), then the nearest others. ``precision``
+    is that of a GPU lookup; the CPU's is FP32."""
     k = len(centroids)
-    m = min(s.neighbor_clusters, k - 1)
+    m = min(neighbor_clusters, k - 1)
     if m <= 0:
         return labels[:, None]
     near = None
     refused = None
-    if backend == "gpu":
+    if gpu:
         n, d = unit.shape
         refused = _backend.check_memory_refusal(
             "the neighbour-cluster lookup",
             lambda torch: _backend.lookup_bytes(torch, n, d, k, m + 1),
-            _memory_budget(s),
+            budget,
         )
         if refused is not None:
             info["check_device"] = "cpu"
             info["check_fallback_code"], info["check_fallback_reason"] = "gpu_memory", refused
-    if backend == "gpu" and refused is None:
+    if gpu and refused is None:
         try:
-            near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu")
+            near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu", precision=precision)
         except Exception as error:  # as for the check itself: the CPU takes over, from here on
             _backend.warn_once("gpu-probes", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"

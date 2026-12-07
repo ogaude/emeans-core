@@ -7,6 +7,14 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `connected_pairs(x, threshold)` groups the rows connected by similar pairs and returns `PairGroups`:
+  each row's group, highest and lowest similarity and closest row, the number of distinct pairs and
+  comparisons, and the pairs of groups up to a given size. It takes a given `blocking` (or compares every
+  pair) and `types`, and runs on the CPU or the GPU. 200,000 x 768 rows in 20,000 given clusters took
+  1.7 s on an RX 9060 XT and 25 s on the CPU (not recorded in BENCHMARKS.md). `dedup` results are unchanged.
+
 ## [0.2.3] - 2026-12-07
 
 ### Added

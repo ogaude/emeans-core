@@ -1,0 +1,249 @@
+"""connected_pairs: groups, similarities and pairs against a loop over every pair."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pytest
+
+from emeans_core import GpuMemoryError, PairGroups, _backend, _blocks, _pairs, connected_pairs, dedup, fit
+from tests.conftest import blobs, near_duplicates
+
+
+def _signs(n: int, rng: np.random.Generator, d: int = 16) -> np.ndarray:
+    """Unit rows of +-1/sqrt(d) entries (d a power of 4): similarities exact in FP32."""
+    return ((rng.integers(0, 2, size=(n, d)) - 0.5) * (2 / np.sqrt(d))).astype(np.float32)
+
+
+def _clusters(x: np.ndarray, labels: np.ndarray, centroids: np.ndarray, m: int) -> list[set[int]]:
+    """The clusters each row is compared in: its own and its m nearest others."""
+    unit = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)
+    out = []
+    for row, own in zip(x, labels.tolist(), strict=True):
+        near = [c for c in np.argsort(-(unit @ row)).tolist() if c != own]
+        out.append({own, *near[:m]})
+    return out
+
+
+def _brute(
+    x: np.ndarray, threshold: float, clusters: list[set[int]], labels: np.ndarray, types: list[Any] | None, limit: Any
+) -> dict[str, Any]:
+    n = len(x)
+    group = list(range(n))
+    found: list[tuple[int, int, float]] = []
+    compared = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            if types is not None and types[i] != types[j]:
+                continue
+            if not (x[i].any() and x[j].any()):
+                continue
+            if labels[i] not in clusters[j] and labels[j] not in clusters[i]:
+                continue
+            compared += 1
+            s = float(x[i] @ x[j])
+            if s >= threshold:
+                found.append((i, j, s))
+                a, b = sorted((group[i], group[j]))
+                group = [a if g == b else g for g in group]
+    highest, lowest, partner = [float("nan")] * n, [float("nan")] * n, [-1] * n
+    for r in range(n):
+        mine = [(-s, j if i == r else i) for i, j, s in found if r in (i, j)]
+        if mine:
+            top, partner[r] = min(mine)
+            highest[r], lowest[r] = -top, -max(mine)[0]
+    listed = [p for p in found if limit is None or group.count(group[p[0]]) <= limit]
+    return {
+        "group": group,
+        "highest": highest,
+        "lowest": lowest,
+        "partner": partner,
+        "pair_count": len(found),
+        "comparisons": compared,
+        "pairs": listed,
+    }
+
+
+def _check(got: PairGroups, want: dict[str, Any]) -> None:
+    for name in ("group", "partner", "highest", "lowest"):
+        np.testing.assert_array_equal(getattr(got, name), np.asarray(want[name]), err_msg=name)
+    assert (got.pair_count, got.comparisons) == (want["pair_count"], want["comparisons"])
+    assert list(zip(*(a.tolist() for a in got.pairs), strict=True)) == want["pairs"]
+
+
+def _case(seed: int, monkeypatch: pytest.MonkeyPatch) -> tuple[np.ndarray, float, dict[str, Any], dict[str, Any]]:
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(2, 160))
+    x = _signs(n, rng)
+    x[rng.random(n) < 0.1] = 0
+    monkeypatch.setattr(_pairs, "_MAX_ELEMENTS", int(rng.integers(40, 4000)))  # many batches and chunks
+    monkeypatch.setattr(_pairs, "_HELD_PAIRS", int(rng.integers(1, 50)))  # dropped as it runs
+    threshold = float(rng.choice([0.25, 0.5, 0.75]))
+    limit = [None, 0, 2, 3, 8][seed % 5]
+    kwargs: dict[str, Any] = {"zero_rows": "keep", "list_pairs_up_to": limit}
+    types = rng.integers(0, 3, n).tolist() if seed % 2 else None
+    if seed % 3:
+        k, m = int(rng.integers(1, 9)), int(rng.integers(0, 4))
+        labels, centroids = rng.integers(0, k, n), rng.standard_normal((k, 16)).astype(np.float32)
+        # Zero rows are near every centroid, but are compared with nothing.
+        clusters = _clusters(x, labels, centroids, m)
+        kwargs.update(blocking=(labels, centroids), neighbor_clusters=m)
+    else:
+        labels, clusters = np.zeros(n, dtype=np.int64), [{0}] * n
+    return x, threshold, {**kwargs, "types": types}, _brute(x, threshold, clusters, labels, types, limit)
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_matches_a_loop_over_every_pair(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    x, threshold, kwargs, want = _case(seed, monkeypatch)
+    _check(connected_pairs(x * 3, threshold, device="cpu", **kwargs), want)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("seed", range(20))
+def test_the_gpu_matches_a_loop_over_every_pair(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    x, threshold, kwargs, want = _case(seed, monkeypatch)
+    got = connected_pairs(x, threshold, device="gpu", **kwargs)
+    assert got.info["check_device"] == "gpu"
+    assert "check_fallback_reason" not in got.info
+    _check(got, want)
+
+
+def test_groups_are_those_of_dedup_components() -> None:
+    x, _ = near_duplicates(1500, 0.3, 32, 0.2, seed=3)
+    out = fit(x, 30, spherical=True, device="cpu")
+    got = connected_pairs(x, 0.92, blocking=(out.labels, out.centroids), device="cpu")
+    report = dedup(x, threshold=0.92, blocking=(out.labels, out.centroids), grouping="components", device="cpu")
+    assert got.pair_count > 100
+    assert np.flatnonzero(got.group == np.arange(len(x))).tolist() == report.kept
+    for drop in report.drops:
+        assert got.group[drop.index] == drop.kept_index
+        assert got.highest[drop.index] == pytest.approx(drop.score, abs=1e-6)
+
+
+def test_the_threshold_has_no_tolerance() -> None:
+    x = np.zeros((2, 16), dtype=np.float32) + 0.25
+    x[1, :2] = -0.25  # similarity exactly 0.75
+    assert connected_pairs(x, 0.75).pair_count == 1
+    assert connected_pairs(x, 0.75 + 5e-7).pair_count == 0
+    assert len(dedup(x, threshold=0.75 + 5e-7).drops) == 1
+
+
+def test_a_pile_lists_no_pairs_beyond_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    n = 3000
+    x = np.concatenate([np.tile(_signs(1, np.random.default_rng(0)), (n, 1)), np.eye(16, dtype=np.float32)[[3, 3]]])
+    monkeypatch.setattr(_pairs, "_MAX_ELEMENTS", 1 << 18)
+    monkeypatch.setattr(_pairs, "_HELD_PAIRS", 1 << 16)
+    held = []
+    prune = _pairs._PairStats._prune
+
+    def watched(self: _pairs._PairStats) -> None:
+        held.append(self.held)
+        prune(self)
+
+    monkeypatch.setattr(_pairs._PairStats, "_prune", watched)
+    got = connected_pairs(x, 0.9, list_pairs_up_to=5, device="cpu")
+    assert got.pair_count == n * (n - 1) // 2 + 1
+    assert [a.tolist() for a in got.pairs] == [[n], [n + 1], [1.0]]
+    assert max(held) <= (1 << 16) + (1 << 18)  # of the 4.5 million pairs
+
+
+def test_zero_rows() -> None:
+    x = np.zeros((3, 4), dtype=np.float32)
+    x[0] = 1
+    with pytest.raises(ValueError, match=r"all-zero .*'b', 'c'"):
+        connected_pairs(x, 0.5, ids=list("abc"))
+    got = connected_pairs(x, -1.0, zero_rows="keep")  # any similarity would do, but they have none
+    assert (got.group.tolist(), got.pair_count, got.comparisons) == ([0, 1, 2], 0, 0)
+    everything = connected_pairs(np.zeros((2, 4)), 0.5, zero_rows="keep", blocking=([0, 1], np.eye(4)[:2]))
+    assert everything.partner.tolist() == [-1, -1]
+
+
+def test_no_rows() -> None:
+    got = connected_pairs(np.zeros((0, 8)), 0.9, list_pairs_up_to=None)
+    assert (len(got.group), got.pair_count, got.comparisons, [len(a) for a in got.pairs]) == (0, 0, 0, [0, 0, 0])
+    assert got.info == {"check_device": "cpu", "neighbor_clusters": 0}
+
+
+def test_info() -> None:
+    x = blobs(3, 10, dim=8)
+    assert connected_pairs(x, 0.9, device="cpu").info == {"check_device": "cpu", "exact": True, "neighbor_clusters": 0}
+    info = connected_pairs(
+        x, 0.9, device="cpu", blocking=(np.repeat([0, 1, 2], 10), x[::10]), types=["a", "b"] * 15
+    ).info
+    assert info == {"check_device": "cpu", "blocking": "given", "neighbor_clusters": 2, "types": 2}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"threshold": 1.5}, "threshold must be in"),
+        ({"neighbor_clusters": -1}, "neighbor_clusters must be >= 0"),
+        ({"neighbor_precision": "bf16"}, "neighbor_precision must be"),
+        ({"list_pairs_up_to": -1}, "list_pairs_up_to must be >= 0 or None"),
+        ({"zero_rows": "drop"}, "zero_rows must be one of"),
+        ({"gpu_memory_fraction": 0}, "gpu_memory_fraction must be in"),
+        ({"device": "tpu"}, "device must be one of"),
+        ({"ids": ["a"]}, "ids has 1 entries for 20 rows"),
+        ({"types": ["a"]}, "types has 1 entries for 20 rows"),
+        ({"blocking": ([0], [[1.0]])}, "blocking centroids must be"),
+        ({"x": np.ones(8)}, "vectors must be a 2-D matrix"),
+        ({"x": np.full((1, 8), np.nan), "ids": ["bad"]}, "NaN or infinite values at .*'bad'"),
+    ],
+)
+def test_bad_arguments(kwargs: dict[str, Any], message: str) -> None:
+    given = {"x": blobs(2, 10, dim=8), "threshold": 0.9, **kwargs}
+    with pytest.raises(ValueError, match=message):
+        connected_pairs(**given)
+
+
+def test_a_failed_gpu_scan_starts_again_on_the_cpu(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(4, 30)
+    want = connected_pairs(x, 0.9, device="cpu", list_pairs_up_to=None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_pairs, "_MAX_ELEMENTS", 400)
+
+    class Breaks(_blocks.BlockSimilarities):
+        def __init__(self, x: np.ndarray, threshold: float, *, device: str = "cpu") -> None:
+            super().__init__(x, threshold)
+            self.left = 3 if device == "gpu" else 1 << 30
+
+        def pairs(self, rows: np.ndarray, cols: np.ndarray) -> Any:
+            self.left -= 1
+            if self.left < 0:  # after some pairs were counted
+                raise RuntimeError("HIP out of memory")
+            return super().pairs(rows, cols)
+
+    monkeypatch.setattr(_blocks, "BlockSimilarities", Breaks)
+    got = connected_pairs(x, 0.9, device="gpu", list_pairs_up_to=None)
+    assert got.info["check_device"] == "cpu"
+    assert got.info["check_fallback_code"] == "gpu_memory"
+    assert (got.pair_count, got.group.tolist()) == (want.pair_count, want.group.tolist())
+    for a, b in zip(got.pairs[:2], want.pairs[:2], strict=True):
+        assert np.array_equal(a, b)
+
+
+def test_no_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
+    x = blobs(2, 10)
+    with pytest.raises(RuntimeError, match="was requested but"):
+        connected_pairs(x, 0.9, device="gpu")
+    info = connected_pairs(x, 0.9, device="gpu", cpu_fallback=True).info
+    assert (info["check_device"], info["check_fallback_code"]) == ("cpu", "no_gpu")
+
+
+@pytest.mark.gpu
+def test_gpu_memory_budget_and_fp16_lookup() -> None:
+    x, _ = near_duplicates(4000, 0.3, 64, 0.2, seed=1)
+    out = fit(x, 60, spherical=True, device="cpu")
+    blocking = (out.labels, out.centroids)
+    want = connected_pairs(x, 0.92, blocking=blocking, device="cpu")
+    got = connected_pairs(x, 0.92, blocking=blocking, device="gpu", neighbor_precision="fp16")
+    assert got.info["check_device"] == "gpu"
+    assert got.pair_count == pytest.approx(want.pair_count, rel=0.01)  # near-ties between clusters may swap
+    with pytest.raises(GpuMemoryError):
+        connected_pairs(x, 0.92, device="gpu", gpu_memory_fraction=1e-6, gpu_memory_strict=True)
+    over = connected_pairs(x, 0.92, device="gpu", gpu_memory_fraction=1e-6, cpu_fallback=True)
+    assert (over.info["check_device"], over.info["check_fallback_code"]) == ("cpu", "gpu_memory")

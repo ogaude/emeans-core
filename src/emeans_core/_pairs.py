@@ -1,0 +1,304 @@
+"""Groups of rows connected by similar pairs, with what a merge plan shows about them."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+
+from emeans_core import _backend
+from emeans_core._blocks import Parts, _cluster_blocks, _Forest, scan_pairs
+from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes
+from emeans_core._vectors import ZERO_ROWS, l2_normalize, where
+
+_MAX_ELEMENTS = 1 << 24
+"""Cells per batch of similarities, as in ``components``."""
+_HELD_PAIRS = 1 << 20
+"""Listed pairs held before those of groups that have grown too large are first dropped."""
+
+
+@dataclass
+class PairGroups:
+    """Result of ``connected_pairs``. Rows are indexes of ``x``."""
+
+    group: np.ndarray
+    """int64, per row: the lowest row of its group (itself when nothing is similar to it)."""
+    highest: np.ndarray
+    """float32, per row: its highest similarity among its pairs, NaN without one."""
+    partner: np.ndarray
+    """int64, per row: the row that gives ``highest`` (the lowest one on a tie), -1 without one."""
+    lowest: np.ndarray
+    """float32, per row: its lowest similarity among its pairs (all at or above the threshold), NaN without one."""
+    pair_count: int
+    """Distinct pairs at or above the threshold."""
+    comparisons: int
+    """Distinct pairs of rows compared."""
+    pairs: tuple[np.ndarray, np.ndarray, np.ndarray]
+    """``(i, j, similarity)`` of the listed pairs (``list_pairs_up_to``), ``i < j``, sorted by ``i`` then ``j``."""
+    info: dict[str, Any] = field(default_factory=dict)
+    """Where the comparison ran, and why not on the GPU (documented in API.md)."""
+
+
+class _PairStats:
+    """The sink of ``connected_pairs``. The blocks can hold a pair twice: in a chunk of one cluster, or
+    in both rows' clusters when each visits the other's. ``add`` keeps one of the two, so that every
+    figure comes from the same computed similarity."""
+
+    def __init__(self, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
+        n = len(own)
+        self.own, self.probes, self.limit = own, probes, limit
+        self.forest = _Forest(n)
+        self.highest = np.full(n, -np.inf, dtype=np.float32)
+        self.lowest = np.full(n, np.inf, dtype=np.float32)
+        self.partner = np.full(n, n, dtype=np.int64)  # n: none
+        self.count = 0
+        self.listed: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self.held = 0
+        self.prune_at = _HELD_PAIRS
+
+    def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
+        # i visits j's cluster. With i > j, the pair also comes as (j, i) when they share a cluster or
+        # j visits i's: that one is kept.
+        back = np.flatnonzero(i > j)
+        twice = (self.probes[j[back]] == self.own[i[back]][:, None]).any(axis=1)
+        keep = np.ones(i.size, dtype=bool)
+        keep[back[twice]] = False
+        i, j, s = i[keep], j[keep], np.clip(s[keep], -1.0, 1.0)
+        if i.size == 0:
+            return
+        self.count += i.size
+        self.forest.union(i, j)
+        before = self.highest.copy()
+        for a in (i, j):
+            np.maximum.at(self.highest, a, s)
+            np.minimum.at(self.lowest, a, s)
+        self.partner[self.highest > before] = len(self.partner)
+        for a, b in ((i, j), (j, i)):
+            best = s == self.highest[a]
+            np.minimum.at(self.partner, a[best], b[best])
+        if self.limit is None or self.limit >= 2:
+            self.listed.append((np.minimum(i, j), np.maximum(i, j), s))
+            self.held += i.size
+            if self.limit is not None and self.held >= self.prune_at:
+                self._prune()
+                self.prune_at = max(_HELD_PAIRS, 2 * self.held)
+
+    def _prune(self) -> None:
+        """Drop the pairs of groups above the limit. Groups only grow, so none of them is needed later,
+        and what stays is at most ``limit - 1`` pairs for every two rows."""
+        i, j, s = self._all()
+        if self.limit is not None and i.size:
+            root = self.forest.find(np.arange(len(self.own), dtype=np.int64))
+            keep = np.bincount(root, minlength=len(root))[root[i]] <= self.limit
+            i, j, s = i[keep], j[keep], s[keep]
+        self.listed, self.held = [(i, j, s)], i.size
+
+    def _all(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not self.listed:
+            return _no_pairs()
+        i, j, s = (np.concatenate(part) for part in zip(*self.listed, strict=True))
+        return i, j, s
+
+    def pairs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self._prune()
+        i, j, s = self._all()
+        order = np.lexsort((j, i))
+        return i[order], j[order], s[order]
+
+
+def _no_pairs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+
+
+def _count_comparisons(own: np.ndarray, probes: np.ndarray) -> int:
+    """Distinct pairs of rows the blocks compare: those of one cluster, and each visitor with the rows of
+    the other clusters it visits, less the pairs whose two rows visit each other's cluster."""
+    if not len(own):
+        return 0
+    k = int(probes.max()) + 1  # a visited cluster may have no rows left (all-zero rows are not compared)
+    sizes = np.bincount(own, minlength=k)
+    total = int((sizes * (sizes - 1) // 2).sum())
+    if probes.shape[1] == 1:
+        return total
+    home = np.repeat(own, probes.shape[1] - 1)
+    visited = probes[:, 1:].ravel()
+    away = visited != home
+    keys, counts = np.unique(home[away] * k + visited[away], return_counts=True)
+    a, b = keys // k, keys % k
+    total += int((counts * sizes[b]).sum())
+    back = b * k + a
+    at = np.minimum(np.searchsorted(keys, back), max(len(keys) - 1, 0))
+    both = (a < b) & (keys[at] == back) if len(keys) else np.zeros(0, dtype=bool)
+    return total - int((counts[both] * counts[at[both]]).sum())
+
+
+def _split_types(types: Sequence[Any], probes: np.ndarray) -> tuple[np.ndarray, int]:
+    """``probes`` with every cluster split by type, renumbered from 0, and the number of types. A visit to
+    a cluster without rows of the visitor's type becomes one to its own cluster."""
+    names, codes = np.unique(np.asarray([str(t) for t in types]), return_inverse=True)
+    split = codes.reshape(-1, 1).astype(np.int64) * (int(probes.max()) + 1) + probes
+    homes, own = np.unique(split[:, 0], return_inverse=True)
+    at = np.minimum(np.searchsorted(homes, split), len(homes) - 1)
+    return np.where(homes[at] == split, at, own.reshape(-1, 1)), len(names)
+
+
+def _blocks_of(rows: np.ndarray, own: np.ndarray, probes: np.ndarray, d: int) -> tuple[list[Parts], list[Parts]]:
+    """The (visitors, filed) blocks of every cluster, for the given rows (sorted)."""
+    k = int(own.max(initial=-1)) + 1
+    none = np.zeros(0, dtype=np.int64)
+    by_home = rows[np.argsort(own[rows], kind="stable")]
+    home_at = np.searchsorted(own[by_home], np.arange(k + 1))
+    visitor = np.repeat(rows, probes.shape[1] - 1)
+    visited = probes[rows, 1:].ravel()
+    away = visited != own[visitor]
+    visitor, visited = visitor[away], visited[away]
+    by_visit = np.argsort(visited, kind="stable")
+    visitor, visited = visitor[by_visit], visited[by_visit]
+    visit_at = np.searchsorted(visited, np.arange(k + 1))
+    blocks_v: list[Parts] = []
+    blocks_h: list[Parts] = []
+    for c in range(k):
+        members = by_home[home_at[c] : home_at[c + 1]]
+        others = visitor[visit_at[c] : visit_at[c + 1]]
+        v, h = _cluster_blocks(none, members, others, d, _MAX_ELEMENTS)
+        blocks_v += v
+        blocks_h += h
+    return blocks_v, blocks_h
+
+
+def connected_pairs(
+    x: Any,
+    threshold: float,
+    *,
+    blocking: tuple[Any, Any] | None = None,
+    neighbor_clusters: int = 2,
+    neighbor_precision: Literal["fp32", "fp16"] = "fp32",
+    types: Sequence[Any] | None = None,
+    list_pairs_up_to: int | None = 0,
+    zero_rows: Literal["raise", "keep"] = "raise",
+    device: Literal["auto", "cpu", "gpu", "cuda", "rocm"] = "auto",
+    gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
+    cpu_fallback: bool | None = None,
+    gpu_memory_fraction: float = 1.0,
+    gpu_memory_strict: bool = False,
+    ids: Sequence[Any] | None = None,
+) -> PairGroups:
+    """Group the rows of ``x`` connected by pairs whose FP32 cosine similarity is at least ``threshold``.
+
+    Groups are transitive: in a chain a ~ b ~ c, a and c share a group even when they are not similar.
+    Nothing is dropped or merged: the result describes the groups and their pairs. Time follows the
+    number of pairs compared; memory follows the rows, plus the listed pairs.
+
+    Args:
+        x: ``(n, d)`` embeddings, normalised here.
+        threshold: Used as given, in FP32 (``dedup`` allows a tolerance of 1e-6). Rounding can put
+            identical rows just below 1.
+        blocking: ``(labels, centroids)``, for example from ``fit``: rows are compared within their
+            cluster and their nearest other clusters. ``None`` compares every pair.
+        neighbor_clusters: How many other clusters, with ``blocking``.
+        neighbor_precision: ``"fp16"`` finds them in float16 on the GPU (near-ties may swap). The CPU
+            always uses FP32.
+        types: One value per row, compared as strings: only rows of the same type are compared.
+        list_pairs_up_to: List the pairs of groups of at most this many rows; ``None`` lists every
+            pair, whose number can grow with the square of a group's size.
+        zero_rows: ``"keep"``: all-zero rows are compared with nothing, instead of raising.
+        device, gpu_threshold, cpu_fallback, gpu_memory_fraction, gpu_memory_strict: As for the
+            duplicate check of ``dedup``.
+        ids: One id per row, named in errors.
+    """
+    if not -1.0 <= threshold <= 1.0:
+        msg = f"threshold must be in [-1, 1], got {threshold}"
+        raise ValueError(msg)
+    if neighbor_clusters < 0:
+        msg = f"neighbor_clusters must be >= 0, got {neighbor_clusters}"
+        raise ValueError(msg)
+    if neighbor_precision not in ("fp32", "fp16"):
+        msg = f"neighbor_precision must be 'fp32' or 'fp16', got {neighbor_precision!r}"
+        raise ValueError(msg)
+    if list_pairs_up_to is not None and list_pairs_up_to < 0:
+        msg = f"list_pairs_up_to must be >= 0 or None, got {list_pairs_up_to}"
+        raise ValueError(msg)
+    if zero_rows not in ZERO_ROWS:
+        msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
+        raise ValueError(msg)
+    if not 0.0 < float(gpu_memory_fraction) <= 1.0:
+        msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
+        raise ValueError(msg)
+    _backend.check_device(device)
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        raw = np.ascontiguousarray(x, dtype=np.float32)
+    if raw.ndim != 2:
+        msg = f"vectors must be a 2-D matrix, got shape {raw.shape}"
+        raise ValueError(msg)
+    n, d = raw.shape
+    for name, values in (("ids", ids), ("types", types)):
+        if values is not None and len(values) != n:
+            msg = f"{name} has {len(values)} entries for {n} rows"
+            raise ValueError(msg)
+    if n == 0:
+        none = np.zeros(0, dtype=np.int64)
+        low = np.zeros(0, dtype=np.float32)
+        info0 = {"check_device": "cpu", "neighbor_clusters": 0}
+        return PairGroups(none, low, none.copy(), low.copy(), 0, 0, _no_pairs(), info0)
+    given = None if blocking is None else _check_blocking(blocking, raw.shape)
+    bad = _backend.nonfinite_rows(raw)
+    if bad.size:
+        msg = f"embeddings contain NaN or infinite values at {where(bad, ids)}"
+        raise ValueError(msg)
+    unit = l2_normalize(raw, ids=ids, zero_rows=zero_rows)
+    del raw
+
+    info: dict[str, Any] = {}
+    work = float(n) * (n if given is None else len(given[1]))
+    choose_check_device(device, cpu_fallback, gpu_threshold, work, info)
+    budget = check_budget(device, cpu_fallback, gpu_memory_fraction, gpu_memory_strict)
+    started = info["check_device"] == "gpu"
+    try:
+        if given is None:
+            info["exact"] = True
+            probes = np.zeros((n, 1), dtype=np.int64)
+        else:
+            info["blocking"] = "given"
+            labels, space = given
+            norms = np.linalg.norm(space, axis=1, keepdims=True)
+            centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+            probes = find_probes(
+                unit, labels, centroids, neighbor_clusters, started, budget, info, precision=neighbor_precision
+            )
+        info["neighbor_clusters"] = int(probes.shape[1] - 1)
+        if types is not None:
+            probes, info["types"] = _split_types(types, probes)
+        own = probes[:, 0]
+        rows = np.flatnonzero(unit.any(axis=1)) if zero_rows == "keep" else np.arange(n, dtype=np.int64)
+        blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
+        stats = scan_pairs(
+            unit,
+            float(np.float32(threshold)),
+            blocks_v,
+            blocks_h,
+            lambda: _PairStats(own, probes, list_pairs_up_to),
+            device=info["check_device"],
+            max_elements=_MAX_ELEMENTS,
+            notes=info,
+            budget=budget,
+        )
+    finally:
+        if started:  # a long-lived process must not keep the check's memory
+            _backend.release_gpu_memory()
+    if info.get("check_fallback_reason"):
+        info["check_device"] = "cpu"
+    alone = stats.partner == n
+    stats.partner[alone] = -1
+    stats.highest[alone] = stats.lowest[alone] = np.nan
+    return PairGroups(
+        stats.forest.find(np.arange(n, dtype=np.int64)),
+        stats.highest,
+        stats.partner,
+        stats.lowest,
+        stats.count,
+        _count_comparisons(own[rows], probes[rows]),
+        stats.pairs(),
+        info,
+    )

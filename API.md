@@ -15,7 +15,7 @@ Contents:
 
 - [Device names](#device-names): `"cpu"`, `"auto"`, `"gpu"`, `"rocm"`, `"cuda"`
 - [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
-  `ReferenceVectors`, `match_external`, `ExternalMatches`
+  `ReferenceVectors`, `match_external`, `ExternalMatches`, `connected_pairs`, `PairGroups`
 - [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `GpuMemoryError`,
   `nearest_centroids`, `make_assigner`, `Assigner`
 - [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
@@ -212,6 +212,58 @@ Rows already matched outside the batch (a frozen dataclass): `matched` (`(n,)` b
 `scores` (`(n,)` float32 similarity to the matched entry, 0 where unmatched) and `ids` (the
 matched entry's id per row, `None` where unmatched). `dedup` drops these rows first, with these
 scores and ids, and does not compare them with the batch.
+
+### `connected_pairs`
+
+```python
+connected_pairs(
+    x, threshold, *, blocking=None, neighbor_clusters=2, neighbor_precision="fp32", types=None,
+    list_pairs_up_to=0, zero_rows="raise", device="auto", gpu_threshold=1e6, cpu_fallback=None,
+    gpu_memory_fraction=1.0, gpu_memory_strict=False, ids=None
+)
+```
+
+New in 0.2.4. Groups the rows connected by pairs whose FP32 cosine similarity is at least `threshold`, and
+returns [`PairGroups`](#pairgroups): the groups, each row's highest and lowest similarity, and optionally the
+pairs. The groups are those of `dedup(grouping="components")`, but nothing is dropped. They are transitive:
+in a chain a ~ b ~ c, a and c share a group even when they are not similar.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `x` | | `(n, d)` embeddings, normalised here |
+| `threshold` | | Used as given, in FP32 (`dedup` allows a tolerance of 1e-6). Rounding can put identical rows just below 1 |
+| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair |
+| `neighbor_clusters` | `2` | How many other clusters, with `blocking` |
+| `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32 |
+| `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
+| `list_pairs_up_to` | `0` | List the pairs of groups of at most this many rows. `None` lists every pair: their number can grow with the square of a group's size, and so does the memory |
+| `zero_rows` | `"raise"` | `"keep"`: all-zero rows are compared with nothing, instead of raising |
+| `device`, `gpu_threshold`, `cpu_fallback`, `gpu_memory_fraction`, `gpu_memory_strict` | as in `dedup` | As for the duplicate check of `dedup`. With `"auto"` the work is `n * k` with `blocking`, else `n * n` |
+| `ids` | `None` | One id per row, named in errors |
+
+Without listed pairs, or with a fixed `list_pairs_up_to`, memory follows the number of rows, however many
+pairs there are. Time follows the number of pairs compared: a large pile of near-identical rows costs every
+pair of its rows. Similarities can differ in the last bits between the CPU and the GPU, and with them which
+of two equally similar rows is `partner`, or a pair exactly at the threshold.
+
+Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
+values, all-zero rows (unless kept), `ids` or `types` of the wrong length and a malformed `blocking`;
+`RuntimeError` and `GpuMemoryError` as `dedup`'s check does. An empty `(0, d)` `x` gives an empty result.
+
+### `PairGroups`
+
+The result of `connected_pairs` (a dataclass). Rows are indexes of `x`.
+
+| Field | Meaning |
+|---|---|
+| `group` | int64, per row: the lowest row of its group (itself when nothing is similar to it) |
+| `highest` | float32, per row: its highest similarity among its pairs, NaN without one |
+| `partner` | int64, per row: the row that gives `highest` (the lowest one on a tie), -1 without one |
+| `lowest` | float32, per row: its lowest similarity among its pairs (all at or above the threshold), NaN without one |
+| `pair_count` | Distinct pairs at or above the threshold |
+| `comparisons` | Distinct pairs of rows compared |
+| `pairs` | `(i, j, similarity)` arrays of the listed pairs, `i < j`, sorted by `i` then `j`; empty when none are listed |
+| `info` | `check_device`, `neighbor_clusters`, `exact`, `blocking`, `types`, `check_fallback_code` and `check_fallback_reason`, with the meanings they have [in `dedup`](#dedupreport) |
 
 ## Clustering
 
@@ -452,7 +504,7 @@ training's) and duplicate decisions stay FP32 either way; this is for integratio
 
 ### `DEFAULT_GPU_THRESHOLD`
 
-`1e6`: the default `gpu_threshold` of `fit`, `dedup` and `select_backend`. With `device="auto"`,
+`1e6`: the default `gpu_threshold` of `fit`, `dedup`, `connected_pairs` and `select_backend`. With `device="auto"`,
 a GPU is used only when `n * k` reaches it (the measurements behind it are in the constant's
 docstring and BENCHMARKS.md).
 

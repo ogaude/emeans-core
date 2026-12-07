@@ -191,6 +191,8 @@ with the code). In short:
 - `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
+- `connected_pairs`, `PairGroups` (new in 0.2.4): groups of similar rows with their similarities and pairs,
+  for merging rather than dropping.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`, `clear_probe_cache`,
@@ -203,7 +205,7 @@ with the code). In short:
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
 `gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
-`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`). 0.2 changes no result at
+`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`). 0.2 changes no result at
 default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
@@ -262,7 +264,9 @@ candidates. The CHANGELOG lists the details.
   the leader rule, which compares a duplicate with kept rows only, components compares every pair
   in a block, so a cluster that cannot be split (a large pile of near-identical rows) or
   `exact=True` costs every pair of its rows. Pairs between reference rows are not compared, and
-  `tie_break` does not apply.
+  `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs` (new in 0.2.4)
+  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and the
+  pairs of small groups.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
   of the same type, in either grouping: the result is that of one `dedup` run per type, on a
   clustering of all the rows. With `reference`, give the reference vectors their types too
