@@ -81,7 +81,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores always use normalised FP32 copies, so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
 | `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32; duplicate decisions are always FP32 |
-| `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
+| `nepochs` | `None` | e-means passes, a positive number, can be fractional (see `fit`); `None`: 20 when `n * k <= 1e7`, else 5 |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
 | `seed` | `1234` | e-means seed |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
@@ -228,7 +228,7 @@ whatever `precision` training used (see `labels`).
 | `seed` | `1234` | e-means seed |
 | `device` | `"auto"` | `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a GPU device: `"gpu"`, `"rocm"`, `"cuda"` |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"` (a BF16 cast centred on the first 100,000 rows). Falls back to FP32 with a warning on the CPU, and where the GPU path cannot run it (e.g. `"bf16-centered"` with `spherical=True` without emeans-rocm, or values beyond the fp16 range) |
-| `nepochs` | `None` | e-means passes; `None`: 20 when `n * k <= 1e7`, else 5 |
+| `nepochs` | `None` | e-means passes, a positive number; `None`: 20 when `n * k <= 1e7`, else 5. A fractional value runs its partial pass before the last one, which covers every training row (2.5: full, half, full); below 1, the only pass is partial. `info["recipe"]["epoch_rows"]` lists the rows of each pass |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU only when `n * k` reaches it |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
@@ -236,13 +236,13 @@ whatever `precision` training used (see `labels`).
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or, unless `labels="train"`, labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 | `labels` | `"fp32"` | New in 0.2.2. `"fp32"`: an FP32 assignment of every row to the final centroids. `"train"`: no such pass; the labels of the last training pass, with `scores` `None`. They were taken while the centroids still moved, in the training precision, so some rows are not with their nearest final centroid: meant for choosing which rows to compare, when the pairs are checked afterwards. Needs `nepochs >= 1` and training on every row |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, a
-`max_points_per_centroid` that is not a positive integer, an unknown `labels`, `labels="train"` with
+`max_points_per_centroid` that is not a positive integer, a `nepochs` that is not positive and finite, an unknown `labels`, `labels="train"` with
 `nepochs` below 1 or a `max_points_per_centroid` subset smaller than `n` (some rows would have no
 label), or NaN or infinite values in `x` (naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
 when no GPU rung passes its probe, when `cpu_fallback` is not `True`. `GpuMemoryError` with
@@ -429,8 +429,8 @@ Whether torch may run FP32 GPU matrix products in reduced precision (TF32 and th
 process, as the host's settings stand. Reads torch's `fp32_precision` flags (torch >= 2.9),
 `get_float32_matmul_precision()`, `matmul.allow_tf32` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`
 (counted when `"1"`, as in torch). Does not import torch: when torch is not loaded, only the
-environment variable counts. emeans-core's own labels and duplicate decisions stay FP32 either
-way; this is for integrations running GPU products of their own.
+environment variable counts. emeans-core's own labels (except `fit(labels="train")`, which returns
+training's) and duplicate decisions stay FP32 either way; this is for integrations running GPU products of their own.
 
 ### `DEFAULT_GPU_THRESHOLD`
 

@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import logging
+import math
 import os
 import re
 import sys
@@ -416,7 +417,8 @@ class GpuMemoryError(RuntimeError):
 
     estimate_bytes: int
     """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
-    ``"bf16-centered"`` centre and labelling the rows. The message names the step."""
+    ``"bf16-centered"`` centre and labelling the rows (not with ``labels="train"``). The message names
+    the step."""
     limit_bytes: int
     """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
 
@@ -602,6 +604,8 @@ def fit(
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
+    It can be fractional: the partial pass comes before the last one, which covers every training row
+    (2.5: full, half, full); below 1, the only pass is partial.
 
     ``backend``: a ``Backend`` from ``select_backend``; ``None`` selects one here from ``device``,
     ``n``, ``k`` and ``gpu_threshold``. When it is given, ``gpu_threshold`` is ignored and ``device``
@@ -620,7 +624,7 @@ def fit(
     whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
     allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway, or raises
     ``GpuMemoryError`` before the upload with ``gpu_memory_strict=True``; the estimate, which also
-    covers fitting the ``"bf16-centered"`` centre and labelling, is reported in
+    covers fitting the ``"bf16-centered"`` centre and (not with ``labels="train"``) labelling, is in
     ``info["memory_estimate_bytes"]``. Without an estimate (``None`` there) nothing is checked,
     strict or not: stock faiss, and, before emeans-rocm 0.2.12, ``precision="bf16-centered"`` and
     ``max_points_per_centroid`` subsets. ``_init_centroids`` (private, for
@@ -647,10 +651,15 @@ def fit(
     ):
         msg = f"max_points_per_centroid must be a positive integer or None, got {max_points_per_centroid!r}"
         raise ValueError(msg)
+    if nepochs is not None and not (math.isfinite(nepochs) and nepochs > 0):
+        msg = f"nepochs must be a positive finite number or None, got {nepochs}"
+        raise ValueError(msg)
     if labels not in LABELS:
         msg = f"labels must be one of {LABELS}, got {labels!r}"
         raise ValueError(msg)
-    if labels == "train":  # the engines leave label -1 on rows the last pass did not visit
+    if labels == "train":
+        # The engines leave label -1 on rows the last pass did not visit. They run the partial pass of a
+        # fractional nepochs before the last one (2.5: full, half, full), so only nepochs < 1 has one.
         if nepochs is not None and nepochs < 1:
             msg = f"labels='train' needs nepochs >= 1 (a last pass over every row), got {nepochs}"
             raise ValueError(msg)
@@ -929,7 +938,7 @@ def _fit_gpu(
         em = None  # built once the cast is fitted on the uploaded rows
     else:
         em = module.Emeans(d, k, **common)
-    x_gpu = init_gpu = None
+    x_gpu = init_gpu = centroids = captured = None
     check = functools.partial(
         _memory_check,
         module,
@@ -1019,7 +1028,7 @@ def _fit_gpu(
         )
         return FitOutput(centroids_np, labels, "gpu", used, info, scores)
     finally:
-        del x_gpu, init_gpu, em
+        del x_gpu, init_gpu, em, centroids, captured  # an error's traceback would keep them on the GPU
         with contextlib.suppress(Exception):
             torch.cuda.empty_cache()
 

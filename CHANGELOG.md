@@ -16,6 +16,17 @@ the minor version.
   says which labels a run returned
   ([#25](https://github.com/ogaude/emeans-core/issues/25)).
 
+### Fixed
+
+- `fit` (and `dedup` when it clusters) rejects a `nepochs` that is zero, negative, infinite or NaN
+  with a `ValueError`. Such values raised unrelated engine errors (`ZeroDivisionError` for 0), with
+  `device="auto"` on a GPU after a misleading warning that the GPU had failed.
+
+### Documentation
+
+- `API.md` says how a fractional `nepochs` runs: the partial pass comes before the last one, which
+  covers every training row; only a value below 1 ends with a partial pass.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
