@@ -75,8 +75,8 @@ def l2_normalize(
     the input as float64, computes in float64 and casts the result to FP32 (emeans-haystack's
     steps, bit for bit). ``ids`` (one per row) makes errors name document ids instead of indexes.
 
-    Rows go a block at a time into one output array; each row's arithmetic does not depend on the
-    blocks."""
+    Rows go a block at a time into one output array. For C-contiguous input a row's result does not
+    depend on the blocks; in other layouts, a row alone in its block can differ in the last bits."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
@@ -87,6 +87,9 @@ def l2_normalize(
     x = np.asarray(x, dtype=work)
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
+    if x.ndim != 2 and x.size:
+        msg = f"vectors must be a 2-D matrix, got shape {x.shape}"
+        raise ValueError(msg)
     zero: list[np.ndarray] = []
     step = _CHUNK
     if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change

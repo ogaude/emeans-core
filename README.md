@@ -389,8 +389,8 @@ candidates. The CHANGELOG lists the details.
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
   installed; for `dedup(exact=True)` the work is `n²`, so from about 1,000 rows at the default
-  threshold, and `n × k` for a given `blocking=`), and in `backend_info()` and `collect_env()`
-  unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
+  threshold, and `n × k` for a given `blocking=`), in `detect_environment()`, and in `backend_info()` and
+  `collect_env()` unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
   first (unless torch is already loaded), so its own import does not slow the CPU fits: on the
   benchmark machine, CPU fits of 1,000 × 384 after it took about 57 ms, as without torch, against
   about 103 ms with torch first (fresh processes, not recorded in BENCHMARKS.md). The order also

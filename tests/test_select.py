@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import sys
 import threading
+import types
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -413,7 +414,19 @@ def test_hint_for_an_amd_gpu_without_emeans_rocm(monkeypatch: pytest.MonkeyPatch
     assert choice.hint is not None
     assert "emeans-core[rocm]" in choice.hint
     assert ("0.1.0 is outside the supported range" if installed else "is not installed") in choice.hint
+    assert "FP32" not in choice.hint  # stock faiss also trains in BF16 and FP16
     assert choice.fallback_reason is None  # nothing failed
+
+
+def test_hint_after_installing_emeans_rocm_in_a_running_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = dataclasses.replace(ROCM_ENV, emeans_rocm=False)  # cached before the install
+    monkeypatch.setattr(_backend, "_find_spec", lambda name: True)
+    monkeypatch.setattr(_backend, "_dist_version", lambda name: "0.2.13")
+    native = next(r for r in _select.default_rungs() if r.name == "native")
+    hint = _select._gpu_choice(native, env, [], {}, [], False).hint
+    assert hint is not None
+    assert "restart the process" in hint
+    assert "outside" not in hint
 
 
 def test_no_hint_when_emeans_rocm_would_not_help() -> None:
@@ -435,6 +448,9 @@ def test_the_hint_is_in_the_run_report(monkeypatch: pytest.MonkeyPatch) -> None:
     x = np.random.default_rng(0).standard_normal((100, 8), dtype=np.float32)
     assert fit(x, 4, spherical=False, backend=chosen).info["hint"] == "install it"
     assert fit(x, 4, spherical=False, device="cpu").info["hint"] is None
+    fields = ("name", "kind", "device_name", "assignment_backend", "engine", "fallback_code", "fallback_reason")
+    older = types.SimpleNamespace(**{name: getattr(chosen, name) for name in fields})
+    assert fit(x, 4, spherical=False, backend=older).info["hint"] is None  # an object without the field
 
 
 def test_detect_environment_is_public_and_cached() -> None:

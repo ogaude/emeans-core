@@ -25,6 +25,13 @@ the minor version.
   converting and normalising all of them, which is then done once, after clustering. Preparing 100,000
   x 768 references given as an array takes 0.15 s instead of 0.65 (same machine, not recorded either);
   Python lists gain about 10%, since reading them is the slow part. Errors are unchanged.
+- `ReferenceVectors.matrix()` no longer always copies: when the result shares memory with the given
+  vectors, it is read-only.
+
+### Fixed
+
+- `ReferenceVectors` accepts an object array of equal-length rows (a pandas column's `to_numpy()`),
+  which failed with "setting an array element with a sequence".
 
 ## [0.2.2] - 2026-12-07
 

@@ -758,7 +758,7 @@ def fit(
             out.info["labels"] = labels
             out.info["rung"] = backend.name
             out.info["selection_note"] = backend.fallback_reason
-            out.info["hint"] = backend.hint
+            out.info["hint"] = getattr(backend, "hint", None)
             return out
     if precision != "fp32":
         warn_once(

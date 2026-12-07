@@ -189,7 +189,8 @@ Vectors already indexed, to check new rows against (incremental ingestion). `vec
 `(m, d)` array-like from the same embedding model as the rows; `ids` has one id per vector,
 reported as the absorber; `types` (optional) is one type per vector, for `dedup(types=...)`.
 `matrix()` returns the vectors as a float32 matrix; it raises `ValueError` when the vector and
-id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` calls it).
+id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` calls it). From 0.2.3 the
+matrix can share memory with `vectors`, and is then read-only: copy it before changing it.
 
 ### `match_external`
 
@@ -288,7 +289,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `faiss_version`, `torch_version`, `emeans_rocm_version` | Versions involved (`torch_version` on GPU runs only; `emeans_rocm_version` only when emeans-rocm ran) |
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
-| `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range; else `None` |
+| `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 | `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
@@ -376,7 +377,7 @@ The backend chosen for a run (a frozen dataclass).
 | `engine` | GPU engine: `None` for the default (emeans-rocm when usable), `"faiss"` for stock faiss |
 | `fallback_code` | For a CPU choice although a GPU was considered: `"no_gpu"` or `"no_gpu_backend"` |
 | `fallback_reason` | Why the CPU was chosen; for a GPU choice, set only when the stock faiss engine or a native rung was chosen after emeans-rocm rungs failed |
-| `hint` | New in 0.2.3. What to install when an AMD GPU gets a native rung because emeans-rocm is missing or outside the supported range; else `None` |
+| `hint` | New in 0.2.3. What to install when an AMD GPU gets a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 
 `kind` (property): `"cpu"` or `"gpu"`.
 
@@ -478,7 +479,7 @@ Unit-norm float32 rows. Each row is divided by its largest absolute value, then 
 row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
-zero, so their similarity to every row is 0. `ValueError` also for `ids` of the wrong length, an unknown
+zero, so their similarity to every row is 0. `ValueError` also for input that is not 2-D, `ids` of the wrong length, an unknown
 `zero_rows`, and a `dtype` other than float32 or float64. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values.
 

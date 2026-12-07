@@ -223,3 +223,38 @@ def test_keep_longest_with_any_numeric_lengths(dtype: type) -> None:
     x = np.repeat(blobs(1, 1, dim=8), 3, axis=0)  # three identical rows
     report = dedup(x, keep="longest", lengths=np.array([0, 5, 10], dtype=dtype), device="cpu")
     assert report.kept == [2]  # the longest text, whatever the dtype of lengths
+
+
+@pytest.mark.parametrize("shape", [(), (8,), (1, 2, 4)])
+def test_references_that_are_not_2d_raise_value_error(shape: tuple[int, ...]) -> None:
+    from emeans_core import ReferenceVectors
+
+    with pytest.raises(ValueError, match="ReferenceVectors: malformed vectors but 1 ids"):
+        dedup(blobs(4, 50, dim=8), device="cpu", reference=ReferenceVectors(np.ones(shape), ["a"]))
+
+
+def test_references_as_an_object_array_of_rows() -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(4, 50, dim=8)
+    column = np.empty(3, dtype=object)
+    for i in range(3):
+        column[i] = x[i]
+    ids = ["a", "b", "c"]
+    got = dedup(x, device="cpu", reference=ReferenceVectors(column, ids))
+    want = dedup(x, device="cpu", reference=ReferenceVectors(list(x[:3]), ids))
+    assert got.drops == want.drops
+    assert any(d.reference_id is not None for d in got.drops)
+
+
+def test_the_reference_matrix_cannot_change_the_callers_array() -> None:
+    from emeans_core import ReferenceVectors
+
+    x = blobs(1, 4, dim=8)
+    ids = list("abcd")
+    for given in (x, x.view(), np.asfortranarray(x), x.astype(np.float64), x.tolist()):
+        m = ReferenceVectors(given, ids).matrix()
+        assert np.array_equal(m, x)
+        shared = isinstance(given, np.ndarray) and np.shares_memory(m, given)
+        assert not (shared and m.flags.writeable)
+    assert x.flags.writeable  # the caller's own array stays as it was

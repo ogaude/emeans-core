@@ -638,12 +638,14 @@ def _install_hint(rung: GpuRung, env: EnvInfo) -> str | None:
         return None
     low, high = (".".join(map(str, version)) for version in _backend.EMEANS_ROCM_SUPPORTED)
     why = "is not installed"
+    if _backend.emeans_rocm_usable():  # env is cached: the package arrived after it was read
+        return "emeans-rocm was installed after this process looked for it; restart the process to use it"
     if _backend._find_spec("emeans_rocm"):
         version = _backend._dist_version("emeans-rocm")
         why = f"{version} is outside the supported range >={low},<{high}"
     return (
-        f"emeans-rocm {why}, so this AMD GPU trains in FP32 with PyTorch's native kernels; "
-        "pip install 'emeans-core[rocm]' adds Triton kernels, and BF16/FP16 training on GPUs that support it"
+        f"emeans-rocm {why}, so this AMD GPU runs stock faiss e-means with PyTorch's native kernels; "
+        "pip install 'emeans-core[rocm]' adds emeans-rocm's Triton kernels"
     )
 
 

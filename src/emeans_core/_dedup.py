@@ -38,15 +38,15 @@ class ReferenceVectors:
     types: Sequence[Any] | None = None
 
     def matrix(self) -> np.ndarray:
+        """The vectors as a checked float32 matrix: read-only when it shares memory with ``vectors``."""
         try:
             vectors = np.asarray(self.vectors, dtype=np.float32)
-        except ValueError:  # ragged rows: as_matrix names the dimensions
+        except ValueError:  # an object array of rows, or ragged rows: as_matrix names the dimensions
             try:
-                as_matrix(list(self.vectors), ids=list(self.ids))
+                vectors = as_matrix(list(self.vectors), ids=list(self.ids))
             except ValueError as error:
                 msg = f"ReferenceVectors: {error}"
                 raise ValueError(msg) from error
-            raise
         count = 0 if vectors.size == 0 else (len(vectors) if vectors.ndim == 2 else -1)
         if count != len(self.ids):
             msg = f"ReferenceVectors: {count if count >= 0 else 'malformed'} vectors but {len(self.ids)} ids"
@@ -57,7 +57,11 @@ class ReferenceVectors:
         if bad.size:
             msg = f"ReferenceVectors: embeddings contain NaN or infinite values at {where(bad, list(self.ids))}"
             raise ValueError(msg)
-        return np.ascontiguousarray(vectors)
+        x = np.ascontiguousarray(vectors)
+        if x is self.vectors or not x.flags.owndata:  # the caller's memory: not to be written through this
+            x = x.view()
+            x.flags.writeable = False
+        return x
 
 
 @dataclass(frozen=True)
@@ -721,7 +725,9 @@ def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
     """Whether the reference vectors pass ``_reference_rows``' checks, read a chunk at a time without
     building its copies. ``False`` also when this cannot tell (other array types)."""
     vectors, count = reference.vectors, len(reference.ids)
-    if not isinstance(vectors, np.ndarray | list | tuple) or len(vectors) != count or count == 0:
+    if not isinstance(vectors, np.ndarray | list | tuple) or (isinstance(vectors, np.ndarray) and vectors.ndim != 2):
+        return False
+    if len(vectors) != count or count == 0:
         return False
     try:
         for c0 in range(0, count, _CHUNK):
