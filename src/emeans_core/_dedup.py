@@ -256,7 +256,7 @@ def dedup(
             ``"rocm"`` (an AMD GPU) or ``"cuda"`` (any GPU in 0.2; deprecated on an AMD GPU, where it
             warns once, and NVIDIA only from 0.3).
         precision: Training precision on a GPU (CPU is always FP32). Duplicate decisions are always FP32.
-        nepochs: e-means passes over the data; ``None``: 20 when ``n * k <= 1e7``, else 5.
+        nepochs: e-means passes over the data, can be fractional; ``None``: 20 when ``n * k <= 1e7``, else 5.
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
             (k-means++ when ``n * k <= 1e7``).
         seed: e-means seed.

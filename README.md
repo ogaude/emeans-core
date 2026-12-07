@@ -156,13 +156,17 @@ print(nearest_centroids(unit[:3], out.centroids, 2).shape)
 ```
 
 `fit` takes data already prepared: pass `spherical=True` for unit rows (cosine geometry),
-`False` for raw Euclidean k-means. Labels always come from an FP32 assignment.
+`False` for raw Euclidean k-means. By default, labels come from an FP32 assignment.
 
 - `unused_threshold`: e-means' revival threshold for clusters that stop receiving rows. `None`
   keeps the default (0.1, or 0 when `d <= 2`); any value in `[0, 1)` is accepted, and 0 turns
   revival off. `dedup` takes it too.
 - `max_points_per_centroid`: train on a random subset of `max_points_per_centroid × k` rows when
   `n` is larger; every row is still labelled, and `info["n_train"]` says how many rows trained.
+- `labels="train"` (new in 0.2.2): skip the FP32 labelling pass and return the labels of the last
+  training pass, without `scores`. On a GPU with many clusters that pass can take longer than
+  training. Some rows are then not with their nearest final centroid, so use it when labels only
+  choose which rows to compare. It needs `nepochs >= 1` and training on every row.
 - `cpu_fallback`: see [Backends, precision and determinism](#backends-precision-and-determinism).
 
 ### Run report
@@ -322,7 +326,8 @@ candidates. The CHANGELOG lists the details.
   the check, reported the same way.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
-  mean and labelling the rows. The estimate is in `info["memory_estimate_bytes"]`.
+  mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
+  `info["memory_estimate_bytes"]`.
   - Over `gpu_memory_fraction` (default 1.0) of the free GPU memory, the run goes to the CPU when
     `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with one warning per
     process; `info["fallback_reason"]` has each run's details). Otherwise it trains on
@@ -345,10 +350,11 @@ candidates. The CHANGELOG lists the details.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
-  range, with one warning per process). Labels come from an FP32 assignment and every duplicate
+  range, with one warning per process). Labels come from an FP32 assignment (except with
+  `fit(labels="train")`, which returns training's own, in the training precision) and every duplicate
   decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
   products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
-  `allow_tf32`/`set_float32_matmul_precision`): GPU labels, `make_assigner` and
+  `allow_tf32`/`set_float32_matmul_precision`): those GPU labels, `make_assigner` and
   `nearest_centroids(device="gpu")` (in FP32) then take candidates from the product and rank them again with
   exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU. `"bf16-centered"` trains on a BF16 cast of the rows minus
   their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in

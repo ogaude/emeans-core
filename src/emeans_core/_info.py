@@ -87,8 +87,9 @@ def fp32_matmul_reduced() -> bool:
     (torch >= 2.9), ``torch.get_float32_matmul_precision()`` and ``matmul.allow_tf32``, and the
     ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`` environment variable. When torch has not been imported, its
     flags are at their defaults (full FP32), so only the environment variable counts and torch is
-    not imported. emeans-core's own labels and duplicate decisions stay FP32 either way; this is
-    for integrations that run GPU products of their own.
+    not imported. emeans-core's own labels (except ``fit(labels="train")``, which returns training's)
+    and duplicate decisions stay FP32 either way; this is for integrations that run GPU products of
+    their own.
     """
     import sys
 
