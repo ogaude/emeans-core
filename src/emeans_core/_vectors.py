@@ -60,6 +60,10 @@ ZERO_ROWS: tuple[str, ...] = ("raise", "keep")
 """Values of ``l2_normalize``'s ``zero_rows``."""
 
 
+EXACT_VALUES = 1 << 22
+"""Values per side gathered at a time to compute similarities again in float64."""
+
+
 def product_error(d: int) -> float:
     """Bound on the difference between an FP32 inner product of two unit rows and their cosine similarity:
     ``d`` roundings of at most 2^-24 each, whatever the order of the sum, and the rounding of the norms.

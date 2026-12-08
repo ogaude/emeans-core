@@ -426,6 +426,7 @@ def test_host_memory_is_not_a_gpu_failure(
         assert got.group.tolist() == want.group.tolist()
         assert got.info["check_device"] == "cpu"
         assert "9 GiB" in got.info["check_fallback_reason"]
+        assert got.info["check_fallback_code"] == "host_memory"
         monkeypatch.setattr(_backend, "nearest_centroids", full)
         with pytest.raises(type(error), match="9 GiB"):
             connected_pairs(x, 0.9, device="gpu", blocking=blocking)

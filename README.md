@@ -205,8 +205,9 @@ with the code). In short:
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
 `gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
-`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`). 0.2 changes no result at
-default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
+`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`). 0.2 removes nothing and changes no result at
+default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
+dimensions) in float64, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
 asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
@@ -228,7 +229,9 @@ candidates. The CHANGELOG lists the details.
 - **Leader rule.** Rows are visited in keep order: input order with `keep="first"`, longest text
   first with `keep="longest"` (pass `lengths`; ties keep input order). A row is dropped when its
   FP32 cosine similarity to an earlier *kept* row, or to a reference vector, is at least
-  `threshold` (with a 1e-6 margin for FP32 rounding). Only kept rows absorb others, so there are
+  `threshold` (with a 1e-6 margin for FP32 rounding). From 0.2.4, similarities within the rounding bound
+  of an FP32 product of the threshold (4.8e-5 at 768 dimensions) are computed again in float64, so the CPU
+  and the GPU decide them the same way and exact copies always reach 1. Only kept rows absorb others, so there are
   no chains, and every drop is a real pair above the threshold.
 - **Blocking.** With `num_clusters=None`, inputs of at most `max_cluster_size` rows are compared
   exactly. Larger inputs are split into `round(sqrt(n))` e-means clusters (clusters larger than
@@ -291,7 +294,7 @@ candidates. The CHANGELOG lists the details.
   products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32`,
   `torch.set_float32_matmul_precision`, torch >= 2.9's `fp32_precision` flags, global or
   `torch.backends.cuda.matmul`, or the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold - 0.02` and all
-  recomputed in FP32 on the CPU, so decisions stay exact as long as the reduced-precision error
+  recomputed in float64 on the CPU, so decisions stay exact as long as the reduced-precision error
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
   with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),

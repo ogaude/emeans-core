@@ -6,8 +6,9 @@ import numpy as np
 import pytest
 
 from emeans_core import BlockSimilarities, dedup
-from emeans_core._blocks import components
-from emeans_core._dedup_core import KEPT, TOL, encode_ref
+from emeans_core._blocks import _Groups, components
+from emeans_core._dedup_core import KEPT, TOL, encode_ref, leader_dedup
+from emeans_core._vectors import product_error
 from tests.conftest import blobs
 
 
@@ -366,3 +367,63 @@ def test_a_failed_gpu_check_reports_the_cpu(monkeypatch: pytest.MonkeyPatch, gro
     assert report.info["check_device"] == "cpu"
     assert "GPU lost" in report.info["check_fallback_reason"]
     assert report.kept == dedup(x, threshold=0.9, exact=True, device="cpu", grouping=grouping).kept
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("copies", [2, 12])  # 12: more candidates than a list holds, so kept rows are searched
+@pytest.mark.parametrize(("d", "values"), [(256, "bits"), (768, "signs"), (3072, "normal"), (3072, "bits")])
+def test_exact_duplicates_drop_at_a_threshold_of_one(
+    d: int, values: str, copies: int, grouping: str, device: str
+) -> None:
+    base = np.random.default_rng(d).standard_normal((1200 // copies, d), dtype=np.float32)
+    if values != "normal":  # entries of equal size: the roundings of a product add up
+        base = np.where(base > 0, np.float32(1), np.float32(-1 if values == "signs" else 0))
+    report = dedup(np.tile(base, (copies, 1)), threshold=1.0, exact=True, grouping=grouping, device=device)
+    assert report.kept == list(range(len(base)))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_pairs_at_the_threshold_are_decided_in_float64(grouping: str, device: str) -> None:
+    rng = np.random.default_rng(0)
+    n, d = 1500, 768
+    a = np.sign(rng.standard_normal((n, d)))
+    b = a.copy()
+    b[:, : d // 8] *= -1  # similarity 0.75, up to the rounding of the entries
+    b[:, -1] *= 1 + rng.uniform(-2e-2, 2e-2, n)  # moved by about 1e-5 either way
+    x = np.concatenate([a, b]).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    exact = np.einsum("ij,ij->i", x[:n], x[n:], dtype=np.float64).astype(np.float32)
+    drops = exact >= np.float32(0.75 - 1e-6)
+    assert 100 < drops.sum() < n - 100
+    report = dedup(x, threshold=0.75, normalize=False, exact=True, grouping=grouping, device=device)
+    assert report.kept == [*range(n), *(n + np.flatnonzero(~drops)).tolist()]
+
+
+@pytest.mark.parametrize("d", [16, 128, 512, 1024, 1536])
+def test_components_join_nothing_at_the_edge_of_the_band(d: int) -> None:
+    x = np.eye(2, d, dtype=np.float32)  # similarity 0
+    for threshold in np.linspace(0.5, 0.99, 200):
+        cut = np.float32(threshold - TOL)
+        edge = np.float32(float(cut) - product_error(d))  # the scan's lowest value, rounded: in the band or just below
+        groups = _Groups(x, cut)
+        groups.add(np.array([0]), np.array([1]), np.array([edge], dtype=np.float32))
+        assert groups.forest.find(np.arange(2)).tolist() == [0, 1]
+        assert np.isneginf(groups.row_max).all()
+
+
+def test_the_leader_rule_finds_a_duplicate_that_rounding_left_out_of_the_list() -> None:
+    d, t, left_out = 768, 0.75, 0
+    for seed in range(150):
+        rng = np.random.default_rng(seed)
+        basis = np.linalg.qr(rng.standard_normal((d, 15)))[0].T
+        x = np.concatenate([t * basis[:1] + np.sqrt(1 - t * t) * basis[1:], basis[:1]]).astype(np.float32)
+        x /= np.linalg.norm(x, axis=1, keepdims=True)  # 14 rows, 0.56 from each other, then one 0.75 from all of them
+        exact = (x[:14].astype(np.float64) @ x[14].astype(np.float64)).astype(np.float32)
+        best = int(exact.argmax())
+        left_out += best not in np.argsort(-(x @ x.T)[14, :14], kind="stable")[:8]
+        absorber, _ = leader_dedup(x, np.arange(15), np.zeros((15, 1), dtype=np.int64), float(exact[best]) + TOL)
+        assert (absorber[:14] == KEPT).all()
+        assert absorber[14] != KEPT
+    assert left_out  # otherwise the search of kept rows was not needed

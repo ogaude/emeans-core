@@ -18,6 +18,7 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 
 from emeans_core import _backend
+from emeans_core._vectors import EXACT_VALUES, product_error
 
 KEPT = -1
 CHECK_NAMES = {"dedup": "the duplicate check", "connected_pairs": "the pair comparison"}
@@ -330,14 +331,42 @@ def scan_pairs(
 
 
 class _Groups:
-    """The sink of ``components``: the groups, and each row's highest similarity."""
+    """The sink of ``components``: the groups, and each row's highest similarity. The scan goes down to
+    ``cut - band``. A pair within ``band`` of ``cut`` is decided by its similarity in float64, unless its
+    rows already share a group: the pair then changes no group, and a pile of rows costs few of them."""
 
-    def __init__(self, n: int) -> None:
-        self.forest = _Forest(n)
-        self.row_max = np.full(n, -np.inf, dtype=np.float32)
+    def __init__(self, x: np.ndarray, cut: np.float32) -> None:
+        self.x, self.cut, self.band = x, cut, product_error(x.shape[1])
+        self.forest = _Forest(len(x))
+        self.row_max = np.full(len(x), -np.inf, dtype=np.float32)
 
     def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
+        near = s <= self.cut + self.band  # down to the scan's limit, which rounding can put just below the band
+        if not near.any():
+            self._join(i, j, s)
+            return
+        self._join(i[~near], j[~near], s[~near])
+        i, j, s = i[near], j[near], s[near]
+        chunk = max(1, EXACT_VALUES // self.x.shape[1])
+        step = chunk  # doubles, so the remaining pairs are looked up a few times only
+        while i.size:
+            apart = self.forest.find(i) != self.forest.find(j)
+            same = ~apart & (s >= self.cut)
+            self._raise(i[same], j[same], s[same])
+            i, j, s = i[apart], j[apart], s[apart]
+            for at in range(0, min(step, i.size), chunk):
+                a, b = i[at : min(at + chunk, step)], j[at : min(at + chunk, step)]
+                exact = np.einsum("ij,ij->i", self.x[a], self.x[b], dtype=np.float64).astype(np.float32)
+                ok = exact >= self.cut
+                self._join(a[ok], b[ok], exact[ok])
+            i, j, s = i[step:], j[step:], s[step:]
+            step *= 2
+
+    def _join(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
         self.forest.union(i, j)
+        self._raise(i, j, s)
+
+    def _raise(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
         np.maximum.at(self.row_max, i, s)
         np.maximum.at(self.row_max, j, s)
 
@@ -407,10 +436,10 @@ def components(
     cut = np.float32(threshold - TOL)
     groups = scan_pairs(
         both,
-        float(cut),
+        float(cut) - product_error(d),
         blocks_v,
         blocks_h,
-        lambda: _Groups(n + n_ref),
+        lambda: _Groups(both, cut),
         device=device,
         max_elements=max_elements,
         notes=notes,

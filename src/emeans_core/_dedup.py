@@ -16,8 +16,8 @@ import numpy as np
 
 from emeans_core import _backend
 from emeans_core._blocks import CHECK_NAMES, components
-from emeans_core._dedup_core import KEPT, TIE_BREAKS, decode_ref, leader_dedup
-from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, where
+from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
+from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, product_error, where
 
 _MAX_RESPLIT_ROUNDS = 4
 
@@ -122,7 +122,8 @@ def match_external(
 
     Row ``i`` matches when its best similarity to ``candidates[i]`` (an ``(m_i, d)`` matrix, possibly
     empty: typically the vectors a vector store returned for that row) is at least ``threshold``,
-    up to FP32 rounding (``threshold - 1e-6``, as in ``dedup``). Ties go to the earlier candidate.
+    up to FP32 rounding (``threshold - 1e-6``, and similarities near it are computed again in float64, as
+    in ``dedup``). Ties go to the earlier candidate.
 
     Args:
         x: ``(n, d)`` finite rows (raw: they are normalised here); NaN or infinite values raise.
@@ -143,6 +144,7 @@ def match_external(
     sims = np.zeros(n, dtype=np.float32)
     ids: list[str | None] = [None] * n
     unit = l2_normalize(raw)
+    cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
         vecs = np.asarray(found, dtype=np.float32)
         if vecs.size == 0:
@@ -158,9 +160,13 @@ def match_external(
             bad = np.flatnonzero(~np.isfinite(vecs).all(axis=1))[:10].tolist()
             msg = f"match_external: row {i} has candidate vectors with NaN or infinite values at {bad}"
             raise ValueError(msg)
-        s = l2_normalize(vecs) @ unit[i]
+        cands = l2_normalize(vecs)
+        s = cands @ unit[i]
+        near = np.flatnonzero(np.abs(s - cut) <= band)
+        if near.size:
+            s[near] = np.einsum("ij,j->i", cands[near], unit[i], dtype=np.float64)
         a = int(s.argmax())
-        if s[a] >= threshold - 1e-6:
+        if s[a] >= cut:
             matched[i] = True
             sims[i] = min(1.0, float(s[a]))
             ids[i] = candidate_ids[i][a]
@@ -715,10 +721,13 @@ def find_probes(
         try:
             near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu", precision=precision)
         except Exception as error:  # the CPU takes over, from here on; its lookup needs less host memory too
-            _backend.warn_once(f"gpu-probes:{op}", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
+            what = "GPU neighbour-cluster lookup failed"
+            if _backend.host_memory_message(error) is not None:
+                what = "the host ran out of memory during the GPU neighbour-cluster lookup"
+            _backend.warn_once(f"gpu-probes:{op}", "%s (%s); using the CPU", what, error)
             info["check_device"] = "cpu"
             info["check_fallback_code"] = _backend.check_error_code(error)
-            info["check_fallback_reason"] = f"GPU neighbour-cluster lookup failed ({type(error).__name__}: {error})"
+            info["check_fallback_reason"] = f"{what} ({type(error).__name__}: {error})"
         if near is None:  # outside the except block, whose traceback holds the lookup's tensors
             _backend.release_gpu_memory()
     if near is None:

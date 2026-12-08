@@ -5,6 +5,8 @@ earlier kept row (or to a reference row, which counts as earlier than every inpu
 one of its probe clusters is at least ``threshold``; that kept row absorbs it. Only rows that
 are kept can absorb, so every drop is backed by an FP32 similarity >= threshold. A
 near-duplicate in a cluster that was not probed is missed (kept), never wrongly dropped.
+Similarities within the rounding of an FP32 product of the threshold are computed again in float64, so
+the CPU and the GPU decide them the same way.
 
 Memory is bounded: similarities are computed block by block against tiles of kept rows,
 never as an N x N matrix.
@@ -15,6 +17,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+from emeans_core._vectors import EXACT_VALUES, product_error
 
 if TYPE_CHECKING:
     from emeans_core._backend import MemoryBudget
@@ -325,7 +329,7 @@ def _by_row(
     if found is None:
         found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
     parts, trunc, dense = found
-    if not parts and not dense:
+    if not parts and not dense and not trunc:  # a truncated list can lose all it holds to ``_verify``
         return
 
     group_lo = np.full(n, -1, dtype=np.int64)
@@ -356,7 +360,7 @@ def _by_row(
         else:
             queue = t_rows[t_labs == c]
             queue = queue[np.argsort(pos[queue], kind="stable")]
-        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile)
+        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile, cut)
     searcher_rows = np.zeros(n, dtype=bool)
     if searchers:
         searched = np.fromiter(searchers, dtype=np.int64)
@@ -414,12 +418,15 @@ class _KeptSearch:
     resolution pass appends them), so it only holds rows that lead every later row. The next
     ``batch`` searching rows are compared with the whole store in one tiled matrix product (a
     snapshot); rows stored since the snapshot are compared one searching row at a time, until more
-    than ``refresh`` of them call for a new snapshot."""
+    than ``refresh`` of them call for a new snapshot. A best similarity too near ``cut`` for an FP32
+    product to decide is computed again in float64, with every kept row that near."""
 
     __slots__ = (
+        "band",
         "batch",
         "best_code",
         "best_sim",
+        "cut",
         "pos",
         "queue",
         "queue_pos",
@@ -431,8 +438,16 @@ class _KeptSearch:
     )
 
     def __init__(
-        self, x: np.ndarray, store: _Kept, queue: np.ndarray, pos: np.ndarray, tile: int, batch: int = 256
+        self,
+        x: np.ndarray,
+        store: _Kept,
+        queue: np.ndarray,
+        pos: np.ndarray,
+        tile: int,
+        cut: np.float32,
+        batch: int = 256,
     ) -> None:
+        self.cut, self.band = float(cut), product_error(x.shape[1])
         self.x, self.store, self.queue, self.pos, self.tile = x, store, queue, pos, tile
         self.queue_pos = pos[queue]
         self.batch, self.refresh = batch, 4 * batch
@@ -455,6 +470,14 @@ class _KeptSearch:
             k = int(np.argmax(sims))
             if float(sims[k]) > s:  # later rows win only when strictly better
                 s, k_code = float(sims[k]), int(store.codes[self.snap + k])
+        if abs(s - self.cut) <= self.band:
+            # Another product can round otherwise: twice the band holds every row that could reach the cut.
+            sims = store.mat[: store.count] @ self.x[j]
+            near = np.flatnonzero(sims >= self.cut - 2 * self.band)
+            if near.size:
+                exact = np.einsum("ij,j->i", store.mat[near], self.x[j], dtype=np.float64).astype(np.float32)
+                k = int(np.argmax(exact))
+                s, k_code = float(exact[k]), int(store.codes[near[k]])
         return s, k_code
 
 
@@ -509,6 +532,7 @@ def _candidate_pass(
     input row)`` parts, the (row, cluster) lists that were truncated to ``top``, and the dense
     clusters, left to the resolution pass."""
     pos = index.pos
+    low = np.float32(float(cut) - product_error(x.shape[1]))  # ``_verify`` applies the cut
     parts: list[tuple[np.ndarray, ...]] = []
     trunc: list[tuple[np.ndarray, np.ndarray]] = []
     dense: set[int] = set()
@@ -532,11 +556,12 @@ def _candidate_pass(
                 continue
             if gpu is not None:
                 q_args = (gpu.rows(qi), gpu.tensor(pos[qi]))
-                r, j, sv, total = _candidates(*q_args, mat, mem_key, limit, cut, tile, top, gpu)
-                if gpu.verify and len(r):
-                    r, j, sv = _verify(x, qi, r, j, store, mem_input, cut)
+                r, j, sv, total = _candidates(*q_args, mat, mem_key, limit, low, tile, top, gpu)
             else:
-                r, j, sv, total = _candidates(x[qi], pos[qi], mat, mem_key, limit, cut, tile, top)
+                r, j, sv, total = _candidates(x[qi], pos[qi], mat, mem_key, limit, low, tile, top)
+            if len(r):
+                every = gpu is not None and gpu.verify
+                r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every)
             over = np.flatnonzero(total > top)
             if len(queries) > block and 4 * len(over) > len(qi):
                 # Most lists overflow: a pile of near-identical rows. Comparing every pair would be
@@ -558,21 +583,26 @@ def _verify(
     qi: np.ndarray,
     r: np.ndarray,
     j: np.ndarray,
+    sv: np.ndarray,
     store: _Kept | None,
     mem_input: np.ndarray,
     cut: np.float32,
-    chunk: int = 65536,
+    *,
+    every: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Recompute GPU similarities in FP32 on the CPU (used when torch may run reduced-precision
-    matrix products, such as TF32) and drop pairs below ``cut``."""
-    sv = np.empty(len(r), dtype=np.float32)
-    for c0 in range(0, len(r), chunk):
-        jj = j[c0 : c0 + chunk]
+    """Compute the similarities near ``cut`` again in float64 (``every`` one when torch may run
+    reduced-precision matrix products, such as TF32) and drop the pairs below ``cut``."""
+    near = np.arange(len(r)) if every else np.flatnonzero(np.abs(sv - cut) <= product_error(x.shape[1]))
+    sv = sv.astype(np.float32)  # a copy
+    chunk = max(1, EXACT_VALUES // x.shape[1])
+    for c0 in range(0, len(near), chunk):
+        at = near[c0 : c0 + chunk]
+        jj = j[at]
         rows = mem_input[jj]
         filed = x[np.maximum(rows, 0)]
         if store is not None and (rows < 0).any():
             filed[rows < 0] = store.mat[jj[rows < 0]]
-        sv[c0 : c0 + chunk] = np.einsum("ij,ij->i", x[qi[r[c0 : c0 + chunk]]], filed)
+        sv[at] = np.einsum("ij,ij->i", x[qi[r[at]]], filed, dtype=np.float64)
     keep = sv >= cut
     return r[keep], j[keep], sv[keep]
 

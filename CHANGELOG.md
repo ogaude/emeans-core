@@ -19,6 +19,15 @@ the minor version.
 
 - `dedup(types=...)` compared rows whose type names differ only by trailing NUL characters, and one long
   type name took its width in memory for every row.
+- `dedup` decides pairs near the threshold by a similarity computed again in float64, with both groupings and on
+  both devices. Rounding made it keep exact duplicates at `threshold=1.0`: 16 of 6,000 at 768 dimensions on a
+  GPU, all 2,000 for rows of signs, and about a quarter of rows of zeros and ones on the CPU too. "Near" is the rounding bound
+  of an FP32 product, 4.8e-5 at 768 dimensions: results can change for pairs that close to the threshold, and
+  an input where most pairs are that close takes much longer (12,000 such rows: 16 to 46 s instead of less than 1 s).
+- `match_external` does the same: it missed exact copies at `threshold=1.0` (with 2 candidates at 3,072
+  dimensions, every row of signs).
+- `check_fallback_code` is `"host_memory"` when the host, not the GPU, ran out of memory during the
+  neighbour-cluster lookup.
 - `nearest_centroids(precision="fp16")` frees each chunk's scores before the next one, about 1 GB less GPU
   memory at its peak.
 - `dedup`'s check on a GPU raises `MemoryError` when the host runs out of memory, instead of reporting a GPU
