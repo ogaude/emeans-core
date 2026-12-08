@@ -15,6 +15,14 @@ the minor version.
   pair) and `types`, and runs on the CPU or the GPU. 200,000 x 768 rows in 20,000 given clusters took
   1.7 s on an RX 9060 XT and 25 s on the CPU (not recorded in BENCHMARKS.md).
 
+### Changed
+
+- Comparing every pair is faster: `dedup(grouping="components")` with `exact=True` or a large cluster splits
+  both sides of the comparison instead of copying the whole cluster for every few rows. 200,000 x 256 rows
+  took 27 s instead of 118 s on the CPU and 3.2 s instead of 7.0 s on an RX 9060 XT (not recorded in
+  BENCHMARKS.md). Scores can differ in their last bits (by up to about 1e-6 in these runs); the
+  groups were the same in every comparison made.
+
 ### Fixed
 
 - `dedup(types=...)` compared rows whose type names differ only by trailing NUL characters, and one long

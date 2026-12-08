@@ -12,6 +12,7 @@ blocking), with a union-find: memory stays linear in the rows, however many pair
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Protocol, TypeVar
 
@@ -129,9 +130,13 @@ class BlockSimilarities:
         rows, cols = _check_blocks(rows, cols, len(self.x))
         sims = self.similarities(rows, cols)
         if self.torch is None:
-            hit = (sims >= self.threshold) & (rows >= 0)[:, :, None] & (cols >= 0)[:, None, :]
-            b, r, c = np.nonzero(hit)
-            vals = sims[b, r, c]
+            hit = sims >= self.threshold
+            for real in ((rows >= 0)[:, :, None], (cols >= 0)[:, None, :]):
+                if not real.all():
+                    hit &= real
+            at = np.flatnonzero(hit)  # many times faster than nonzero on three dimensions
+            b, r, c = np.unravel_index(at, hit.shape)
+            vals = sims.reshape(-1)[at]
         else:
             torch = self.torch
             rt, ct = torch.from_numpy(rows).to("cuda"), torch.from_numpy(cols).to("cuda")
@@ -205,19 +210,30 @@ def _cluster_blocks(
     """The (visitors, filed) blocks of one cluster, as views. Visitors from other clusters
     (``others``) meet every filed row; a chunk of the cluster's own members (sorted) meets the
     reference rows and the members from the chunk's first one on: a pair of members is computed
-    once, not twice."""
+    once, not twice. The filed rows of a large cluster are split too: with all of them in each
+    block, few visitors fit, and gathering the filed rows costs more than the product."""
     blocks_v: list[Parts] = []
     blocks_h: list[Parts] = []
     filed_size = refs.size + members.size
     if filed_size == 0:
         return blocks_v, blocks_h
-    step = max(1, min(max_elements // filed_size, max_elements // (2 * d)))
+    side = max(1, min(math.isqrt(max_elements), max_elements // (2 * d)))
+    step = max(1, min(max_elements // min(filed_size, side), max_elements // (2 * d)))
+
+    def add(visitors: np.ndarray, filed: Parts) -> None:
+        if filed_size <= side:
+            blocks_v.append((visitors,))
+            blocks_h.append(filed)
+            return
+        for part in filed:
+            for h0 in range(0, part.size, side):
+                blocks_v.append((visitors,))
+                blocks_h.append((part[h0 : h0 + side],))
+
     for s0 in range(0, others.size, step):
-        blocks_v.append((others[s0 : s0 + step],))
-        blocks_h.append((refs, members))
+        add(others[s0 : s0 + step], (refs, members))
     for s0 in range(0, members.size, step):
-        blocks_v.append((members[s0 : s0 + step],))
-        blocks_h.append((refs, members[s0:]))
+        add(members[s0 : s0 + step], (refs, members[s0:]))
     return blocks_v, blocks_h
 
 
