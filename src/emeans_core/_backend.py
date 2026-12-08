@@ -1203,13 +1203,14 @@ def check_error_code(error: BaseException) -> str:
     return "gpu_memory" if _is_out_of_memory(error) or "out of memory" in str(error).lower() else "gpu_error"
 
 
-def raise_host_memory(error: BaseException) -> None:
-    """Raise ``MemoryError`` when ``error`` is the host running out of memory (numpy's error, or torch's
-    ``RuntimeError`` for it): not a GPU failure, and the CPU needs as much."""
-    if isinstance(error, MemoryError):
-        raise error
-    if "DefaultCPUAllocator" in str(error):
-        raise MemoryError(str(error)) from error
+def host_memory_message(error: BaseException) -> str | None:
+    """The message of ``error`` when it is the host running out of memory (numpy's error, or torch's
+    ``RuntimeError`` for it), otherwise ``None``. Callers raise a new ``MemoryError`` with it once they have
+    left their except block and released the GPU memory: the traceback of ``error`` holds the arrays of the
+    step that failed."""
+    if isinstance(error, MemoryError) or "DefaultCPUAllocator" in str(error):
+        return str(error) or "the host ran out of memory"
+    return None
 
 
 def release_gpu_memory() -> None:

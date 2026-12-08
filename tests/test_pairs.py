@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import tracemalloc
 from typing import Any
 
@@ -359,10 +361,15 @@ def test_the_fp16_lookup_stays_within_its_bound(m: int) -> None:
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
-@pytest.mark.parametrize("d", [8, 384, 768])
-def test_exact_duplicates_reach_a_threshold_of_one(d: int, device: str) -> None:
+@pytest.mark.parametrize(
+    ("d", "values"),
+    [(8, "normal"), (384, "normal"), (768, "normal"), (3072, "signs"), (3072, "bits"), (8192, "bits")],
+)
+def test_exact_duplicates_reach_a_threshold_of_one(d: int, values: str, device: str) -> None:
     rng = np.random.default_rng(d)
     half = rng.standard_normal((700, d), dtype=np.float32)
+    if values != "normal":  # entries of equal size: the roundings of a product add up
+        half = np.where(half > 0, np.float32(1), np.float32(-1 if values == "signs" else 0))
     x = np.concatenate([half, half])
     k = 6
     blocking = (rng.integers(0, k, len(x)), rng.standard_normal((k, d), dtype=np.float32))
@@ -406,12 +413,60 @@ def test_host_memory_is_not_a_gpu_failure(
     monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
     monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
     x = blobs(3, 20)
-    if step == "lookup":
+    if step == "lookup":  # the CPU lookup needs less
+        blocking = (np.repeat([0, 1, 2], 20), x[::20])
+        want = connected_pairs(x, 0.9, device="cpu", blocking=blocking)
+        real = _backend.nearest_centroids
+
+        def lookup(*args: Any, **kwargs: Any) -> Any:
+            return full() if kwargs.get("backend") == "gpu" else real(*args, **kwargs)
+
+        monkeypatch.setattr(_backend, "nearest_centroids", lookup)
+        got = connected_pairs(x, 0.9, device="gpu", blocking=blocking)
+        assert got.group.tolist() == want.group.tolist()
+        assert got.info["check_device"] == "cpu"
+        assert "9 GiB" in got.info["check_fallback_reason"]
         monkeypatch.setattr(_backend, "nearest_centroids", full)
-        with pytest.raises(MemoryError, match="9 GiB"):
-            connected_pairs(x, 0.9, device="gpu", blocking=(np.repeat([0, 1, 2], 20), x[::20]))
+        with pytest.raises(type(error), match="9 GiB"):
+            connected_pairs(x, 0.9, device="gpu", blocking=blocking)
         return
     monkeypatch.setattr(_dedup_core, "_GpuSims", full)
     monkeypatch.setattr(_blocks, "BlockSimilarities", full)
     with pytest.raises(MemoryError, match="9 GiB"):
         dedup(x, exact=True, device="gpu", grouping=step)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("step", ["pairs", "leader", "components"])
+def test_a_caught_host_memory_error_leaves_nothing_allocated(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    torch = _backend._torch()
+    x = np.random.default_rng(0).standard_normal((40_000, 256), dtype=np.float32)  # 41 MB
+
+    def run() -> None:
+        if step == "pairs":
+            connected_pairs(x, 0.0, device="gpu")
+        else:
+            dedup(x, threshold=0.01, exact=True, grouping=step, device="gpu")
+
+    def full(*args: Any, **kwargs: Any) -> None:
+        raise MemoryError("Unable to allocate 9 GiB")
+
+    connected_pairs(x[:2000], 0.9, device="gpu")  # the workspace torch keeps for products
+    monkeypatch.setattr(_pairs._PairStats, "add", full)
+    monkeypatch.setattr(_blocks._Groups, "add", full)
+    monkeypatch.setattr(_dedup_core._GpuSims, "tile", full)
+    gc.collect()
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_reserved()
+    gc.disable()  # freed without the cyclic collector
+    tracemalloc.start()
+    try:
+        with contextlib.suppress(MemoryError):
+            run()
+            pytest.fail("no MemoryError")
+        left = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert left < 5e6
+    assert torch.cuda.memory_reserved() <= before

@@ -305,19 +305,23 @@ def _by_row(
                 notes["check_fallback_code"], notes["check_fallback_reason"] = "gpu_memory", refused
         else:
             gpu: _GpuSims | None = None
+            host_memory: str | None = None
             try:
                 gpu = _GpuSims(x)
                 found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, gpu)
                 exact_lists = not gpu.verify
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
-                _backend.raise_host_memory(error)
-                _backend.warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
-                if notes is not None:
-                    notes["check_fallback_code"] = _backend.check_error_code(error)
-                    notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
+                host_memory = _backend.host_memory_message(error)
+                if host_memory is None:
+                    _backend.warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
+                    if notes is not None:
+                        notes["check_fallback_code"] = _backend.check_error_code(error)
+                        notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
             gpu = None  # the resolution pass runs on the CPU: free the uploaded rows before it
             if found is None:  # outside the except block, whose traceback holds the check's tensors
                 _backend.release_gpu_memory()
+            if host_memory is not None:  # the CPU needs as much
+                raise MemoryError(host_memory)
     if found is None:
         found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
     parts, trunc, dense = found

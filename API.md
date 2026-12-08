@@ -112,7 +112,7 @@ GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=Tr
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer; from 0.2.4, the host running
-out of memory raises `MemoryError` instead), reported in
+out of memory during the check raises `MemoryError` instead, once the GPU memory is released), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
 reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
 measured on ROCm). A
@@ -234,7 +234,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `x` | | `(n, d)` embeddings, normalised here |
-| `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5) are computed again in float64, so identical rows reach 1 |
+| `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
 | `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair |
 | `neighbor_clusters` | `2` | How many other clusters, with `blocking` |
 | `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32 |
@@ -246,8 +246,10 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 
 Without listed pairs, or with a fixed `list_pairs_up_to`, memory follows the number of rows (times the
 clusters each is compared in), however many pairs there are, plus one batch of at most about 17 million pairs (1 to 2 GB when all are similar). Time follows the number of pairs compared: a large pile of near-identical rows costs every
-pair of its rows. Pairs within 2e-5 of the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
-of two equally similar rows is `partner`. Which pairs reach the threshold does not depend on the device.
+pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
+of two equally similar rows is `partner`. Which of the compared pairs reach the threshold does not depend on the device. With `blocking`, the
+neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
+compare different pairs.
 
 Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
 values, all-zero rows (unless kept), `ids` or `types` of the wrong length and a malformed `blocking`;

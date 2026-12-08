@@ -714,8 +714,7 @@ def find_probes(
     if gpu and refused is None:
         try:
             near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu", precision=precision)
-        except Exception as error:  # as for the check itself: the CPU takes over, from here on
-            _backend.raise_host_memory(error)
+        except Exception as error:  # the CPU takes over, from here on; its lookup needs less host memory too
             _backend.warn_once(f"gpu-probes:{op}", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"
             info["check_fallback_code"] = _backend.check_error_code(error)

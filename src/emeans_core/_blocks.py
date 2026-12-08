@@ -317,12 +317,15 @@ def scan_pairs(
             try:
                 return scan(BlockSimilarities(x, cut, device="gpu"))
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
-                _backend.raise_host_memory(error)
-                _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
-                if notes is not None:
-                    notes["check_fallback_code"] = _backend.check_error_code(error)
-                    notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
+                host_memory = _backend.host_memory_message(error)
+                if host_memory is None:
+                    _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
+                    if notes is not None:
+                        notes["check_fallback_code"] = _backend.check_error_code(error)
+                        notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
             _backend.release_gpu_memory()  # outside the except block, whose traceback holds the check's tensors
+            if host_memory is not None:  # the CPU needs as much
+                raise MemoryError(host_memory)
     return scan(BlockSimilarities(x, cut))
 
 

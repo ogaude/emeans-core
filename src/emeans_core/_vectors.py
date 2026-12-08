@@ -60,6 +60,13 @@ ZERO_ROWS: tuple[str, ...] = ("raise", "keep")
 """Values of ``l2_normalize``'s ``zero_rows``."""
 
 
+def product_error(d: int) -> float:
+    """Bound on the difference between an FP32 inner product of two unit rows and their cosine similarity:
+    ``d`` roundings of at most 2^-24 each, whatever the order of the sum, and the rounding of the norms.
+    Products on a GPU come within a factor of 10 of it for rows with entries of equal size."""
+    return 1.01 * d * 2.0**-24 + 2e-6
+
+
 def l2_normalize(
     x: np.ndarray,
     *,

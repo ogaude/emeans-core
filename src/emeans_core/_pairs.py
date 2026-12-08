@@ -12,7 +12,7 @@ import numpy as np
 from emeans_core import _backend
 from emeans_core._blocks import Parts, _cluster_blocks, _Forest, scan_pairs
 from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes, type_codes
-from emeans_core._vectors import ZERO_ROWS, l2_normalize, where
+from emeans_core._vectors import ZERO_ROWS, l2_normalize, product_error, where
 
 _OP = "connected_pairs"
 _MAX_ELEMENTS = 1 << 24
@@ -25,8 +25,12 @@ _CHECKED_CELLS = 1 << 20
 _EXACT_VALUES = 1 << 22
 """Values per side gathered at a time to compute similarities near the threshold again."""
 _BAND = 2e-5
-"""Similarities this close to the threshold are computed again: well above the rounding of an FP32 product,
-which depends on the position of the rows in their block."""
+"""Similarities this close to the threshold, or within ``product_error`` when that is more, are computed
+again: the rounding of an FP32 product depends on the device and on the position of the rows in their block."""
+
+
+def _band(d: int) -> float:
+    return max(_BAND, product_error(d))
 
 
 @dataclass
@@ -55,12 +59,12 @@ class PairGroups:
 class _PairStats:
     """The sink of ``connected_pairs``. The blocks can hold a pair twice: in a chunk of one cluster, or
     in both rows' clusters when each visits the other's. ``add`` keeps one of the two, so that every
-    figure comes from the same similarity. The scan goes down to ``cut - _BAND``, and the pairs near
+    figure comes from the same similarity. The scan goes down to ``cut - band``, and the pairs near
     ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i)."""
 
     def __init__(self, x: np.ndarray, cut: np.float32, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
         n = len(own)
-        self.x, self.cut = x, cut
+        self.x, self.cut, self.band = x, cut, _band(x.shape[1])
         self.squares = np.full(n, np.nan)  # squared norms in float64, computed when needed
         self.content: np.ndarray | None = None
         self.recomputed = 0
@@ -84,7 +88,7 @@ class _PairStats:
             part = back[at : at + step]
             keep[part] = ~(self.probes[j[part]] == self.own[i[part]][:, None]).any(axis=1)
         i, j, s = i[keep], j[keep], s[keep]
-        near = np.flatnonzero(np.abs(s - self.cut) <= _BAND)
+        near = np.flatnonzero(np.abs(s - self.cut) <= self.band)
         s[near] = self._cosines(i[near], j[near])
         s = np.clip(s, -1.0, 1.0)
         keep = s >= self.cut
@@ -329,7 +333,7 @@ def connected_pairs(
         blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
         stats = scan_pairs(
             unit,
-            float(cut) - _BAND,
+            float(cut) - _band(d),
             blocks_v,
             blocks_h,
             lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to),
