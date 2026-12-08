@@ -12,14 +12,16 @@ blocking), with a union-find: memory stays linear in the rows, however many pair
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
-from typing import Any
+from collections.abc import Callable, Iterator, Sequence
+from typing import Any, Protocol, TypeVar
 
 import numpy as np
 
 from emeans_core import _backend
 
 KEPT = -1
+CHECK_NAMES = {"dedup": "the duplicate check", "connected_pairs": "the pair comparison"}
+"""What messages call the comparison each public function makes."""
 _CELL_BYTES = 64
 """Bound on the bytes per cell of a GPU block: similarities and masks (about 8) and, if every cell is a
 pair, two sets of three int64 indexes (48) and the values read back (4)."""
@@ -267,6 +269,79 @@ class _Forest:
             np.minimum.at(self.parent, np.maximum(ra, rb), np.minimum(ra, rb))
 
 
+class PairSink(Protocol):
+    """Takes the pairs of a scan, one batch at a time."""
+
+    def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None: ...
+
+
+_Sink = TypeVar("_Sink", bound=PairSink)
+
+
+def scan_pairs(
+    x: np.ndarray,
+    cut: float,
+    blocks_v: Sequence[Parts],
+    blocks_h: Sequence[Parts],
+    start: Callable[[], _Sink],
+    *,
+    device: str,
+    max_elements: int,
+    notes: dict[str, Any] | None,
+    budget: _backend.MemoryBudget | None,
+    op: str = "dedup",
+) -> _Sink:
+    """Give every pair of the blocks at or above ``cut`` to a sink from ``start()``, and return it. A
+    GPU scan over the memory budget, or that fails, runs on the CPU from the beginning, with a new sink
+    (``notes`` gets the reason). Running out of host memory raises: the CPU scan needs as much."""
+
+    def scan(sims: BlockSimilarities) -> _Sink:
+        sink = start()
+        for vi, hi in _pack(blocks_v, blocks_h, x.shape[1], max_elements):
+            i, j, s = sims.pairs(vi, hi)
+            if i.size:
+                sink.add(i, j, s)
+        return sink
+
+    if device == "gpu":
+        refused = _backend.check_memory_refusal(
+            CHECK_NAMES[op],
+            lambda torch: _pairs_bytes(torch, x, blocks_v, blocks_h, max_elements),
+            budget,
+            op,
+        )
+        if refused is not None:
+            if notes is not None:
+                notes["check_fallback_code"], notes["check_fallback_reason"] = "gpu_memory", refused
+        else:
+            try:
+                return scan(BlockSimilarities(x, cut, device="gpu"))
+            except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
+                host_memory = _backend.host_memory_message(error)
+                if host_memory is None:
+                    _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
+                    if notes is not None:
+                        notes["check_fallback_code"] = _backend.check_error_code(error)
+                        notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
+            _backend.release_gpu_memory()  # outside the except block, whose traceback holds the check's tensors
+            if host_memory is not None:  # the CPU needs as much
+                raise MemoryError(host_memory)
+    return scan(BlockSimilarities(x, cut))
+
+
+class _Groups:
+    """The sink of ``components``: the groups, and each row's highest similarity."""
+
+    def __init__(self, n: int) -> None:
+        self.forest = _Forest(n)
+        self.row_max = np.full(n, -np.inf, dtype=np.float32)
+
+    def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
+        self.forest.union(i, j)
+        np.maximum.at(self.row_max, i, s)
+        np.maximum.at(self.row_max, j, s)
+
+
 def components(
     x: np.ndarray,
     order: np.ndarray,
@@ -330,41 +405,18 @@ def components(
         blocks_h += bh
 
     cut = np.float32(threshold - TOL)
-    forest = _Forest(n + n_ref)
-    row_max = np.full(n + n_ref, -np.inf, dtype=np.float32)
-
-    def scan(sims: BlockSimilarities) -> None:
-        for vi, hi in _pack(blocks_v, blocks_h, d, max_elements):
-            i, j, s = sims.pairs(vi, hi)
-            if i.size == 0:
-                continue
-            forest.union(i, j)
-            np.maximum.at(row_max, i, s)
-            np.maximum.at(row_max, j, s)
-
-    done = False
-    if device == "gpu":
-        refused = _backend.check_memory_refusal(
-            "the duplicate check", lambda torch: _pairs_bytes(torch, both, blocks_v, blocks_h, max_elements), budget
-        )
-        if refused is not None:
-            if notes is not None:
-                notes["check_fallback_code"], notes["check_fallback_reason"] = "gpu_memory", refused
-        else:
-            try:
-                scan(BlockSimilarities(both, float(cut), device="gpu"))
-                done = True
-            except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
-                _backend.warn_once("gpu-components", "GPU pair check failed (%s); using the CPU", error)
-                if notes is not None:
-                    notes["check_fallback_code"] = _backend.check_error_code(error)
-                    notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
-            if not done:  # outside the except block, whose traceback holds the check's tensors
-                _backend.release_gpu_memory()
-                forest = _Forest(n + n_ref)
-                row_max[:] = -np.inf
-    if not done:
-        scan(BlockSimilarities(both, float(cut)))
+    groups = scan_pairs(
+        both,
+        float(cut),
+        blocks_v,
+        blocks_h,
+        lambda: _Groups(n + n_ref),
+        device=device,
+        max_elements=max_elements,
+        notes=notes,
+        budget=budget,
+    )
+    forest, row_max = groups.forest, groups.row_max
 
     members = np.concatenate([np.arange(n_ref, dtype=np.int64), rows])
     roots = forest.find(members)

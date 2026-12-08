@@ -47,6 +47,8 @@ EXPECTED = {
     "Backend",
     "EnvInfo",
     "detect_environment",
+    "PairGroups",
+    "connected_pairs",
     "GpuRung",
     "clear_probe_cache",
     "default_rungs",

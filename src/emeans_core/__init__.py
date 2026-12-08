@@ -27,6 +27,7 @@ from emeans_core._dedup import (
     match_external,
 )
 from emeans_core._info import backend_info, fp32_matmul_reduced, nearest_centroids
+from emeans_core._pairs import PairGroups, connected_pairs
 from emeans_core._select import (
     Backend,
     EnvInfo,
@@ -54,6 +55,7 @@ __all__ = [
     "FitOutput",
     "GpuMemoryError",
     "GpuRung",
+    "PairGroups",
     "ReferenceVectors",
     "__version__",
     "as_matrix",
@@ -61,6 +63,7 @@ __all__ = [
     "clamp_k",
     "clear_probe_cache",
     "collect_env",
+    "connected_pairs",
     "dedup",
     "default_rungs",
     "detect_environment",

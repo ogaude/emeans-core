@@ -441,7 +441,8 @@ class GpuMemoryError(RuntimeError):
     estimate_bytes: int
     """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
     ``"bf16-centered"`` centre and labelling the rows (not with ``labels="train"``); in ``dedup``, also
-    the neighbour-cluster lookup or the duplicate check. The message names the step."""
+    the neighbour-cluster lookup or the duplicate check, and in ``connected_pairs`` that lookup or the
+    pair comparison. The message names the step."""
     limit_bytes: int
     """The budget: ``gpu_memory_fraction`` of the free GPU memory."""
 
@@ -1162,11 +1163,13 @@ class MemoryBudget(NamedTuple):
     strict: bool
 
 
-def check_memory_refusal(step: str, need: Callable[[Any], int], budget: MemoryBudget | None) -> str | None:
+def check_memory_refusal(
+    step: str, need: Callable[[Any], int], budget: MemoryBudget | None, op: str = "dedup"
+) -> str | None:
     """Why a step of the duplicate check must run on the CPU: its memory bound (``need(torch)``, in
     bytes) exceeds the budget and the CPU is allowed. ``None``: run it on the GPU. Raises
     ``GpuMemoryError`` over budget when the CPU is not allowed and the budget is strict. A bound that
-    cannot be computed never stops a check."""
+    cannot be computed never stops a check. ``op``: the public function, which warns once for itself."""
     if budget is None:
         return None
     try:
@@ -1184,7 +1187,7 @@ def check_memory_refusal(step: str, need: Callable[[Any], int], budget: MemoryBu
     )
     if budget.allow_cpu:
         reason = f"{detail}; used the CPU"
-        warn_once("gpu-check-memory", "%s", reason)  # details of later refusals: info["check_fallback_reason"]
+        warn_once(f"gpu-check-memory:{op}", "%s", reason)  # details of later refusals: info["check_fallback_reason"]
         return reason
     if budget.strict:
         msg = f"{detail}; not run (gpu_memory_strict=True and the CPU fallback is off)"
@@ -1200,16 +1203,31 @@ def check_error_code(error: BaseException) -> str:
     return "gpu_memory" if _is_out_of_memory(error) or "out of memory" in str(error).lower() else "gpu_error"
 
 
+def host_memory_message(error: BaseException) -> str | None:
+    """The message of ``error`` when it is the host running out of memory (numpy's error, or torch's
+    ``RuntimeError`` for it), otherwise ``None``. Callers raise a new ``MemoryError`` with it once they have
+    left their except block and released the GPU memory: the traceback of ``error`` holds the arrays of the
+    step that failed."""
+    if isinstance(error, MemoryError) or "DefaultCPUAllocator" in str(error):
+        return str(error) or "the host ran out of memory"
+    return None
+
+
 def release_gpu_memory() -> None:
     """Return the memory torch's allocator holds unused to the driver. Never raises."""
     with contextlib.suppress(Exception):
         _torch().cuda.empty_cache()
 
 
-def lookup_bytes(torch: Any, n: int, d: int, k: int, m: int, chunk: int = _LOOKUP_CHUNK) -> int:
-    """Bound on the GPU memory ``nearest_centroids(backend="gpu")`` allocates (FP32)."""
+def lookup_bytes(
+    torch: Any, n: int, d: int, k: int, m: int, chunk: int = _LOOKUP_CHUNK, precision: str = "fp32"
+) -> int:
+    """Bound on the GPU memory ``nearest_centroids(backend="gpu")`` allocates, for unit rows."""
     from emeans_core import _assign
 
+    if precision == "fp16":
+        rows = min(n, _fp16_chunk_rows(d, k))  # float16 rows and scores, then (value, id) of the nearest
+        return 2 * k * d + rows * (2 * d + 2 * k + 24 * m) + _LABEL_FIXED_BYTES_OTHER
     rows = min(n, chunk)
     total = 4 * k * d + 2 * 4 * rows * d + _LABEL_FIXED_BYTES_OTHER  # a chunk is uploaded before the last is freed
     if not fp32_matmul_reduced(torch):
@@ -1451,4 +1469,5 @@ def _nearest_centroids_fp16(x: np.ndarray, centroids: np.ndarray, m: int, *, che
         else:
             picked = torch.topk(scores, m, dim=1).indices
         out[begin : begin + step] = picked.cpu().numpy()
+        del scores, picked  # before the next chunk's are allocated
     return out

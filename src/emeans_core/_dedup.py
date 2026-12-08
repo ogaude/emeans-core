@@ -15,7 +15,7 @@ from typing import Any, Literal
 import numpy as np
 
 from emeans_core import _backend
-from emeans_core._blocks import components
+from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, decode_ref, leader_dedup
 from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, where
 
@@ -274,7 +274,8 @@ def dedup(
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
             kind is usable. Also whether a check over the memory budget goes to the CPU. A GPU duplicate
-            check that fails once started is always redone on the CPU (same FP32 answer, as in 0.1),
+            check that fails once started is redone on the CPU (same FP32 answer, as in 0.1), unless
+            the host ran out of memory (``MemoryError``),
             reported in ``info["check_fallback_code"]`` and ``info["check_fallback_reason"]``. Fallbacks are
             reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
@@ -285,7 +286,7 @@ def dedup(
             ``cpu_fallback`` allows it.
         gpu_memory_strict: Raise ``GpuMemoryError`` when one of them (a re-split included) needs more
             than that and may not use the CPU, instead of running on the GPU anyway. A check that fails
-            once started is still redone on the CPU.
+            once started is still redone on the CPU (but see ``cpu_fallback`` on host memory).
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -532,6 +533,13 @@ def _block(
     return labels, centroids, space, backend, info
 
 
+def type_codes(types: Sequence[Any]) -> tuple[np.ndarray, dict[str, int]]:
+    """Each row's type as a number, and the number of each type, compared as strings. A dict, not a numpy
+    string array, which drops trailing NULs and gives every row the width of the longest name."""
+    names: dict[str, int] = {}
+    return np.asarray([names.setdefault(str(t), len(names)) for t in types], dtype=np.int64), names
+
+
 def _by_type(
     s: _Settings,
     unit: np.ndarray,
@@ -548,27 +556,24 @@ def _by_type(
     follows its own rows and clusters, not the input's."""
     assert s.types is not None
     n = len(s.types)
-    in_types = np.asarray([str(t) for t in s.types], dtype=object)
-    ref_types = np.asarray(
-        []
-        if ref_x is None or s.reference is None
-        else [str(t) for t in ([] if s.reference.types is None else s.reference.types)],
-        dtype=object,
-    )
+    all_codes, names = type_codes(s.types)
+    ref_types = [] if ref_x is None or s.reference is None or s.reference.types is None else s.reference.types
+    ref_codes = np.asarray([names.get(str(t), -1) for t in ref_types], dtype=np.int64)
     absorber = np.full(n, KEPT, dtype=np.int64)
     score = np.zeros(n, dtype=np.float32)
-    names, codes = np.unique(in_types[order].astype(str), return_inverse=True)
+    codes = all_codes[order]
     by_type = np.argsort(codes, kind="stable")  # keeps keep order within a type
     bounds = np.searchsorted(codes[by_type], np.arange(len(names) + 1))
-    ref_names = ref_types.astype(str) if len(ref_types) else np.zeros(0, dtype=str)
-    ref_by = np.argsort(ref_names, kind="stable")
-    ref_sorted = ref_names[ref_by]
-    for code, t in enumerate(names):
+    ref_by = np.argsort(ref_codes, kind="stable")
+    ref_sorted = ref_codes[ref_by]
+    for code in range(len(names)):
         rows = order[by_type[bounds[code] : bounds[code + 1]]]
+        if not len(rows):  # every row of this type matched elsewhere
+            continue
         rx = rl = None
         ref_idx = np.zeros(0, dtype=np.int64)
-        if ref_x is not None and ref_labels is not None and len(ref_types):
-            lo, hi = np.searchsorted(ref_sorted, t, "left"), np.searchsorted(ref_sorted, t, "right")
+        if ref_x is not None and ref_labels is not None and len(ref_codes):
+            lo, hi = np.searchsorted(ref_sorted, code, "left"), np.searchsorted(ref_sorted, code, "right")
             ref_idx = np.sort(ref_by[lo:hi])
             rx, rl = ref_x[ref_idx], ref_labels[ref_idx]
         local = np.arange(len(rows), dtype=np.int64)
@@ -600,34 +605,50 @@ def _validate_gpu_device(s: _Settings) -> None:
 
 
 def _check_device(s: _Settings, work: float, info: dict[str, Any]) -> None:
+    if s.backend is not None:
+        info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
+    else:
+        choose_check_device(s.device, s.cpu_fallback, s.gpu_threshold, work, info)
+
+
+def choose_check_device(
+    device: str,
+    cpu_fallback: bool | None,
+    gpu_threshold: float,
+    work: float,
+    info: dict[str, Any],
+    op: str = "dedup",
+) -> None:
     """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
     device (exact or given blocking). A GPU ``device`` without a usable GPU of that kind raises, as in ``fit``,
     unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why)."""
-    if s.backend is not None:
-        info["check_device"] = "gpu" if s.backend.assignment_backend is not None else "cpu"
-    elif s.device in _backend.GPU_DEVICES:
-        problem = _backend.gpu_problem(s.device)
+    if device in _backend.GPU_DEVICES:
+        problem = _backend.gpu_problem(device)
         if problem is None:
             info["check_device"] = "gpu"
             return
         msg = problem
-        if not s.cpu_fallback:  # None means False with a GPU device, as in fit
+        if not cpu_fallback:  # None means False with a GPU device, as in fit
             raise RuntimeError(msg)
-        _backend.warn_once("dedup-no-gpu", "%s; the duplicate check runs on the CPU", msg)
+        _backend.warn_once(f"no-gpu:{op}", "%s; %s runs on the CPU", msg, CHECK_NAMES[op])
         info["check_device"] = "cpu"
         info["check_fallback_code"] = "no_gpu"
         info["check_fallback_reason"] = msg.split(" was requested but ", 1)[-1]
-    elif s.device == "auto" and work >= s.gpu_threshold and _backend.gpu_usable():
+    elif device == "auto" and work >= gpu_threshold and _backend.gpu_usable():
         info["check_device"] = "gpu"
     else:
         info["check_device"] = "cpu"
 
 
 def _memory_budget(s: _Settings) -> _backend.MemoryBudget:
+    return check_budget(s.device, s.cpu_fallback, s.gpu_memory_fraction, s.gpu_memory_strict)
+
+
+def check_budget(device: str, cpu_fallback: bool | None, fraction: float, strict: bool) -> _backend.MemoryBudget:
     """The budget of the duplicate check and its lookup: ``fit``'s rule (the CPU is allowed by
     ``cpu_fallback``, or with ``None`` by ``device="auto"``)."""
-    allow_cpu = s.device == "auto" if s.cpu_fallback is None else bool(s.cpu_fallback)
-    return _backend.MemoryBudget(float(s.gpu_memory_fraction), allow_cpu, bool(s.gpu_memory_strict))
+    allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
+    return _backend.MemoryBudget(float(fraction), allow_cpu, bool(strict))
 
 
 def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
@@ -657,27 +678,44 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
+    return find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+
+
+def find_probes(
+    unit: np.ndarray,
+    labels: np.ndarray,
+    centroids: np.ndarray,
+    neighbor_clusters: int,
+    gpu: bool,
+    budget: _backend.MemoryBudget,
+    info: dict[str, Any],
+    precision: Literal["fp32", "fp16"] = "fp32",
+    op: str = "dedup",
+) -> np.ndarray:
+    """The clusters each row is compared in: its own (column 0), then the nearest others. ``precision``
+    is that of a GPU lookup; the CPU's is FP32."""
     k = len(centroids)
-    m = min(s.neighbor_clusters, k - 1)
+    m = min(neighbor_clusters, k - 1)
     if m <= 0:
         return labels[:, None]
     near = None
     refused = None
-    if backend == "gpu":
+    if gpu:
         n, d = unit.shape
         refused = _backend.check_memory_refusal(
             "the neighbour-cluster lookup",
-            lambda torch: _backend.lookup_bytes(torch, n, d, k, m + 1),
-            _memory_budget(s),
+            lambda torch: _backend.lookup_bytes(torch, n, d, k, m + 1, precision=precision),
+            budget,
+            op,
         )
         if refused is not None:
             info["check_device"] = "cpu"
             info["check_fallback_code"], info["check_fallback_reason"] = "gpu_memory", refused
-    if backend == "gpu" and refused is None:
+    if gpu and refused is None:
         try:
-            near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu")
-        except Exception as error:  # as for the check itself: the CPU takes over, from here on
-            _backend.warn_once("gpu-probes", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
+            near = _backend.nearest_centroids(unit, centroids, m + 1, backend="gpu", precision=precision)
+        except Exception as error:  # the CPU takes over, from here on; its lookup needs less host memory too
+            _backend.warn_once(f"gpu-probes:{op}", "GPU neighbour-cluster lookup failed (%s); using the CPU", error)
             info["check_device"] = "cpu"
             info["check_fallback_code"] = _backend.check_error_code(error)
             info["check_fallback_reason"] = f"GPU neighbour-cluster lookup failed ({type(error).__name__}: {error})"

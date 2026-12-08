@@ -15,7 +15,7 @@ Contents:
 
 - [Device names](#device-names): `"cpu"`, `"auto"`, `"gpu"`, `"rocm"`, `"cuda"`
 - [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
-  `ReferenceVectors`, `match_external`, `ExternalMatches`
+  `ReferenceVectors`, `match_external`, `ExternalMatches`, `connected_pairs`, `PairGroups`
 - [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `GpuMemoryError`,
   `nearest_centroids`, `make_assigner`, `Assigner`
 - [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
@@ -91,7 +91,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
 | `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`) |
-| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU, unless the host ran out of memory |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -111,7 +111,8 @@ faster at that size than starting a GPU. A GPU device is still checked for it: w
 GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
-started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer), reported in
+started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer; from 0.2.4, the host running
+out of memory during the check raises `MemoryError` instead, once the GPU memory is released), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
 reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
 measured on ROCm). A
@@ -134,7 +135,7 @@ a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
 `GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate, or that of the duplicate
-check or its lookup, is over budget.
+check or its lookup, is over budget. `MemoryError` when the host runs out of memory during a GPU check.
 
 An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
 types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
@@ -212,6 +213,62 @@ Rows already matched outside the batch (a frozen dataclass): `matched` (`(n,)` b
 `scores` (`(n,)` float32 similarity to the matched entry, 0 where unmatched) and `ids` (the
 matched entry's id per row, `None` where unmatched). `dedup` drops these rows first, with these
 scores and ids, and does not compare them with the batch.
+
+### `connected_pairs`
+
+```python
+connected_pairs(
+    x, threshold, *, blocking=None, neighbor_clusters=2, neighbor_precision="fp32", types=None,
+    list_pairs_up_to=0, zero_rows="raise", device="auto", gpu_threshold=1e6, cpu_fallback=None,
+    gpu_memory_fraction=1.0, gpu_memory_strict=False, ids=None
+)
+```
+
+New in 0.2.4. Groups the rows connected by pairs whose FP32 cosine similarity is at least `threshold`, and
+returns [`PairGroups`](#pairgroups): the groups, each row's highest and lowest similarity, and optionally the
+pairs. Nothing is dropped. The groups follow the rule of `dedup(grouping="components")`, with two differences:
+the threshold has no tolerance (`dedup` accepts pairs down to `threshold - 1e-6`), and without `blocking`
+every pair is compared (`dedup` clusters inputs above `max_cluster_size` rows). They are transitive:
+in a chain a ~ b ~ c, a and c share a group even when they are not similar.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `x` | | `(n, d)` embeddings, normalised here |
+| `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
+| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair |
+| `neighbor_clusters` | `2` | How many other clusters, with `blocking` |
+| `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32 |
+| `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
+| `list_pairs_up_to` | `0` | List the pairs of groups of at most this many rows. `None` lists every pair: their number can grow with the square of a group's size, and so does the memory |
+| `zero_rows` | `"raise"` | `"keep"`: all-zero rows are compared with nothing, instead of raising |
+| `device`, `gpu_threshold`, `cpu_fallback`, `gpu_memory_fraction`, `gpu_memory_strict` | as in `dedup` | As for the duplicate check of `dedup`. With `"auto"` the work is `n * k` with `blocking`, else `n * n` |
+| `ids` | `None` | One id per row, named in errors |
+
+Without listed pairs, or with a fixed `list_pairs_up_to`, memory follows the number of rows (times the
+clusters each is compared in), however many pairs there are, plus one batch of at most about 17 million pairs (1 to 2 GB when all are similar). Time follows the number of pairs compared: a large pile of near-identical rows costs every
+pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
+of two equally similar rows is `partner`. Which of the compared pairs reach the threshold does not depend on the device. With `blocking`, the
+neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
+compare different pairs.
+
+Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
+values, all-zero rows (unless kept), `ids` or `types` of the wrong length and a malformed `blocking`;
+`RuntimeError`, `GpuMemoryError` and `MemoryError` as `dedup`'s check does. An empty `(0, d)` `x` gives an empty result.
+
+### `PairGroups`
+
+The result of `connected_pairs` (a dataclass). Rows are indexes of `x`.
+
+| Field | Meaning |
+|---|---|
+| `group` | int64, per row: the lowest row of its group (itself when nothing is similar to it) |
+| `highest` | float32, per row: its highest similarity among its pairs, NaN without one |
+| `partner` | int64, per row: the row that gives `highest` (the lowest one when the computed similarities are equal; rounding can give identical rows slightly different ones), -1 without one |
+| `lowest` | float32, per row: its lowest similarity among its pairs (all at or above the threshold), NaN without one |
+| `pair_count` | Distinct pairs at or above the threshold |
+| `comparisons` | Distinct pairs of rows compared |
+| `pairs` | `(i, j, similarity)` arrays of the listed pairs, `i < j`, sorted by `i` then `j`; empty when none are listed |
+| `info` | `check_device`, `neighbor_clusters`, `exact`, `blocking`, `types`, `check_fallback_code` and `check_fallback_reason`, with the meanings they have [in `dedup`](#dedupreport) |
 
 ## Clustering
 
@@ -295,12 +352,12 @@ of an unexpected type in another engine version are `None` rather than an error.
 
 ### `GpuMemoryError`
 
-New in 0.2.1. A `RuntimeError` raised by `fit` and `dedup` with `gpu_memory_strict=True`, before the data is
+New in 0.2.1. A `RuntimeError` raised by `fit`, `dedup` and `connected_pairs` with `gpu_memory_strict=True`, before the data is
 uploaded, when a GPU run's memory estimate exceeds `gpu_memory_fraction` of the free GPU
 memory and the CPU is not allowed. `estimate_bytes` is the estimate (as `memory_estimate_bytes` in the
 [run report](#run-report)) and `limit_bytes` the budget it exceeded; the message names the step that
 needs the memory: training, fitting the centre or labelling, and in `dedup` (from 0.2.2) also the
-neighbour-cluster lookup or the duplicate check.
+neighbour-cluster lookup or the duplicate check, and in `connected_pairs` that lookup or the pair comparison.
 
 ### `nearest_centroids`
 
@@ -452,7 +509,7 @@ training's) and duplicate decisions stay FP32 either way; this is for integratio
 
 ### `DEFAULT_GPU_THRESHOLD`
 
-`1e6`: the default `gpu_threshold` of `fit`, `dedup` and `select_backend`. With `device="auto"`,
+`1e6`: the default `gpu_threshold` of `fit`, `dedup`, `connected_pairs` and `select_backend`. With `device="auto"`,
 a GPU is used only when `n * k` reaches it (the measurements behind it are in the constant's
 docstring and BENCHMARKS.md).
 

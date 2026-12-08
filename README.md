@@ -191,6 +191,8 @@ with the code). In short:
 - `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
+- `connected_pairs`, `PairGroups` (new in 0.2.4): groups of similar rows with their similarities and pairs,
+  for merging rather than dropping.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`, `clear_probe_cache`,
@@ -203,7 +205,7 @@ with the code). In short:
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
 `gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
-`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`). 0.2 changes no result at
+`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`). 0.2 changes no result at
 default settings and removes nothing, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
@@ -262,7 +264,9 @@ candidates. The CHANGELOG lists the details.
   the leader rule, which compares a duplicate with kept rows only, components compares every pair
   in a block, so a cluster that cannot be split (a large pile of near-identical rows) or
   `exact=True` costs every pair of its rows. Pairs between reference rows are not compared, and
-  `tie_break` does not apply.
+  `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs` (new in 0.2.4)
+  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and the
+  pairs of small groups.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
   of the same type, in either grouping: the result is that of one `dedup` run per type, on a
   clustering of all the rows. With `reference`, give the reference vectors their types too
@@ -327,8 +331,9 @@ candidates. The CHANGELOG lists the details.
 - In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for
   the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a
   check over the memory budget (below) goes to the CPU. A GPU duplicate check
-  that fails once started (out of memory, a driver error) is always redone on the CPU, which
-  gives the same FP32 answer, as in 0.1: one warning, and `info["check_fallback_code"]` (new in
+  that fails once started (out of GPU memory, a driver error) is redone on the CPU, which
+  gives the same FP32 answer, as in 0.1 (when the host itself runs out of memory, `MemoryError` is raised
+  instead, from 0.2.4): one warning, and `info["check_fallback_code"]` (new in
   0.2.2) and `info["check_fallback_reason"]` say why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
   the check, reported the same way.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
@@ -354,7 +359,7 @@ candidates. The CHANGELOG lists the details.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
-  - From 0.2.2, `dedup` applies the same budget, with any engine, to the duplicate check and to the
+  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the duplicate check and to the
     neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over).
     Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
     less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
@@ -391,7 +396,7 @@ candidates. The CHANGELOG lists the details.
   faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
   check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
   GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
-  installed; for `dedup(exact=True)` the work is `n²`, so from about 1,000 rows at the default
+  installed; for `dedup(exact=True)` and `connected_pairs` the work is `n²`, so from about 1,000 rows at the default
   threshold, and `n × k` for a given `blocking=`), in `detect_environment()`, and in `backend_info()` and
   `collect_env()` unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
   first (unless torch is already loaded), so its own import does not slow the CPU fits: on the
