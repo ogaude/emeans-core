@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from emeans_core import BlockSimilarities, dedup
-from emeans_core._blocks import _Groups, components
+from emeans_core._blocks import _cluster_blocks, _Groups, components
 from emeans_core._dedup_core import KEPT, TOL, encode_ref, leader_dedup
 from emeans_core._vectors import product_error
 from tests.conftest import blobs
@@ -76,6 +76,23 @@ def test_components_match_a_pair_loop(seed: int) -> None:
     want = _brute_components(x, order, probes, threshold, ref_x, ref_labels)
     assert np.array_equal(got[0], want[0])
     np.testing.assert_array_equal(got[1], want[1])
+
+
+@pytest.mark.parametrize(("refs", "members", "others"), [(0, 300, 0), (7, 300, 40), (100, 30, 90), (3, 20, 50)])
+def test_cluster_blocks_hold_every_pair_within_the_limits(refs: int, members: int, others: int) -> None:
+    d, limit = 4, 1024  # at most 32 rows a side once the filed rows are split
+    r, m, o = np.split(np.arange(refs + members + others), [refs, refs + members])
+    blocks_v, blocks_h = _cluster_blocks(r, m, o, d, limit)
+    seen = np.zeros((refs + members + others,) * 2, dtype=int)
+    for v, h in zip(blocks_v, blocks_h, strict=True):
+        vi, hi = np.concatenate(v), np.concatenate(h)
+        assert vi.size * hi.size <= limit
+        assert (vi.size + hi.size) * d <= limit
+        seen[np.ix_(vi, hi)] += 1
+    assert seen.max() == 1
+    assert seen[np.ix_(o, np.concatenate([r, m]))].all()
+    assert seen[np.ix_(m, r)].all()
+    assert seen[np.ix_(m, m)][np.triu_indices(members)].all()  # (i, j) with i <= j always comes
 
 
 def test_components_are_transitive_where_the_leader_rule_is_not() -> None:
