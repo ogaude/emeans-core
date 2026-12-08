@@ -166,7 +166,7 @@ What a check keeps and drops (a dataclass).
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"gpu_error"` (it raised another error) |
+| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
 | `check_fallback_reason` | with `check_fallback_code` | A sentence explaining it |
 
 ### `DuplicateDrop`
@@ -201,7 +201,7 @@ match_external(x, candidates, candidate_ids, threshold)
 Compares each row with its own external candidates (typically the vectors a vector store
 returned for it), by FP32 cosine similarity. Row `i` matches when its best similarity to
 `candidates[i]` (an `(m_i, d)` matrix, possibly empty) is at least `threshold - 1e-6`; ties go to
-the earlier candidate. `x` holds raw finite rows (normalised here). Returns
+the earlier candidate. From 0.2.4, similarities near the threshold are computed again in float64, as in `dedup`. `x` holds raw finite rows (normalised here). Returns
 [`ExternalMatches`](#externalmatches), to pass to `dedup(external=...)`. Raises `ValueError` when
 the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count (rows without candidates are not checked),
 when a candidate's dimension differs, for NaN or infinite values in rows or candidate vectors,

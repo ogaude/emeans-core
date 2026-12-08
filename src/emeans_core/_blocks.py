@@ -341,7 +341,7 @@ class _Groups:
         self.row_max = np.full(len(x), -np.inf, dtype=np.float32)
 
     def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
-        near = np.abs(s - self.cut) <= self.band
+        near = s <= self.cut + self.band  # down to the scan's limit, which rounding can put just below the band
         if not near.any():
             self._join(i, j, s)
             return

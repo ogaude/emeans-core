@@ -186,6 +186,17 @@ def test_dedup_reference_vectors() -> None:
 # ---------------------------------------------------------------------------- match_external
 
 
+@pytest.mark.parametrize("low", [-1, 0])
+@pytest.mark.parametrize("count", [2, 40])
+def test_match_external_finds_exact_copies(low: int, count: int) -> None:
+    rng = np.random.default_rng(0)
+    x = np.where(rng.random((200, 3072)) < 0.5, np.float32(1), np.float32(low))
+    sets = [x[(i + np.arange(count)) % 200] for i in range(200)]  # the copy first
+    m = match_external(x, sets, [[str(j) for j in range(count)]] * 200, 1.0)
+    assert m.matched.all()
+    assert m.ids == ["0"] * 200
+
+
 def test_match_external() -> None:
     x = _rows(4)
     near = x[0] + 0.001

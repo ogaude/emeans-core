@@ -329,7 +329,7 @@ def _by_row(
     if found is None:
         found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
     parts, trunc, dense = found
-    if not parts and not dense:
+    if not parts and not dense and not trunc:  # a truncated list can lose all it holds to ``_verify``
         return
 
     group_lo = np.full(n, -1, dtype=np.int64)

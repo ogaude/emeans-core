@@ -434,9 +434,9 @@ FALLBACK_CODES: tuple[str, ...] = ("no_gpu", "no_gpu_backend", "gpu_memory", "gp
 
 
 class GpuMemoryError(RuntimeError):
-    """Raised by ``fit`` and ``dedup`` with ``gpu_memory_strict=True``, before the data is uploaded,
-    when the memory estimate of a GPU run (or of ``dedup``'s duplicate check) exceeds its budget and
-    the CPU is not allowed."""
+    """Raised by ``fit``, ``dedup`` and ``connected_pairs`` with ``gpu_memory_strict=True``, before the data
+    is uploaded, when the memory estimate of a GPU run (or of ``dedup``'s duplicate check, or the pair
+    comparison of ``connected_pairs``) exceeds its budget and the CPU is not allowed."""
 
     estimate_bytes: int
     """The GPU memory the run needs: the largest of training (the engine's estimate), fitting the
@@ -1200,6 +1200,8 @@ def check_error_code(error: BaseException) -> str:
     """``check_fallback_code`` of a GPU check that raised ``error``."""
     from emeans_core._select import _is_out_of_memory
 
+    if host_memory_message(error) is not None:
+        return "host_memory"
     return "gpu_memory" if _is_out_of_memory(error) or "out of memory" in str(error).lower() else "gpu_error"
 
 
