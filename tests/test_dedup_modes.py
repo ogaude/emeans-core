@@ -366,3 +366,35 @@ def test_a_failed_gpu_check_reports_the_cpu(monkeypatch: pytest.MonkeyPatch, gro
     assert report.info["check_device"] == "cpu"
     assert "GPU lost" in report.info["check_fallback_reason"]
     assert report.kept == dedup(x, threshold=0.9, exact=True, device="cpu", grouping=grouping).kept
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("copies", [2, 12])  # 12: more candidates than a list holds, so kept rows are searched
+@pytest.mark.parametrize(("d", "values"), [(256, "bits"), (768, "signs"), (3072, "normal"), (3072, "bits")])
+def test_exact_duplicates_drop_at_a_threshold_of_one(
+    d: int, values: str, copies: int, grouping: str, device: str
+) -> None:
+    base = np.random.default_rng(d).standard_normal((1200 // copies, d), dtype=np.float32)
+    if values != "normal":  # entries of equal size: the roundings of a product add up
+        base = np.where(base > 0, np.float32(1), np.float32(-1 if values == "signs" else 0))
+    report = dedup(np.tile(base, (copies, 1)), threshold=1.0, exact=True, grouping=grouping, device=device)
+    assert report.kept == list(range(len(base)))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_pairs_at_the_threshold_are_decided_in_float64(grouping: str, device: str) -> None:
+    rng = np.random.default_rng(0)
+    n, d = 1500, 768
+    a = np.sign(rng.standard_normal((n, d)))
+    b = a.copy()
+    b[:, : d // 8] *= -1  # similarity 0.75, up to the rounding of the entries
+    b[:, -1] *= 1 + rng.uniform(-2e-2, 2e-2, n)  # moved by about 1e-5 either way
+    x = np.concatenate([a, b]).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    exact = np.einsum("ij,ij->i", x[:n], x[n:], dtype=np.float64).astype(np.float32)
+    drops = exact >= np.float32(0.75 - 1e-6)
+    assert 100 < drops.sum() < n - 100
+    report = dedup(x, threshold=0.75, normalize=False, exact=True, grouping=grouping, device=device)
+    assert report.kept == [*range(n), *(n + np.flatnonzero(~drops)).tolist()]

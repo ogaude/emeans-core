@@ -12,7 +12,7 @@ import numpy as np
 from emeans_core import _backend
 from emeans_core._blocks import Parts, _cluster_blocks, _Forest, scan_pairs
 from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes, type_codes
-from emeans_core._vectors import ZERO_ROWS, l2_normalize, product_error, where
+from emeans_core._vectors import EXACT_VALUES, ZERO_ROWS, l2_normalize, product_error, where
 
 _OP = "connected_pairs"
 _MAX_ELEMENTS = 1 << 24
@@ -22,8 +22,6 @@ _HELD_PAIRS = 1 << 20
 
 _CHECKED_CELLS = 1 << 20
 """Values gathered at a time to find the pairs that come twice: one per cluster a row is compared in."""
-_EXACT_VALUES = 1 << 22
-"""Values per side gathered at a time to compute similarities near the threshold again."""
 _BAND = 2e-5
 """Similarities this close to the threshold, or within ``product_error`` when that is more, are computed
 again: the rounding of an FP32 product depends on the device and on the position of the rows in their block."""
@@ -123,7 +121,7 @@ class _PairStats:
             todo = np.flatnonzero(self.content[i] != self.content[j])
         rows = np.unique(np.concatenate([i[todo], j[todo]]))
         rows = rows[np.isnan(self.squares[rows])]
-        step = max(1, _EXACT_VALUES // self.x.shape[1])
+        step = max(1, EXACT_VALUES // self.x.shape[1])
         for at in range(0, rows.size, step):
             a = self.x[rows[at : at + step]].astype(np.float64)
             self.squares[rows[at : at + step]] = np.einsum("ij,ij->i", a, a)
