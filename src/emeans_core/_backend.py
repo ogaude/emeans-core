@@ -1224,7 +1224,17 @@ def release_gpu_memory() -> None:
 def lookup_bytes(
     torch: Any, n: int, d: int, k: int, m: int, chunk: int = _LOOKUP_CHUNK, precision: str = "fp32"
 ) -> int:
-    """Bound on the GPU memory ``nearest_centroids(backend="gpu")`` allocates, for unit rows."""
+    """Bound on the GPU memory ``nearest_centroids(backend="gpu")`` allocates, for unit rows: the largest of
+    the certified lookup's (when it applies) and the plain path's, which it falls back to."""
+    from emeans_core import _certified
+
+    plain = _plain_lookup_bytes(torch, n, d, k, m, chunk, precision)
+    if not _certified.usable(torch, n, k, m):
+        return plain
+    return max(plain, _certified.gpu_bytes(n, d, k) + _LABEL_FIXED_BYTES_OTHER)
+
+
+def _plain_lookup_bytes(torch: Any, n: int, d: int, k: int, m: int, chunk: int, precision: str) -> int:
     from emeans_core import _assign
 
     if precision == "fp16":
@@ -1376,27 +1386,23 @@ def nearest_centroids(
     only) scores in float16, for blocking where near-ties may swap. ``check``: reject rows that are
     not finite or not of the centroids' dimension, while converting them (public calls)."""
     m = max(1, min(m, len(centroids)))
+    if (precision == "fp16" or backend == "gpu") and metric == "ip":
+        found = _nearest_certified(x, centroids, m, chunk=chunk, check=check)
+        if found is not None:
+            return found
     if precision == "fp16":
         return _nearest_centroids_fp16(x, centroids, m, check=check)
     if backend == "gpu" and metric == "ip":
-        from emeans_core import _assign
-
         torch = _torch()
         c_np = np.ascontiguousarray(centroids, dtype=np.float32)
         c = torch.from_numpy(c_np).to("cuda")
-        reduced = fp32_matmul_reduced(torch)
         out = np.empty((len(x), m), dtype=np.int64)
         for begin in range(0, len(x), chunk):
             if check:
                 part = checked_rows(x[begin : begin + chunk], c_np.shape[1], what="x", offset=begin)
             else:
                 part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
-            rows = torch.from_numpy(part).to("cuda")
-            if reduced:  # TF32 and the like: candidates from the product, ranked again in FP32
-                _, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
-                out[begin : begin + len(part)] = ids
-            else:
-                out[begin : begin + len(part)] = torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy()
+            out[begin : begin + len(part)] = _nearest_gpu_fp32(torch, part, c, c_np, m)
         return out
     faiss = faiss_module()
     c_np = np.ascontiguousarray(centroids, dtype=np.float32)
@@ -1411,6 +1417,66 @@ def nearest_centroids(
         metric=faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2,
     )
     return np.asarray(idx, dtype=np.int64)
+
+
+def _nearest_gpu_fp32(torch: Any, part: np.ndarray, c: Any, c_np: np.ndarray, m: int) -> np.ndarray:
+    """The ``m`` nearest centroids of FP32 rows by FP32 inner products on the GPU."""
+    from emeans_core import _assign
+
+    rows = torch.from_numpy(part).to("cuda")
+    if fp32_matmul_reduced(torch):  # TF32 and the like: candidates from the product, ranked again in FP32
+        _, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
+        return np.asarray(ids, dtype=np.int64)
+    return np.asarray(torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy(), dtype=np.int64)
+
+
+def _nearest_certified(x: Any, centroids: np.ndarray, m: int, *, chunk: int, check: bool) -> np.ndarray | None:
+    """The certified lookup (``_certified``) when it applies, else ``None``: the callers' paths then run.
+    It also gives ``None`` when it fails (with one warning per process), before any result is returned."""
+    from emeans_core import _certified
+
+    torch = _torch()
+    if torch is None or not _certified.usable(torch, len(x), len(centroids), m):
+        return None
+    c_np = np.ascontiguousarray(centroids, dtype=np.float32)
+    d = c_np.shape[1]
+    if not _fp16_safe(0.0, _max_norm(c_np)):
+        return None
+
+    def rows_of(begin: int, end: int) -> np.ndarray:
+        if check:
+            part = checked_rows(x[begin:end], d, what="x", offset=begin)
+        else:
+            part = np.ascontiguousarray(x[begin:end], dtype=np.float32)
+        if not _fp16_safe(_max_norm(part), _max_norm(c_np)):
+            raise _OutOfFp16RangeError
+        return part
+
+    c = None
+
+    def fallback(part: np.ndarray, count: int) -> np.ndarray:
+        nonlocal c
+        if c is None:
+            c = torch.from_numpy(c_np).to("cuda")
+        return _nearest_gpu_fp32(torch, part, c, c_np, count)
+
+    try:
+        return _certified.nearest(torch, x, c_np, m, rows_of, fallback)
+    except _OutOfFp16RangeError:
+        return None
+    except ValueError:  # a public call's row check: the caller's error
+        raise
+    except Exception as error:
+        if host_memory_message(error) is not None:
+            raise
+        warn_once("certified-lookup", "certified GPU lookup failed (%s); using the plain products", error)
+        return None
+    finally:
+        release_gpu_memory()
+
+
+class _OutOfFp16RangeError(Exception):
+    """Rows beyond the float16 range: the plain paths handle them."""
 
 
 def _fp16_chunk_rows(d: int, k: int) -> int:

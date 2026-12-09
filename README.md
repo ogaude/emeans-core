@@ -371,7 +371,9 @@ candidates. The CHANGELOG lists the details.
     Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
     less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
-  scores in float16 on the GPU and is not ranked again (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
+  scores in float16 on the GPU and is not ranked again, except where the certified path applies (ROCm
+  with Triton, up to 4 neighbours, large inputs; see API.md), which returns the exact ranking at about
+  the same cost (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
   range, with one warning per process). Labels come from an FP32 assignment (except with
   `fit(labels="train")`, which returns training's own, in the training precision) and every duplicate

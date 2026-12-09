@@ -17,6 +17,19 @@ the minor version.
 
 ### Changed
 
+- GPU neighbour-cluster lookups (`nearest_centroids` on the GPU, and the probes of `dedup` and
+  `connected_pairs`) take a certified path on ROCm with Triton, for up to 4 neighbours and at least 2^27
+  row-centroid pairs: a fused Triton kernel keeps each row's 8 best centroids from float16 products summed
+  in FP32, without writing the score matrix; a second kernel scores them again in float64; a bound on the
+  float16 error proves that no other centroid can enter; the rows it cannot prove take their 8 best by FP32
+  products, ranked again in float64. The result is the ranking by float64 products of the FP32 inputs. At
+  500,000 x 768 rows and 50,000 centroids on an RX 9060 XT: 1.27 to 1.32 s in both precisions, against
+  6.93 s for the FP32 path and 1.33 s for the float16 one; on the first 20,000 rows, all had the exact 3
+  nearest, against 99.995% (FP32) and 97.8% (float16). On random unit rows (the hardest case, all
+  products near 0) about 0.5% of rows take the FP32 fallback; on 7,633 real name embeddings with 764
+  centroids and 3 neighbours, none (bge-m3) and 0.35% (embeddinggemma), every row exact. The FP32 and float16 paths remain for other GPUs, larger `m`, smaller
+  inputs, rows beyond the float16 range, and as the fallback when the kernel fails (one warning per
+  process). Exactly equal products list the lower centroid index first there. Not recorded in BENCHMARKS.md.
 - `connected_pairs` reduces the dense parts of its blocks where they lie (on the GPU when it runs there),
   instead of reading every similar pair out of them: a pile of near-identical rows now takes memory for its
   rows, not for its pairs. A pile of 9,000 rows among 18,000 (64 dimensions, 40.5 million similar pairs)

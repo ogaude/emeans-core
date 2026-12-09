@@ -16,6 +16,7 @@ from emeans_core import (
     ReferenceVectors,
     _backend,
     _blocks,
+    _certified,
     _dedup_core,
     _pairs,
     connected_pairs,
@@ -365,7 +366,8 @@ def test_each_function_warns_for_itself(monkeypatch: pytest.MonkeyPatch, caplog:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("m", [2, 6])
-def test_the_fp16_lookup_stays_within_its_bound(m: int) -> None:
+def test_the_fp16_lookup_stays_within_its_bound(m: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_certified, "MIN_CELLS", 1 << 62)  # the plain float16 path (the certified one: test_certified)
     torch = _backend._torch()
     n, d, k = 250_000, 64, 4000  # three chunks
     rng = np.random.default_rng(0)
