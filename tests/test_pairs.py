@@ -108,16 +108,33 @@ def _case(seed: int, monkeypatch: pytest.MonkeyPatch) -> tuple[np.ndarray, float
     return x, threshold, {**kwargs, "types": types}, _brute(x, threshold, clusters, labels, types, limit)
 
 
+def _path(path: str, seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send every chunk with a candidate pair to the sparse path or to the dense one, the latter in chunks
+    small enough to split the rows of a block."""
+    if path == "sparse":
+        monkeypatch.setattr(_pairs, "_DENSE_SHARE", 0)
+    elif path == "dense":
+        monkeypatch.setattr(_pairs, "_DENSE_SHARE", 1 << 40)
+        monkeypatch.setattr(_pairs, "_DENSE_CELLS", int(np.random.default_rng(seed).integers(1, 400)))
+
+
+PATHS = ["auto", "sparse", "dense"]
+
+
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("seed", range(60))
-def test_matches_a_loop_over_every_pair(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_matches_a_loop_over_every_pair(seed: int, path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     x, threshold, kwargs, want = _case(seed, monkeypatch)
+    _path(path, seed, monkeypatch)
     _check(connected_pairs(x * 3, threshold, device="cpu", **kwargs), want)
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("seed", range(20))
-def test_the_gpu_matches_a_loop_over_every_pair(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_gpu_matches_a_loop_over_every_pair(seed: int, path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     x, threshold, kwargs, want = _case(seed, monkeypatch)
+    _path(path, seed, monkeypatch)
     got = connected_pairs(x, threshold, device="gpu", **kwargs)
     assert got.info["check_device"] == "gpu"
     assert "check_fallback_reason" not in got.info
@@ -161,6 +178,22 @@ def test_a_pile_lists_no_pairs_beyond_the_limit(monkeypatch: pytest.MonkeyPatch)
     assert got.pair_count == n * (n - 1) // 2 + 1
     assert [a.tolist() for a in got.pairs] == [[n], [n + 1], [1.0]]
     assert max(held) <= (1 << 16) + (1 << 18)  # of the 4.5 million pairs
+
+
+def test_a_dense_pile_takes_memory_of_its_rows_not_its_pairs() -> None:
+    m = 3000  # 4.5 million similar pairs: 780 MB when they were taken from the blocks one by one
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(2 * m, 64)).astype(np.float32)
+    x[:m] = x[0] + 0.01 * rng.normal(size=(m, 64)).astype(np.float32)
+    tracemalloc.start()
+    try:
+        got = connected_pairs(x, 0.95, list_pairs_up_to=10, device="cpu")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert got.pair_count == m * (m - 1) // 2
+    assert (got.group[:m] == 0).all()
+    assert peak < 200e6  # 117 MB: one block of similarities (64 MB) and the masks of one chunk
 
 
 def test_zero_rows() -> None:
@@ -224,11 +257,11 @@ def test_a_failed_gpu_scan_starts_again_on_the_cpu(monkeypatch: pytest.MonkeyPat
             super().__init__(x, threshold)
             self.left = 3 if device == "gpu" else 1 << 30
 
-        def pairs(self, rows: np.ndarray, cols: np.ndarray) -> Any:
+        def similarities(self, rows: np.ndarray, cols: np.ndarray) -> Any:
             self.left -= 1
             if self.left < 0:  # after some pairs were counted
                 raise RuntimeError("HIP out of memory")
-            return super().pairs(rows, cols)
+            return super().similarities(rows, cols)
 
     monkeypatch.setattr(_blocks, "BlockSimilarities", Breaks)
     got = connected_pairs(x, 0.9, device="gpu", list_pairs_up_to=None)
@@ -312,7 +345,7 @@ def test_running_out_of_host_memory_raises(monkeypatch: pytest.MonkeyPatch, fake
     monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
     monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
     monkeypatch.setattr(_blocks, "BlockSimilarities", Sims)
-    monkeypatch.setattr(_pairs._PairStats, "add", full)
+    monkeypatch.setattr(_pairs._PairStats, "_merge", full)
     with pytest.raises(MemoryError, match="9 GiB"):
         connected_pairs(blobs(2, 20), 0.9, device="gpu")
     assert started == ["gpu"]  # not again on the CPU
@@ -453,7 +486,7 @@ def test_a_caught_host_memory_error_leaves_nothing_allocated(monkeypatch: pytest
         raise MemoryError("Unable to allocate 9 GiB")
 
     connected_pairs(x[:2000], 0.9, device="gpu")  # the workspace torch keeps for products
-    monkeypatch.setattr(_pairs._PairStats, "add", full)
+    monkeypatch.setattr(_pairs._PairStats, "_merge", full)
     monkeypatch.setattr(_blocks._Groups, "add", full)
     monkeypatch.setattr(_dedup_core._GpuSims, "tile", full)
     gc.collect()

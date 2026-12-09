@@ -314,7 +314,11 @@ def scan_pairs(
 
     def scan(sims: BlockSimilarities) -> _Sink:
         sink = start()
+        block = getattr(sink, "add_block", None)  # a sink that reduces whole blocks itself
         for vi, hi in _pack(blocks_v, blocks_h, x.shape[1], max_elements):
+            if block is not None:
+                block(sims, vi, hi)
+                continue
             i, j, s = sims.pairs(vi, hi)
             if i.size:
                 sink.add(i, j, s)

@@ -7,6 +7,17 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- `connected_pairs` reduces the dense parts of its blocks where they lie (on the GPU when it runs there),
+  instead of reading every similar pair out of them: a pile of near-identical rows now takes memory for its
+  rows, not for its pairs. A pile of 9,000 rows among 18,000 (64 dimensions, 40.5 million similar pairs)
+  took 1.2 s and 245 MB of process memory instead of 4.2 s and 1,770 MB on the CPU, and 0.76 s instead of
+  4.1 s on an RX 9060 XT (host memory 2,036 MB instead of 3,295). Results are identical (groups, pair count,
+  similarities, partners, listed pairs) in every case compared; times on ordinary data are unchanged
+  (500,000 x 768 rows: 2.81 s against 2.84 s on the GPU; 200,000 x 768: 24.9 s against 24.8 s on the CPU,
+  medians of 3 alternating runs). Not recorded in BENCHMARKS.md.
+
 ### Fixed
 
 - Tests: the fresh-process memory test (`test_real_estimate_covers_the_workspaces_torch_keeps`) allows
