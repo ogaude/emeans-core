@@ -7,6 +7,13 @@ the minor version.
 
 ## [Unreleased]
 
+### Documentation
+
+- API.md says that `dedup`, `connected_pairs` and `match_external` normalise their rows themselves and that
+  `l2_normalize` is not idempotent bit for bit (rows normalised before can get other neighbour clusters
+  where two are near-tied: give the raw rows), and that with `blocking` the neighbour clusters are found
+  against the centroids divided by their norms, while `nearest_centroids` takes centroids as given.
+
 ## [0.2.5] - 2026-12-09
 
 ### Added
