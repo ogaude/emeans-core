@@ -237,7 +237,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 | `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
 | `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair |
 | `neighbor_clusters` | `2` | How many other clusters, with `blocking`: a row's own cluster (its label), plus the nearest clusters other than it. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
-| `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32 |
+| `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32. On ROCm with Triton, for up to 3 neighbour clusters on large inputs, both values take `nearest_centroids`'s certified path (exact ranking at float16 cost) |
 | `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
 | `list_pairs_up_to` | `0` | List the pairs of groups of at most this many rows. `None` lists every pair: their number can grow with the square of a group's size, and so does the memory |
 | `zero_rows` | `"raise"` | `"keep"`: all-zero rows are compared with nothing, instead of raising |
@@ -373,9 +373,18 @@ rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"c
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. Exactly equal scores have no fixed order: the FP32
-lookups currently give the higher centroid index first, the float16 one the lower, which can change which clusters a row gets when
-the tie falls at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
+one; meant for blocking, where pairs are checked again in FP32. Since 0.2.5, on ROCm with Triton (shipped with
+torch's ROCm builds), for `m` up to 4 and at least 2^27 row-centroid pairs, both precisions take a certified path instead:
+a fused kernel keeps each row's 8 best centroids from float16 products summed in FP32, they are scored again in
+float64, and a bound on the float16 error proves no other centroid can enter; rows it cannot prove (none to a
+few per thousand) take their 8 best by FP32 products, ranked again in float64. Its result is the ranking by
+float64 products of the FP32 inputs, at about the cost of `"fp16"` (1.3 s for 500,000 x 768 rows and 50,000
+centroids on an RX 9060 XT, against 6.9 s in FP32), and it can differ from the FP32 ranking where two products
+are within FP32 rounding. It falls back to the
+paths above when it fails (one warning per process) or when the rows or the centroids could exceed the float16
+range. Exactly equal scores have no fixed order: the FP32 lookups currently give the higher centroid index
+first, the float16 and certified ones the lower, which can change which clusters a row gets when the tie falls
+at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
 in float16, about 2 GB when scored in FP32) is scored in FP32 when its rows or the centroids could exceed the
 float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
