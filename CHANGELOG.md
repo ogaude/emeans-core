@@ -7,6 +7,14 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `l2_normalize(method="direct")` multiplies each row by one over its norm, with the squares summed in
+  float64: 498 ms instead of 588 ms at 500,000 x 768 and 7.6 ms instead of 9.8 at 10,000 on the benchmark
+  machine (not recorded in BENCHMARKS.md), and closer to the exact result (largest difference 1.7e-8
+  against 2.2e-8; norms within 6.3e-8 of 1 against 1.4e-7). It differs from the default in the last bits,
+  so the default (`method="scaled"`) stays as it was: bit-identical to emeans-langchain 0.1.1.
+
 ### Changed
 
 - `connected_pairs` reduces the dense parts of its blocks where they lie (on the GPU when it runs there),
@@ -75,7 +83,8 @@ the minor version.
 ### Changed
 
 - `l2_normalize` works on smaller blocks of rows, which stay in the CPU cache: 0.35 s instead
-  of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md). Results are
+  of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md), against its own
+  earlier code: a plain `x / np.linalg.norm(x, axis=1, keepdims=True)` takes about as long. Results are
   bit-identical.
 - `dedup` with `reference`: the check before clustering reads the vectors in chunks instead of
   converting and normalising all of them, which is then done once, after clustering. Preparing 100,000

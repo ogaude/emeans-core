@@ -75,7 +75,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `lengths` | `None` | Text length of each row, for `keep="longest"` |
 | `num_clusters` | `None` | Blocking clusters (>= 1; values above `n` are cut to `n`, with a warning). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |
 | `max_cluster_size` | `4096` | Clusters larger than this are split again with e-means (up to 4 rounds); also the size up to which no clustering runs |
-| `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only) |
+| `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only): the nearest ones other than its own, which counts even when another centroid is nearer. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
 | `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
 | `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores always use normalised FP32 copies, so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
@@ -236,7 +236,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 | `x` | | `(n, d)` embeddings, normalised here |
 | `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
 | `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair |
-| `neighbor_clusters` | `2` | How many other clusters, with `blocking` |
+| `neighbor_clusters` | `2` | How many other clusters, with `blocking`: a row's own cluster (its label), plus the nearest clusters other than it. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32 |
 | `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
 | `list_pairs_up_to` | `0` | List the pairs of groups of at most this many rows. `None` lists every pair: their number can grow with the square of a group's size, and so does the memory |
@@ -373,7 +373,9 @@ rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"c
 always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. A chunk of rows (sized for about 1 GB on the GPU
+one; meant for blocking, where pairs are checked again in FP32. Exactly equal scores have no fixed order: the FP32
+lookups currently give the higher centroid index first, the float16 one the lower, which can change which clusters a row gets when
+the tie falls at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
 in float16, about 2 GB when scored in FP32) is scored in FP32 when its rows or the centroids could exceed the
 float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
@@ -530,15 +532,20 @@ or infinite values.
 ### `l2_normalize`
 
 ```python
-l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise")
+l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise", method="scaled")
 ```
 
-Unit-norm float32 rows. Each row is divided by its largest absolute value, then by its norm, in
-row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
+Unit-norm float32 rows, in row chunks. With `method="scaled"` (the default) each row is divided by its largest
+absolute value, then by its norm: emeans-langchain 0.1.1's results, bit for bit. `method="direct"` (new in
+0.2.5, float32 arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64:
+about 1.2 times faster at 500,000 x 768 and 1.3 times at 10,000 (one CPU), and closer to the exact
+result (largest difference 1.7e-8 against 2.2e-8, norms within 6.3e-8 of 1 against 1.4e-7, at 500,000 x
+768), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
+NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
 zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
-`zero_rows`, and a `dtype` other than float32 or float64. `dedup` itself still rejects all-zero rows.
+`zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values.
 
 ### `as_matrix`

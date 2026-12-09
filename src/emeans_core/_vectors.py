@@ -56,8 +56,15 @@ _NORMALIZE_VALUES = 1 << 18
 """Values per step of ``l2_normalize``: its temporaries then stay in the CPU cache, which makes it
 about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768."""
 
+_SQUARES = (2.0**-200, 2.0**200)
+"""Squared norms outside which ``method="direct"`` takes the scaled path for a row: one over its norm would
+leave the FP32 range, or lose bits as a subnormal."""
+
 ZERO_ROWS: tuple[str, ...] = ("raise", "keep")
 """Values of ``l2_normalize``'s ``zero_rows``."""
+
+METHODS: tuple[str, ...] = ("scaled", "direct")
+"""Values of ``l2_normalize``'s ``method``."""
 
 
 EXACT_VALUES = 1 << 22
@@ -77,23 +84,36 @@ def l2_normalize(
     dtype: type[np.floating[Any]] | np.dtype[Any] = np.float32,
     ids: Sequence[Any] | None = None,
     zero_rows: str = "raise",
+    method: str = "scaled",
 ) -> np.ndarray:
     """Return unit-norm FP32 rows. All-zero rows have no direction: they raise ``ValueError``, or stay
     zero with ``zero_rows="keep"`` (their similarity to every row is then 0).
 
-    Each row is divided by its largest absolute value, then by its norm. ``dtype`` is the
-    arithmetic's precision: ``np.float32`` (default) works on the FP32 input; ``np.float64`` reads
-    the input as float64, computes in float64 and casts the result to FP32 (emeans-haystack's
-    steps, bit for bit). ``ids`` (one per row) makes errors name document ids instead of indexes.
+    ``method="scaled"`` (default) divides each row by its largest absolute value, then by its norm: the
+    results of emeans-langchain 0.1.1, bit for bit. ``method="direct"`` (FP32 arithmetic only) multiplies
+    each row by one over its norm, whose squares are summed in float64: faster (about 1.2 times at
+    500,000 x 768, 1.3 times at 10,000) and closer to the exact result, but different in the last bits.
+    Rows with a norm below 2^-100 or above 2^100, or with NaN or infinite values, take the scaled path.
+
+    ``dtype`` is the arithmetic's precision: ``np.float32`` (default) works on the FP32 input;
+    ``np.float64`` reads the input as float64, computes in float64 and casts the result to FP32
+    (emeans-haystack's steps, bit for bit). ``ids`` (one per row) makes errors name document ids
+    instead of indexes.
 
     Rows go a block at a time into one output array. For C-contiguous input a row's result does not
     depend on the blocks; in other layouts, a row alone in its block can differ in the last bits."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
+    if method not in METHODS:
+        msg = f"method must be one of {METHODS}, got {method!r}"
+        raise ValueError(msg)
     work = np.dtype(dtype)
     if work not in (np.float32, np.float64):
         msg = f"dtype must be float32 or float64, got {work}"
+        raise ValueError(msg)
+    if method == "direct" and work != np.float32:
+        msg = f"method='direct' works in float32 arithmetic only, got dtype {work}"
         raise ValueError(msg)
     x = np.asarray(x, dtype=work)
     if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
@@ -107,26 +127,43 @@ def l2_normalize(
         step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1]))
     for c0 in range(0, len(x), step):
         rows = x[c0 : c0 + step]
-        # Scale by the max first so that very large or tiny values do not overflow or underflow.
-        peak = np.max(np.abs(rows), axis=1, keepdims=True)
-        is_zero = peak[:, 0] == 0
-        any_zero = bool(is_zero.any())
-        if any_zero:
-            if zero_rows == "raise":
-                zero.append(c0 + np.flatnonzero(is_zero))
+        if method == "direct":
+            # Squares summed in float64: no FP32 value overflows or underflows there.
+            sq = np.einsum("ij,ij->i", rows, rows, dtype=np.float64)
+            plain = (sq >= _SQUARES[0]) & (sq <= _SQUARES[1])  # False for NaN
+            if plain.all():
+                np.multiply(rows, (1.0 / np.sqrt(sq)).astype(np.float32)[:, None], out=out[c0 : c0 + len(rows)])
                 continue
-            peak[is_zero] = 1
-        scaled = rows / peak
-        norm = np.linalg.norm(scaled, axis=1, keepdims=True)
-        if any_zero:
-            norm[is_zero] = 1
-        scaled /= norm
-        out[c0 : c0 + len(rows)] = scaled
+            at = np.flatnonzero(plain)
+            out[c0 + at] = rows[at] * (1.0 / np.sqrt(sq[at])).astype(np.float32)[:, None]
+            rest = np.flatnonzero(~plain)  # zero, tiny, huge or non-finite rows
+            out[c0 + rest] = _scaled(rows[rest], c0 + rest, zero_rows, zero)
+            continue
+        out[c0 : c0 + len(rows)] = _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero)
     if zero:
         idx = np.concatenate(zero)
         msg = f"all-zero embedding(s) at {where(idx, ids)}: they have no direction to compare"
         raise ValueError(msg)
     return out
+
+
+def _scaled(rows: np.ndarray, index: np.ndarray, zero_rows: str, zero: list[np.ndarray]) -> np.ndarray:
+    """Unit rows, each divided by its largest absolute value first so that very large or tiny values do
+    not overflow or underflow. All-zero rows are appended to ``zero`` (by ``index``) with
+    ``zero_rows="raise"``, and stay zero otherwise."""
+    peak = np.max(np.abs(rows), axis=1, keepdims=True)
+    is_zero = peak[:, 0] == 0
+    any_zero = bool(is_zero.any())
+    if any_zero:
+        if zero_rows == "raise":
+            zero.append(index[is_zero])
+        peak[is_zero] = 1
+    scaled = rows / peak
+    norm = np.linalg.norm(scaled, axis=1, keepdims=True)
+    if any_zero:
+        norm[is_zero] = 1
+    scaled /= norm
+    return scaled
 
 
 def prepare(
