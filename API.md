@@ -374,16 +374,18 @@ always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enable
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
 one; meant for blocking, where pairs are checked again in FP32. Since 0.2.5, on ROCm with Triton (shipped with
-torch's ROCm builds), for `m` up to 4 and at least 2^27 row-centroid pairs, both precisions take a certified path instead:
+torch's ROCm builds), for `m` up to 4, more than 8 centroids and at least 2^27 row-centroid pairs, both precisions take a certified path instead:
 a fused kernel keeps each row's 8 best centroids from float16 products summed in FP32, they are scored again in
 float64, and a bound on the float16 error proves no other centroid can enter; rows it cannot prove (none to a
-few per thousand) take their 8 best by FP32 products, ranked again in float64. Its result is the ranking by
-float64 products of the FP32 inputs, at about the cost of `"fp16"` (1.3 s for 500,000 x 768 rows and 50,000
+few per hundred, more with `m = 4` and on spread-out data) take their 8 best by FP32 products, ranked again in
+float64. Its result is the ranking by float64 products of the FP32 inputs (for the rows not proved, unless FP32
+rounding put one of the `m` nearest below the 8th place), at about the cost of `"fp16"` (1.3 s for 500,000 x 768 rows and 50,000
 centroids on an RX 9060 XT, against 6.9 s in FP32), and it can differ from the FP32 ranking where two products
 are within FP32 rounding. It falls back to the
 paths above when it fails (one warning per process) or when the rows or the centroids could exceed the float16
 range. Exactly equal scores have no fixed order: the FP32 lookups currently give the higher centroid index
-first, the float16 and certified ones the lower, which can change which clusters a row gets when the tie falls
+first, the float16 and certified ones the lower (rows the certified path ranks from FP32 candidates keep
+FP32's order), which can change which clusters a row gets when the tie falls
 at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
 in float16, about 2 GB when scored in FP32) is scored in FP32 when its rows or the centroids could exceed the
 float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
@@ -547,9 +549,10 @@ l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise", method="scaled
 Unit-norm float32 rows, in row chunks. With `method="scaled"` (the default) each row is divided by its largest
 absolute value, then by its norm: emeans-langchain 0.1.1's results, bit for bit. `method="direct"` (new in
 0.2.5, float32 arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64:
-about 1.2 times faster at 500,000 x 768 and 1.3 times at 10,000 (one CPU), and closer to the exact
-result (largest difference 1.7e-8 against 2.2e-8, norms within 6.3e-8 of 1 against 1.4e-7, at 500,000 x
-768), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
+1.2 to 2.7 times faster at 500,000 x 768 (the scaled path is slower when the allocator does not reuse its
+block-sized temporaries, as in a fresh process) and 1.3 times at 10,000 (one CPU), and closer to the exact
+result (largest difference 1.7e-8 against 2.2e-8, norms within 5.9e-8 of 1 against 1.3e-7, at 500,000 x
+768 Gaussian rows), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
 NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
@@ -660,7 +663,7 @@ remembered GPU probe outcomes (for tests, or after a driver change).
 
 ### `__version__`
 
-The installed emeans-core version, e.g. `"0.2.4"`.
+The installed emeans-core version, e.g. `"0.2.5"`.
 
 ### `emeans_core.env`
 

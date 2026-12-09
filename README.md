@@ -11,7 +11,7 @@ integrations add the framework layer: documents, embedding models, vector stores
 Use emeans-core directly when you already have embedding matrices, or to build another
 integration.
 
-Status: alpha (0.2.4). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
+Status: alpha (0.2.5). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
 results (only the logger name, some messages and the argument interface differ) and exposed as a
 small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
 gives bit-identical results through it on the CPU. 0.2.0 adds what the integrations asked for
@@ -25,6 +25,9 @@ public, and says in the run report when installing emeans-rocm would help an AMD
 0.2.4 adds `connected_pairs` (groups of similar rows, with their similarities and pairs), compares every pair
 faster, and decides pairs within rounding of the threshold in float64, so `dedup` and `match_external` no longer miss
 exact copies at `threshold=1.0`.
+0.2.5 finds neighbour clusters on AMD GPUs, for large inputs, ranked by float64 products at float16 cost (certified lookup),
+lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, and adds a faster
+`l2_normalize(method="direct")`.
 
 ## Install
 
@@ -211,7 +214,8 @@ Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3
 `detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`,
 `>=0.2.5,<0.3` for `l2_normalize(method="direct")`). 0.2 removes nothing and changes no result at
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
-dimensions) in float64, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
+dimensions) in float64, and that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
+products (rows whose nearest clusters are within rounding of each other can get another of them), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
 asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
@@ -372,7 +376,7 @@ candidates. The CHANGELOG lists the details.
     less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
   scores in float16 on the GPU and is not ranked again, except where the certified path applies (ROCm
-  with Triton, up to 4 neighbours, large inputs; see API.md), which returns the exact ranking at about
+  with Triton, up to 4 neighbours, large inputs; see API.md), which ranks by float64 products at about
   the same cost (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
   when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
   range, with one warning per process). Labels come from an FP32 assignment (except with
