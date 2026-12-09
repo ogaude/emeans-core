@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
 from emeans_core import _backend
-from emeans_core._blocks import Parts, _cluster_blocks, _Forest, scan_pairs
+from emeans_core._blocks import BlockSimilarities, Parts, _cluster_blocks, _Forest, scan_pairs
 from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes, type_codes
 from emeans_core._vectors import EXACT_VALUES, ZERO_ROWS, l2_normalize, product_error, where
 
@@ -22,6 +22,10 @@ _HELD_PAIRS = 1 << 20
 
 _CHECKED_CELLS = 1 << 20
 """Values gathered at a time to find the pairs that come twice: one per cluster a row is compared in."""
+_DENSE_CELLS = 1 << 22
+"""Cells of a block reduced at a time when most of them are pairs: bounds the masks of a dense chunk."""
+_DENSE_SHARE = 16
+"""A chunk is dense, and reduced where it lies, when at least one cell in this many is a candidate pair."""
 _BAND = 2e-5
 """Similarities this close to the threshold, or within ``product_error`` when that is more, are computed
 again: the rounding of an FP32 product depends on the device and on the position of the rows in their block."""
@@ -58,7 +62,8 @@ class _PairStats:
     """The sink of ``connected_pairs``. The blocks can hold a pair twice: in a chunk of one cluster, or
     in both rows' clusters when each visits the other's. ``add`` keeps one of the two, so that every
     figure comes from the same similarity. The scan goes down to ``cut - band``, and the pairs near
-    ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i)."""
+    ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i).
+    ``add_block`` takes whole blocks: their dense parts give the same figures without reading the pairs."""
 
     def __init__(self, x: np.ndarray, cut: np.float32, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
         n = len(own)
@@ -88,27 +93,128 @@ class _PairStats:
         i, j, s = i[keep], j[keep], s[keep]
         near = np.flatnonzero(np.abs(s - self.cut) <= self.band)
         s[near] = self._cosines(i[near], j[near])
-        s = np.clip(s, -1.0, 1.0)
+        np.clip(s, -1.0, 1.0, out=s)
         keep = s >= self.cut
         i, j, s = i[keep], j[keep], s[keep]
         if i.size == 0:
             return
         self.count += i.size
         self.forest.union(i, j)
-        before = self.highest.copy()
-        for a in (i, j):
-            np.maximum.at(self.highest, a, s)
-            np.minimum.at(self.lowest, a, s)
-        self.partner[self.highest > before] = len(self.partner)
-        for a, b in ((i, j), (j, i)):
-            best = s == self.highest[a]
-            np.minimum.at(self.partner, a[best], b[best])
-        if self.limit is None or self.limit >= 2:
-            self.listed.append((np.minimum(i, j), np.maximum(i, j), s))
-            self.held += i.size
-            if self.limit is not None and self.held >= self.prune_at:
-                self._prune()
-                self.prune_at = max(_HELD_PAIRS, 2 * self.held)
+        self._merge(np.concatenate([i, j]), np.concatenate([s, s]), np.concatenate([s, s]), np.concatenate([j, i]))
+        self._list(i, j, s)
+
+    def add_block(self, sims: BlockSimilarities, rows: np.ndarray, cols: np.ndarray) -> None:
+        """The pairs of a packed group of blocks, by chunks of at most ``_DENSE_CELLS`` cells. A chunk with
+        few candidate pairs goes through ``add``; a dense one (a pile of similar rows) is reduced where it
+        lies, so that memory and host transfers follow its rows, not its pairs."""
+        s = sims.similarities(rows, cols)
+        dev = _Device(sims.torch)
+        real_r, real_c = dev.put(rows >= 0), dev.put(cols >= 0)
+        r, c = dev.put(rows), dev.put(cols)
+        for bs, vs in _chunks(rows.shape[0], rows.shape[1], cols.shape[1]):
+            sc = s[bs, vs]
+            cand = (sc >= sims.threshold) & real_r[bs, vs][:, :, None] & real_c[bs][:, None, :]
+            cand &= r[bs, vs][:, :, None] != c[bs][:, None, :]
+            found = dev.count(cand)
+            if found == 0:
+                continue
+            if found * _DENSE_SHARE < dev.size(cand):
+                b, v, h = dev.nonzero(cand)
+                self.add(rows[bs, vs][b, v], cols[bs][b, h], dev.host(sc[cand]).astype(np.float32))
+                continue
+            self._dense(dev, sc, cand, rows[bs, vs], cols[bs], r[bs, vs], c[bs])
+
+    def _dense(self, dev: _Device, s: Any, cand: Any, rows: np.ndarray, cols: np.ndarray, r: Any, c: Any) -> None:
+        """``add`` for a dense chunk: the same pairs, kept and decided by the same rules, reduced per row."""
+        n = len(self.own)
+        # The pair (i, j) with i > j also comes as (j, i) when j's probes hold i's cluster: drop this one.
+        own_r = dev.put(self.own[np.maximum(rows, 0)])
+        probes_c = dev.put(self.probes[np.maximum(cols, 0)])
+        later = r[:, :, None] > c[:, None, :]
+        for p in range(self.probes.shape[1]):
+            cand &= ~(later & (own_r[:, :, None] == probes_c[:, None, :, p]))
+        del later
+        near = cand & (dev.abs(s - self.cut) <= self.band)
+        if dev.count(near):
+            b, v, h = dev.nonzero(near)
+            s[dev.index(b, v, h)] = dev.put(self._cosines(rows[b, v], cols[b, h]))
+        del near
+        dev.clip(s)
+        hit = cand & (s >= self.cut)
+        del cand
+        found = dev.count(hit)
+        if found == 0:
+            return
+        self.count += found
+        cidx, ridx = c[:, None, :], r[:, :, None]
+        for axis, idx, own_rows in ((2, cidx, rows), (1, ridx, cols)):
+            top = dev.amax(dev.where(hit, s, -np.inf), axis)
+            low = dev.amin(dev.where(hit, s, np.inf), axis)
+            best = hit & (s == (top[:, :, None] if axis == 2 else top[:, None, :]))
+            partner = dev.amin(dev.where(best, idx, n), axis)
+            del best
+            first = dev.amin(dev.where(hit, idx, n), axis)  # the lowest row it pairs with
+            top, low, partner, first = (dev.host(a).ravel() for a in (top, low, partner, first))
+            seen = partner < n
+            flat = own_rows.ravel()[seen]
+            self._merge(flat, top[seen], low[seen], partner[seen])
+            self.forest.union(flat, first[seen])
+        # The edges left that join two groups: few once the first rows of a pile share one.
+        root_r = dev.put(self._roots(rows))
+        root_c = dev.put(self._roots(cols))
+        apart = hit & (root_r[:, :, None] != root_c[:, None, :])
+        if dev.count(apart):
+            b, v, h = dev.nonzero(apart)
+            self.forest.union(rows[b, v], cols[b, h])
+        del apart
+        if self.limit is not None and self.limit < 2:
+            return
+        listed = hit
+        if self.limit is not None:  # only rows whose group, as far as this chunk shows, is small enough
+            listed = hit & dev.put(self._small(rows, cols))[:, :, None]
+            if not dev.count(listed):
+                return
+        b, v, h = dev.nonzero(listed)
+        i, j = rows[b, v], cols[b, h]
+        self._list(i, j, dev.host(s[dev.index(b, v, h)]).astype(np.float32))
+
+    def _roots(self, idx: np.ndarray) -> np.ndarray:
+        """The group of each row of a block; -1 for padding, which no hit holds."""
+        out = np.full(idx.shape, -1, dtype=np.int64)
+        real = idx >= 0
+        out[real] = self.forest.find(idx[real])
+        return out
+
+    def _small(self, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """Per visitor row: whether its group holds at most ``limit`` of the chunk's rows. A group with more
+        will end above the limit, so its pairs are never listed."""
+        assert self.limit is not None
+        members = np.unique(np.concatenate([rows[rows >= 0], cols[cols >= 0]]))
+        roots, counts = np.unique(self.forest.find(members), return_counts=True)
+        out = np.zeros(rows.shape, dtype=bool)
+        real = rows >= 0
+        at = np.searchsorted(roots, self.forest.find(rows[real]))
+        out[real] = counts[at] <= self.limit
+        return out
+
+    def _merge(self, rows: np.ndarray, top: np.ndarray, low: np.ndarray, partner: np.ndarray) -> None:
+        """Fold per-row candidates into ``highest``, ``lowest`` and ``partner`` (rows may repeat)."""
+        np.minimum.at(self.lowest, rows, low)
+        before = self.highest[rows]
+        np.maximum.at(self.highest, rows, top)
+        after = self.highest[rows]
+        self.partner[rows[after > before]] = len(self.partner)
+        best = top == after
+        np.minimum.at(self.partner, rows[best], partner[best])
+
+    def _list(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
+        if self.limit is not None and self.limit < 2:
+            return
+        self.listed.append((np.minimum(i, j), np.maximum(i, j), s))
+        self.held += i.size
+        if self.limit is not None and self.held >= self.prune_at:
+            self._prune()
+            self.prune_at = max(_HELD_PAIRS, 2 * self.held)
 
     def _cosines(self, i: np.ndarray, j: np.ndarray) -> np.ndarray:
         """Cosine similarities in float64, rounded to float32: 1 for identical rows."""
@@ -152,6 +258,68 @@ class _PairStats:
         i, j, s = self._all()
         order = np.lexsort((j, i))
         return i[order], j[order], s[order]
+
+
+def _chunks(b: int, v: int, h: int) -> Iterator[tuple[slice, slice]]:
+    """Slices of a ``(b, v, h)`` block of at most ``_DENSE_CELLS`` cells (or one row of one block)."""
+    if v * h <= _DENSE_CELLS:
+        step = max(1, _DENSE_CELLS // max(1, v * h))
+        for b0 in range(0, b, step):
+            yield slice(b0, b0 + step), slice(None)
+        return
+    rows = max(1, _DENSE_CELLS // max(1, h))
+    for b0 in range(b):
+        for v0 in range(0, v, rows):
+            yield slice(b0, b0 + 1), slice(v0, v0 + rows)
+
+
+class _Device:
+    """The few array operations of a dense chunk, on numpy arrays (CPU) or torch tensors (GPU)."""
+
+    def __init__(self, torch: Any) -> None:
+        self.t = torch
+
+    def put(self, a: np.ndarray) -> Any:
+        return a if self.t is None else self.t.from_numpy(np.ascontiguousarray(a)).to("cuda")
+
+    def host(self, a: Any) -> np.ndarray:
+        return np.asarray(a) if self.t is None else a.cpu().numpy()
+
+    def count(self, mask: Any) -> int:
+        return int(np.count_nonzero(mask)) if self.t is None else int(mask.sum())
+
+    def size(self, a: Any) -> int:
+        return int(a.size) if self.t is None else int(a.numel())
+
+    def nonzero(self, mask: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.t is None:
+            b, v, h = np.unravel_index(np.flatnonzero(mask), mask.shape)  # faster than nonzero in 3-D
+            return b, v, h
+        b, v, h = (t.cpu().numpy() for t in self.t.nonzero(mask, as_tuple=True))
+        return b, v, h
+
+    def index(self, b: np.ndarray, v: np.ndarray, h: np.ndarray) -> Any:
+        return (b, v, h) if self.t is None else tuple(self.t.from_numpy(a).to("cuda") for a in (b, v, h))
+
+    def abs(self, a: Any) -> Any:
+        return np.abs(a) if self.t is None else a.abs()
+
+    def clip(self, a: Any) -> None:
+        if self.t is None:
+            np.clip(a, -1.0, 1.0, out=a)
+        else:
+            a.clamp_(-1.0, 1.0)
+
+    def where(self, mask: Any, a: Any, other: float | int) -> Any:
+        if self.t is None:
+            return np.where(mask, a, np.asarray(other, dtype=np.asarray(a).dtype))
+        return self.t.where(mask, a, other)
+
+    def amax(self, a: Any, axis: int) -> Any:
+        return a.max(axis=axis) if self.t is None else a.amax(dim=axis)
+
+    def amin(self, a: Any, axis: int) -> Any:
+        return a.min(axis=axis) if self.t is None else a.amin(dim=axis)
 
 
 def _same_content(x: np.ndarray) -> np.ndarray:

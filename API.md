@@ -245,8 +245,10 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 | `ids` | `None` | One id per row, named in errors |
 
 Without listed pairs, or with a fixed `list_pairs_up_to`, memory follows the number of rows (times the
-clusters each is compared in), however many pairs there are, plus one batch of at most about 17 million pairs (1 to 2 GB when all are similar). Time follows the number of pairs compared: a large pile of near-identical rows costs every
-pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
+clusters each is compared in), however many pairs there are, plus one block of at most about 17 million similarities (64 MB) and
+the masks of a part of it (about 50 MB on the CPU). Since 0.2.5 a part of the block where most cells are similar pairs, such as a pile of
+near-identical rows, is reduced where it lies instead of being read pair by pair (0.2.4 took 1 to 2 GB there). Time follows the number of
+pairs compared: a large pile of near-identical rows costs every pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
 of two equally similar rows is `partner`. Which of the compared pairs reach the threshold does not depend on the device. With `blocking`, the
 neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
 compare different pairs.
