@@ -7,6 +7,14 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `l2_normalize(method="direct")` multiplies each row by one over its norm, with the squares summed in
+  float64: 498 ms instead of 588 ms at 500,000 x 768 and 7.6 ms instead of 9.8 at 10,000 on the benchmark
+  machine (not recorded in BENCHMARKS.md), and closer to the exact result (largest difference 1.7e-8
+  against 2.2e-8; norms within 6.3e-8 of 1 against 1.4e-7). It differs from the default in the last bits,
+  so the default (`method="scaled"`) stays as it was: bit-identical to emeans-langchain 0.1.1.
+
 ### Changed
 
 - `connected_pairs` reduces the dense parts of its blocks where they lie (on the GPU when it runs there),

@@ -72,3 +72,65 @@ def test_input_that_is_not_2d_is_named(shape: tuple[int, ...]) -> None:
         with pytest.raises(ValueError, match="must be a 2-D matrix of non-empty rows, got shape"):
             call(x)
     assert _vectors.l2_normalize(np.zeros(0, dtype=np.float32)).size == 0  # no rows: still fine
+
+
+def _exact(x: np.ndarray) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    return x64 / np.linalg.norm(x64, axis=1, keepdims=True)
+
+
+def _within_two_roundings(got: np.ndarray, exact: np.ndarray) -> bool:
+    """One over the norm and the product are each rounded to FP32 once: 2^-24 of the value each."""
+    return bool((np.abs(got - exact) <= 1.01 * 2.0**-23 * np.abs(exact)).all())
+
+
+@pytest.mark.parametrize("d", [3, 384, 768, 3072])
+def test_direct_normalisation_is_closer_to_the_exact_result(d: int) -> None:
+    rng = np.random.default_rng(d)
+    x = (rng.standard_normal((2000, d)) * rng.uniform(1e-3, 1e3, (2000, 1))).astype(np.float32)
+    direct = _vectors.l2_normalize(x, method="direct")
+    scaled = _vectors.l2_normalize(x)
+    assert direct.dtype == np.float32 and direct.flags.c_contiguous
+    exact = _exact(x)
+    assert np.abs(direct - exact).max() <= np.abs(scaled - exact).max()
+    assert _within_two_roundings(direct, exact)
+    assert np.abs(np.linalg.norm(direct.astype(np.float64), axis=1) - 1).max() < 1e-7
+
+
+def test_direct_normalisation_scales_rows_out_of_its_range() -> None:
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((9, 16)).astype(np.float32)
+    x[1] *= np.float32(1e-38)  # subnormal entries: one over the norm leaves the FP32 range
+    x[2] = 0
+    x[2, 5] = np.float32(1e-45)  # the smallest subnormal
+    x[3] *= np.float32(1e37)  # one over the norm would be subnormal
+    x[4] = np.float32(3e38)  # its squares overflow FP32
+    x[5] = 0
+    x[6, 0] = np.nan
+    x[7, 3] = np.inf
+    with np.errstate(invalid="ignore"):
+        direct = _vectors.l2_normalize(x, method="direct", zero_rows="keep")
+        scaled = _vectors.l2_normalize(x, zero_rows="keep")
+    for row in (1, 2, 3, 4, 5, 6, 7):  # the scaled path, bit for bit
+        np.testing.assert_array_equal(direct[row], scaled[row], err_msg=str(row))
+    assert _within_two_roundings(direct[[0, 8]], _exact(x[[0, 8]]))
+    assert np.isfinite(direct[[0, 1, 2, 3, 4, 5, 8]]).all()
+    with pytest.raises(ValueError, match=r"all-zero embedding\(s\) at document index\(es\) \[5\]"):
+        _vectors.l2_normalize(x[:6], method="direct")
+
+
+@pytest.mark.parametrize("values", [7, 1 << 18])
+def test_direct_normalisation_does_not_depend_on_the_blocks(values: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    x = np.random.default_rng(0).standard_normal((3000, 384)).astype(np.float32)
+    x[[10, 2999]] = 0
+    whole = _vectors.l2_normalize(x, method="direct", zero_rows="keep")
+    monkeypatch.setattr(_vectors, "_NORMALIZE_VALUES", values)
+    assert np.array_equal(_vectors.l2_normalize(x, method="direct", zero_rows="keep"), whole)
+
+
+def test_direct_normalisation_arguments() -> None:
+    x = np.ones((2, 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="method must be one of"):
+        _vectors.l2_normalize(x, method="fast")
+    with pytest.raises(ValueError, match="float32 arithmetic only"):
+        _vectors.l2_normalize(x, method="direct", dtype=np.float64)

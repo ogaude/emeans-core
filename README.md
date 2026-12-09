@@ -208,7 +208,8 @@ with the code). In short:
 Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
 `gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
-`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`). 0.2 removes nothing and changes no result at
+`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`,
+`>=0.2.5,<0.3` for `l2_normalize(method="direct")`). 0.2 removes nothing and changes no result at
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
 dimensions) in float64, so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to

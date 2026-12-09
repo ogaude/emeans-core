@@ -532,15 +532,20 @@ or infinite values.
 ### `l2_normalize`
 
 ```python
-l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise")
+l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise", method="scaled")
 ```
 
-Unit-norm float32 rows. Each row is divided by its largest absolute value, then by its norm, in
-row chunks. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
+Unit-norm float32 rows, in row chunks. With `method="scaled"` (the default) each row is divided by its largest
+absolute value, then by its norm: emeans-langchain 0.1.1's results, bit for bit. `method="direct"` (new in
+0.2.5, float32 arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64:
+about 1.2 times faster at 500,000 x 768 and 1.3 times at 10,000 (one CPU), and closer to the exact
+result (largest difference 1.7e-8 against 2.2e-8, norms within 6.3e-8 of 1 against 1.4e-7, at 500,000 x
+768), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
+NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
 zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
-`zero_rows`, and a `dtype` other than float32 or float64. `dedup` itself still rejects all-zero rows.
+`zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values.
 
 ### `as_matrix`
