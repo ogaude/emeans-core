@@ -134,3 +134,20 @@ def test_direct_normalisation_arguments() -> None:
         _vectors.l2_normalize(x, method="fast")
     with pytest.raises(ValueError, match="float32 arithmetic only"):
         _vectors.l2_normalize(x, method="direct", dtype=np.float64)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_reused_buffers_give_numpys_own_results(dtype: type) -> None:
+    # The scaled method works in buffers reused by every block (faster: no new pages per block); its
+    # results must stay those of numpy's allocating operations, bit for bit (the parity with
+    # emeans-langchain 0.1.1 depends on it).
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((5000, 333)).astype(dtype) * rng.uniform(1e-3, 1e3, (5000, 1)).astype(dtype)
+    x[::17] = 0
+    x[1::13] *= 1e30
+    got = _vectors.l2_normalize(x, dtype=dtype, zero_rows="keep")
+    step = max(1, _vectors._NORMALIZE_VALUES // x.shape[1])
+    want = np.concatenate(
+        [_vectors._scaled(x[c0 : c0 + step], np.arange(c0, c0 + step), "keep", []) for c0 in range(0, len(x), step)]
+    ).astype(np.float32)
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))

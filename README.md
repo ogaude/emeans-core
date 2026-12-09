@@ -26,8 +26,8 @@ public, and says in the run report when installing emeans-rocm would help an AMD
 faster, and decides pairs within rounding of the threshold in float64, so `dedup` and `match_external` no longer miss
 exact copies at `threshold=1.0`.
 0.2.5 finds neighbour clusters on AMD GPUs, for large inputs, ranked by float64 products at float16 cost (certified lookup),
-lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, and adds a faster
-`l2_normalize(method="direct")`.
+lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, makes `l2_normalize`
+up to 2.3 times faster in a fresh process (same results), and adds a more accurate `l2_normalize(method="direct")`.
 
 ## Install
 

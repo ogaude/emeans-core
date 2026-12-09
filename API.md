@@ -549,8 +549,7 @@ l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise", method="scaled
 Unit-norm float32 rows, in row chunks. With `method="scaled"` (the default) each row is divided by its largest
 absolute value, then by its norm: emeans-langchain 0.1.1's results, bit for bit. `method="direct"` (new in
 0.2.5, float32 arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64:
-1.2 to 2.7 times faster at 500,000 x 768 (the scaled path is slower when the allocator does not reuse its
-block-sized temporaries, as in a fresh process) and 1.3 times at 10,000 (one CPU), and closer to the exact
+about 1.1 times faster at 500,000 x 768 and at 10,000 (one CPU), and closer to the exact
 result (largest difference 1.7e-8 against 2.2e-8, norms within 5.9e-8 of 1 against 1.3e-7, at 500,000 x
 768 Gaussian rows), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
 NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the

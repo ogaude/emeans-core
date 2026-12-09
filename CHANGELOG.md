@@ -12,14 +12,20 @@ the minor version.
 ### Added
 
 - `l2_normalize(method="direct")` multiplies each row by one over its norm, with the squares summed in
-  float64: about 0.50 s at 500,000 x 768 Gaussian rows, against 0.55 to 0.60 s for the default when the
-  allocator reuses the default's block-sized temporaries and 1.33 s when it does not (a fresh process), and
-  8.5 ms against 10.4 to 11.0 at 10,000, on the benchmark machine (not recorded in BENCHMARKS.md); closer to
-  the exact result (largest difference 1.7e-8 against 2.2e-8; norms within 5.9e-8 of 1 against 1.3e-7). It differs from the default in the last bits,
+  float64: 0.50 to 0.53 s at 500,000 x 768 Gaussian rows against 0.56 to 0.59 s for the (now faster)
+  default, and 8.2 to 8.9 ms against 9.1 to 9.3 at 10,000, on the benchmark machine, each in a fresh process
+  (not recorded in BENCHMARKS.md); closer to the exact result (largest difference 1.7e-8 against 2.2e-8;
+  norms within 5.9e-8 of 1 against 1.3e-7). It differs from the default in the last bits,
   so the default (`method="scaled"`) stays as it was: bit-identical to emeans-langchain 0.1.1.
 
 ### Changed
 
+- `l2_normalize` (the default `method="scaled"`) works in arrays allocated once per call instead of new
+  temporaries for every block of rows: a block's temporary (1 MB) is above glibc's mmap threshold, so each
+  block took new pages from the system. In a fresh process, 300,000 x 768 rows took 0.35 s instead of 0.81 s
+  and 500,000 x 768 0.56 to 0.59 s instead of 1.33 s (a plain `x / np.linalg.norm(x, axis=1, keepdims=True)`:
+  0.37 s at 300,000). Results are bit-identical (36 inputs compared, among them extreme values, zero rows,
+  float64 work and other memory layouts, which keep numpy's own temporaries).
 - GPU neighbour-cluster lookups (`nearest_centroids` on the GPU, and the probes of `dedup` and
   `connected_pairs`) take a certified path on ROCm with Triton, for up to 4 neighbours, more than 8
   centroids and at least 2^27 row-centroid pairs: a fused Triton kernel keeps each row's 8 best centroids from float16 products summed
@@ -105,8 +111,8 @@ the minor version.
 - `l2_normalize` works on smaller blocks of rows, which stay in the CPU cache: 0.35 s instead
   of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md), against its own
   earlier code. A plain `x / np.linalg.norm(x, axis=1, keepdims=True)` takes about as long once the
-  allocator reuses memory, and is about twice as fast in a fresh process (0.37 s against 0.81 s, measured
-  for 0.2.5). Results are
+  allocator reuses memory, and was about twice as fast in a fresh process (0.37 s against 0.81 s, measured
+  for 0.2.5, which fixes that). Results are
   bit-identical.
 - `dedup` with `reference`: the check before clustering reads the vectors in chunks instead of
   converting and normalising all of them, which is then done once, after clustering. Preparing 100,000
