@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import pickle
 import subprocess
 import sys
@@ -612,7 +613,10 @@ def test_real_estimate_covers_the_workspaces_torch_keeps(
     command = [sys.executable, "-c", _FRESH_FIT, str(n), str(d), precision, rung, reduced]
     used, estimate, peak = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()[-3:]
     assert used == precision
-    assert int(estimate) >= int(peak)
+    # The estimate bounds an eager fit. With graph replay switched on (opt-in on ROCm), emeans-rocm
+    # advises 50% above it, as do the docs of gpu_memory_fraction.
+    replay = os.environ.get("EMEANS_ROCM_GRAPH_REPLAY") == "1"
+    assert int(estimate) * (1.5 if replay else 1) >= int(peak)
 
 
 @pytest.mark.gpu

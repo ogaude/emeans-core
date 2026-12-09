@@ -7,6 +7,13 @@ the minor version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests: the fresh-process memory test (`test_real_estimate_covers_the_workspaces_torch_keeps`) allows
+  the peak up to 1.5 times emeans-rocm's estimate when `EMEANS_ROCM_GRAPH_REPLAY=1`, the margin the
+  docs give for graph replay. It failed with replay on (a 404 MB peak against a 381 MB estimate),
+  with emeans-rocm 0.2.12 to 0.2.16; the library is unchanged.
+
 ## [0.2.4] - 2026-12-08
 
 ### Added
