@@ -75,7 +75,8 @@ the minor version.
 ### Changed
 
 - `l2_normalize` works on smaller blocks of rows, which stay in the CPU cache: 0.35 s instead
-  of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md). Results are
+  of 0.70 for 300,000 x 768 on the benchmark machine (not recorded in BENCHMARKS.md), against its own
+  earlier code: a plain `x / np.linalg.norm(x, axis=1, keepdims=True)` takes about as long. Results are
   bit-identical.
 - `dedup` with `reference`: the check before clustering reads the vectors in chunks instead of
   converting and normalising all of them, which is then done once, after clustering. Preparing 100,000
