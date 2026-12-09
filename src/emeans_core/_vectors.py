@@ -53,8 +53,10 @@ _CHUNK = 16384
 4 GB; whole-matrix temporaries would need several times that)."""
 
 _NORMALIZE_VALUES = 1 << 18
-"""Values per step of ``l2_normalize``: its temporaries then stay in the CPU cache, which makes it
-about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768."""
+"""Values per step of ``l2_normalize``: its working arrays then stay in the CPU cache, which makes it
+about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768. They are allocated once per call: a
+block-sized temporary (1 MB) is above glibc's mmap threshold, and new pages for every block made the
+scaled method 2.2 times slower in a fresh process (0.81 s against 0.37 s at 300,000 x 768)."""
 
 _SQUARES = (2.0**-200, 2.0**200)
 """Squared norms outside which ``method="direct"`` takes the scaled path for a row: one over its norm would
@@ -125,6 +127,11 @@ def l2_normalize(
     step = _CHUNK
     if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change
         step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1]))
+    buffers = None
+    if method == "scaled" and x.size and x.flags.c_contiguous:  # other layouts keep numpy's own temporaries
+        # Working arrays reused by every block; float64 work needs its own result array before the cast.
+        shape = (min(step, len(x)), x.shape[1])
+        buffers = (np.empty(shape, dtype=work), None if work == np.float32 else np.empty(shape, dtype=work))
     for c0 in range(0, len(x), step):
         rows = x[c0 : c0 + step]
         if method == "direct":
@@ -139,7 +146,14 @@ def l2_normalize(
             rest = np.flatnonzero(~plain)  # zero, tiny, huge or non-finite rows
             out[c0 + rest] = _scaled(rows[rest], c0 + rest, zero_rows, zero)
             continue
-        out[c0 : c0 + len(rows)] = _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero)
+        if buffers is None:  # their layout decides the order of the sums
+            out[c0 : c0 + len(rows)] = _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero)
+            continue
+        work_rows, result = buffers
+        dst = out[c0 : c0 + len(rows)] if result is None else result[: len(rows)]
+        _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero, dst=dst, work=work_rows[: len(rows)])
+        if result is not None:
+            out[c0 : c0 + len(rows)] = dst
     if zero:
         idx = np.concatenate(zero)
         msg = f"all-zero embedding(s) at {where(idx, ids)}: they have no direction to compare"
@@ -147,19 +161,39 @@ def l2_normalize(
     return out
 
 
-def _scaled(rows: np.ndarray, index: np.ndarray, zero_rows: str, zero: list[np.ndarray]) -> np.ndarray:
+def _scaled(
+    rows: np.ndarray,
+    index: np.ndarray,
+    zero_rows: str,
+    zero: list[np.ndarray],
+    *,
+    dst: np.ndarray | None = None,
+    work: np.ndarray | None = None,
+) -> np.ndarray:
     """Unit rows, each divided by its largest absolute value first so that very large or tiny values do
     not overflow or underflow. All-zero rows are appended to ``zero`` (by ``index``) with
-    ``zero_rows="raise"``, and stay zero otherwise."""
-    peak = np.max(np.abs(rows), axis=1, keepdims=True)
+    ``zero_rows="raise"``, and stay zero otherwise.
+
+    With ``dst`` and ``work`` (C-contiguous, the shape of ``rows``, in ``rows``' dtype; ``rows`` C-contiguous
+    too) the result goes into ``dst`` and ``work`` holds the absolute values, then the squares: the
+    operations of ``np.max(np.abs(rows))``, ``rows / peak`` and ``np.linalg.norm`` (which sums the squares
+    with ``np.add.reduce``), done in place, with the same results bit for bit. Without them numpy allocates
+    its temporaries, in a layout that follows ``rows``' (which decides the order of the sums)."""
+    in_place = dst is not None and work is not None
+    peak = np.max(np.abs(rows, out=work) if in_place else np.abs(rows), axis=1, keepdims=True)
     is_zero = peak[:, 0] == 0
     any_zero = bool(is_zero.any())
     if any_zero:
         if zero_rows == "raise":
             zero.append(index[is_zero])
         peak[is_zero] = 1
-    scaled = rows / peak
-    norm = np.linalg.norm(scaled, axis=1, keepdims=True)
+    scaled: np.ndarray
+    if in_place:
+        scaled = np.divide(rows, peak, out=dst)
+        norm = np.sqrt(np.add.reduce(np.multiply(scaled, scaled, out=work), axis=1, keepdims=True))
+    else:
+        scaled = rows / peak
+        norm = np.linalg.norm(scaled, axis=1, keepdims=True)
     if any_zero:
         norm[is_zero] = 1
     scaled /= norm
