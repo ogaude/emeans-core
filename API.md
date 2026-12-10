@@ -54,7 +54,7 @@ real hardware here (see the README).
 ### `dedup`
 
 ```python
-dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None)
+dedup(x, *, threshold=0.92, keep="first", lengths=None, num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None, external=None, normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False, gpu_threshold=1e6, block_size=1024, cpu_fallback=None, unused_threshold=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, tie_break="probe", ids=None, exact=False, cluster_size=None, blocking=None, grouping="leader", types=None, unit_rows=False)
 ```
 
 Near-duplicate rows of an `(n, d)` embedding matrix. Returns a [`DedupReport`](#dedupreport).
@@ -78,7 +78,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only): the nearest ones other than its own, which counts even when another centroid is nearer. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
 | `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
-| `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores always use normalised FP32 copies, so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
+| `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores use normalised FP32 copies (the rows themselves with `unit_rows=True`), so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
 | `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32; duplicate decisions are always FP32 |
 | `nepochs` | `None` | e-means passes, a positive number, can be fractional (see `fit`); `None`: 20 when `n * k <= 1e7`, else 5 |
@@ -99,6 +99,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`; `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters, or use [`find_probes`](#find_probes) |
 | `grouping` | `"leader"` | `"leader"`: the rule above. `"components"`: every pair at or above `threshold` within the blocking joins one group, which keeps its earliest row (a reference row first); groups are transitive |
 | `types` | `None` | One type per row (compared as strings): rows are only compared with rows and references of the same type. Clustering still uses every row; with `reference`, the references need `types` too |
+| `unit_rows` | `False` | New in 0.2.6. `True`: the rows (and `reference` vectors) are already of unit norm: checked (float64 norms within 1e-6 of 1, else `ValueError` naming the rows, before clustering) and used as given, bits unchanged. Independent of `normalize`, which only chooses what the clustering sees. Similarities are then inner products of the given rows (they can differ from cosines by about 2e-6). Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them |
 
 `exact`, `blocking` and `num_clusters`/`cluster_size` are alternatives: give at most one of them.
 
@@ -195,17 +196,18 @@ id counts differ, or for mixed dimensions and NaN or infinite values (`dedup` ca
 ### `match_external`
 
 ```python
-match_external(x, candidates, candidate_ids, threshold)
+match_external(x, candidates, candidate_ids, threshold, *, unit_rows=False)
 ```
 
 Compares each row with its own external candidates (typically the vectors a vector store
 returned for it), by FP32 cosine similarity. Row `i` matches when its best similarity to
 `candidates[i]` (an `(m_i, d)` matrix, possibly empty) is at least `threshold - 1e-6`; ties go to
-the earlier candidate. From 0.2.4, similarities near the threshold are computed again in float64, as in `dedup`. `x` holds raw finite rows (normalised here). Returns
+the earlier candidate. From 0.2.4, similarities near the threshold are computed again in float64, as in `dedup`. `x` holds raw finite rows, normalised here (with `unit_rows=True`, rows and candidates already of unit norm are checked and used as given: new in 0.2.6). Returns
 [`ExternalMatches`](#externalmatches), to pass to `dedup(external=...)`. Raises `ValueError` when
 the row, candidate-set and id-set counts differ, when a row's candidates and ids differ in count (rows without candidates are not checked),
 when a candidate's dimension differs, for NaN or infinite values in rows or candidate vectors,
-and for all-zero rows or candidate vectors.
+for all-zero rows or candidate vectors, and, with `unit_rows=True`, for rows or candidate vectors off unit
+norm (float64 norm more than 1e-6 from 1).
 
 ### `ExternalMatches`
 

@@ -127,6 +127,8 @@ def match_external(
     candidates: Sequence[Any],
     candidate_ids: Sequence[Sequence[str]],
     threshold: float,
+    *,
+    unit_rows: bool = False,
 ) -> ExternalMatches:
     """Compare each row with its own external candidates, by FP32 cosine similarity.
 
@@ -140,8 +142,12 @@ def match_external(
         candidates: One matrix of candidate vectors per row.
         candidate_ids: One id per candidate vector, per row.
         threshold: Cosine similarity at or above which a row duplicates a candidate.
+        unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
+            (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
+            their bits unchanged; similarities are then their inner products.
     """
-    raw = np.asarray(x, dtype=np.float32)
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        raw = np.ascontiguousarray(x, dtype=np.float32)
     if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
         msg = f"match_external: {len(raw)} rows but {len(candidates)} candidate sets and {len(candidate_ids)} id sets"
         raise ValueError(msg)
@@ -153,10 +159,11 @@ def match_external(
     matched = np.zeros(n, dtype=bool)
     sims = np.zeros(n, dtype=np.float32)
     ids: list[str | None] = [None] * n
-    unit = l2_normalize(raw)
+    unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
-        vecs = np.asarray(found, dtype=np.float32)
+        with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+            vecs = np.ascontiguousarray(found, dtype=np.float32)
         if vecs.size == 0:
             continue
         if len(candidate_ids[i]) != len(vecs):
@@ -170,7 +177,9 @@ def match_external(
             bad = np.flatnonzero(~np.isfinite(vecs).all(axis=1))[:10].tolist()
             msg = f"match_external: row {i} has candidate vectors with NaN or infinite values at {bad}"
             raise ValueError(msg)
-        cands = l2_normalize(vecs)
+        # With unit_rows, the error names candidates as "document index(es)": their place in this row's set.
+        context = f"match_external: row {i} candidate vectors: "
+        cands = l2_normalize(vecs) if not unit_rows else _given_unit(vecs, context)
         s = cands @ unit[i]
         near = np.flatnonzero(np.abs(s - cut) <= band)
         if near.size:
@@ -181,6 +190,18 @@ def match_external(
             sims[i] = min(1.0, float(s[a]))
             ids[i] = candidate_ids[i][a]
     return ExternalMatches(matched, sims, ids)
+
+
+def _given_unit(x: np.ndarray, context: str) -> np.ndarray:
+    """``checked_unit(x)``, its off-norm error prefixed with ``context``. The all-zero error is left as
+    ``l2_normalize`` words it, so that it reads the same with or without ``unit_rows``."""
+    try:
+        return checked_unit(x)
+    except ValueError as error:
+        if unit_problems(x)[0].size:
+            msg = f"{context}{error}"
+            raise ValueError(msg) from error
+        raise
 
 
 @dataclass(frozen=True)
