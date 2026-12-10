@@ -28,6 +28,9 @@ exact copies at `threshold=1.0`.
 0.2.5 finds neighbour clusters on AMD GPUs, for large inputs, ranked by float64 products at float16 cost (certified lookup),
 lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, makes `l2_normalize`
 up to 2.3 times faster in a fresh process (same results), and adds a more accurate `l2_normalize(method="direct")`.
+0.2.6 adds `unit_rows=True` to `dedup`, `connected_pairs` and `match_external`, which take rows already of unit
+norm as given (checked, not normalised again, so their last bits and neighbour clusters stay the caller's), and a
+public `find_probes` that returns the clusters `connected_pairs` compares each row in.
 
 ## Install
 
@@ -197,8 +200,8 @@ with the code). In short:
 - `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
-- `connected_pairs`, `PairGroups` (new in 0.2.4): groups of similar rows with their similarities and pairs,
-  for merging rather than dropping.
+- `connected_pairs`, `PairGroups` (new in 0.2.4), `find_probes` (new in 0.2.6): groups of similar rows with
+  their similarities and pairs, for merging rather than dropping, and the clusters each row is compared in.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`, `clear_probe_cache`,
@@ -212,7 +215,7 @@ Versioning: semantic versioning, and while in 0.x a breaking change bumps the mi
 Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
 `gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
 `detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`,
-`>=0.2.5,<0.3` for `l2_normalize(method="direct")`). 0.2 removes nothing and changes no result at
+`>=0.2.5,<0.3` for `l2_normalize(method="direct")`, `>=0.2.6,<0.3` for `unit_rows` and `find_probes`). 0.2 removes nothing and changes no result at
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
 dimensions) in float64, and that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
 products (rows whose nearest clusters are within rounding of each other can get another of them), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
@@ -306,10 +309,11 @@ candidates. The CHANGELOG lists the details.
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
   with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
-  `nearest_centroids` and `make_assigner(...).assign`. Scores
-  always use L2-normalised FP32 copies, so all-zero rows raise `ValueError` ("no direction to
-  compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean
-  distances.
+  `nearest_centroids` and `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with
+  `unit_rows=True` the rows themselves after a float64 check that their norms are within 1e-6 of 1
+  (similarities are then inner products of the given rows). Either way all-zero rows raise `ValueError`
+  ("no direction to compare"). `normalize=False` only changes the clustering, which then uses raw
+  Euclidean distances (`unit_rows` is independent of it).
 
 ## Backends, precision and determinism
 
