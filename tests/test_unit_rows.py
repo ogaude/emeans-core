@@ -665,3 +665,25 @@ def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int) -
         expected[i] = [labels[i], *others, *[labels[i]] * (m - len(others))]
 
     assert np.array_equal(find_probes(x, labels, centroids, m), expected)
+
+
+def test_documented_recipe_needs_the_float32_cast() -> None:
+    """Each centroid step of the recipe is needed: casting float64 centroids to float32 before dividing
+    them by their norms gives the unit centroids ``find_probes`` uses, bit for bit; dividing in float64
+    and casting at the end does not. On random rows the change (a few ulp per value) is too small to move
+    a probe, so the test above alone would also pass without the cast."""
+    rng = np.random.default_rng(46)
+    centroids = rng.standard_normal((12, 48)) * 3
+    centroids[5] = 0
+
+    used = _dedup.unit_centroids(np.ascontiguousarray(centroids, dtype=np.float32))
+    c32 = np.asarray(centroids, dtype=np.float32)
+    norms = np.linalg.norm(c32, axis=1, keepdims=True)
+    documented = c32 / np.where(norms > 0, norms, 1)
+    norms64 = np.linalg.norm(centroids, axis=1, keepdims=True)
+    without_cast = (centroids / np.where(norms64 > 0, norms64, 1)).astype(np.float32)
+
+    assert documented.dtype == np.float32
+    assert np.array_equal(documented.view(np.int32), used.view(np.int32))
+    assert not np.array_equal(without_cast.view(np.int32), used.view(np.int32))
+    assert not without_cast[5].any() and not used[5].any()  # an all-zero centroid stays zero either way
