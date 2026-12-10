@@ -78,7 +78,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only): the nearest ones other than its own, which counts even when another centroid is nearer. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
 | `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
-| `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores use normalised FP32 copies (the rows themselves with `unit_rows=True`), so all-zero rows raise either way (unlike `prepare(normalize=False)`) |
+| `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores use normalised FP32 copies (the rows themselves with `unit_rows=True`), so all-zero rows raise either way (unlike `prepare(normalize=False)`). With `normalize=False`, `reference` rows get their own cluster by L2 distance between their raw vectors and the centroids |
 | `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32; duplicate decisions are always FP32 |
 | `nepochs` | `None` | e-means passes, a positive number, can be fractional (see `fit`); `None`: 20 when `n * k <= 1e7`, else 5 |
@@ -96,7 +96,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
 | `cluster_size` | `None` | Target rows per blocking cluster: `num_clusters = round(n / cluster_size)`, at least 1 |
-| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`; `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters, or use [`find_probes`](#find_probes) |
+| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`. To get these clusters, use [`find_probes`](#find_probes)`(x, labels, centroids, neighbor_clusters)`. With `nearest_centroids`, which takes centroids as given: cast the centroids to float32 first, divide them by `np.where(norms > 0, norms, 1)` (the norms of the float32 centroids), normalise the rows as `l2_normalize(np.ascontiguousarray(x, dtype=np.float32))`, ask for `neighbor_clusters + 1` clusters and keep the row's own label first, then the others in order |
 | `grouping` | `"leader"` | `"leader"`: the rule above. `"components"`: every pair at or above `threshold` within the blocking joins one group, which keeps its earliest row (a reference row first); groups are transitive |
 | `types` | `None` | One type per row (compared as strings): rows are only compared with rows and references of the same type. Clustering still uses every row; with `reference`, the references need `types` too |
 | `unit_rows` | `False` | New in 0.2.6. `True`: the rows (and `reference` vectors) are already of unit norm: checked (float64 norms within 1e-6 of 1, else `ValueError` naming the rows, before clustering) and used as given, bits unchanged. Independent of `normalize`, which only chooses what the clustering sees. Similarities are then inner products of the given rows (they can differ from cosines by about 2e-6). Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them |
@@ -237,7 +237,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 |---|---|---|
 | `x` | | `(n, d)` embeddings, normalised here unless `unit_rows=True`. Rows normalised before change in the last bits when normalised again (see `l2_normalize`), which can change a row's neighbour clusters where two are near-tied: pass the raw rows, or the unit rows with `unit_rows=True` |
 | `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
-| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero); `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters, or use [`find_probes`](#find_probes) |
+| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero). To get these clusters, use [`find_probes`](#find_probes)`(x, labels, centroids, neighbor_clusters)` on the same device as `connected_pairs`. With `nearest_centroids`, which takes centroids as given: cast the centroids to float32 first, divide them by `np.where(norms > 0, norms, 1)` (the norms of the float32 centroids), normalise the rows as `l2_normalize(np.ascontiguousarray(x, dtype=np.float32))`, ask for `neighbor_clusters + 1` clusters on the same device as `connected_pairs` and with `precision=neighbor_precision`, and keep the row's own label first, then the others in order |
 | `neighbor_clusters` | `2` | How many other clusters, with `blocking`: a row's own cluster (its label), plus the nearest clusters other than it. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32. On ROCm with Triton, for up to 3 neighbour clusters on large inputs, both values take `nearest_centroids`'s certified path (exact ranking at float16 cost) |
 | `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
@@ -595,11 +595,14 @@ result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no 
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
 zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
 `zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
-Does not check for NaN or infinite values. Not idempotent bit for bit (either method): normalising unit rows
-again changes some values in the last bit (3,951 of 19,200 for 600 Gaussian rows of 32 values, by at most
-6e-8). `dedup`, `connected_pairs` and `match_external` normalise their input themselves, so give them the raw
-rows: rows normalised before give similarities that can differ in the last bits, and in `dedup` and
-`connected_pairs` other neighbour clusters where two are near-tied.
+Does not check for NaN or infinite values. In float32 arithmetic (`dtype=np.float32`, either method) it is
+not idempotent bit for bit: normalising unit rows again changes some values in their last bits (up to 2 ulp,
+at most 6e-8): for 600 Gaussian rows of 32 values, 3,951 of the 19,200 values with `"scaled"` and 2,816 with
+`"direct"`. With `dtype=np.float64` normalising again gave the same bits (measured at 32, 64 and 768
+values per row). `dedup`, `connected_pairs` and `match_external` normalise their input themselves unless
+given `unit_rows=True`, so give them the raw rows, or rows already of unit norm with `unit_rows=True`: rows
+normalised again give similarities that can differ in the last bits, other neighbour clusters where two are
+near-tied, and in `dedup` other clusters too (e-means trains on those rows).
 
 ### `as_matrix`
 

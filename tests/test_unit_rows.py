@@ -636,3 +636,32 @@ def test_match_external_fortran_input(monkeypatch: pytest.MonkeyPatch) -> None:
     seen.clear()
     _dedup.dedup(fortran, threshold=0.9, device="cpu")
     assert np.array_equal(from_match.view(np.uint32), seen[0].view(np.uint32))
+
+
+# --- documented recipe ---
+
+
+@pytest.mark.parametrize("centroid_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("m", [1, 2])
+def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int) -> None:
+    """API.md's ``nearest_centroids`` recipe gives ``find_probes``'s clusters exactly (CPU)."""
+    from emeans_core import nearest_centroids
+
+    rng = np.random.default_rng(40 + m)
+    n, d, k = 3000, 48, 12
+    x = np.asfortranarray(rng.standard_normal((n, d)))  # float64, Fortran-ordered
+    centroids = (rng.standard_normal((k, d)) * 3).astype(centroid_dtype)
+    centroids[5] = 0  # an all-zero centroid stays zero
+    labels = rng.integers(0, k, n)
+
+    c32 = np.asarray(centroids, dtype=np.float32)
+    norms = np.linalg.norm(c32, axis=1, keepdims=True)
+    uc = c32 / np.where(norms > 0, norms, 1)
+    u = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    near = nearest_centroids(u, uc, m + 1)
+    expected = np.empty((n, m + 1), dtype=np.int64)
+    for i in range(n):
+        others = [c for c in near[i] if c != labels[i]][:m]
+        expected[i] = [labels[i], *others, *[labels[i]] * (m - len(others))]
+
+    assert np.array_equal(find_probes(x, labels, centroids, m), expected)
