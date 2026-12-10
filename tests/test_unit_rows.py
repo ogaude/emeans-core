@@ -11,7 +11,7 @@ import pytest
 
 from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
-from tests.conftest import blobs
+from tests.conftest import blobs, near_duplicates
 
 # --- the unit-norm check ---
 
@@ -387,3 +387,127 @@ def test_find_probes_bad_rows() -> None:
         find_probes(raw, labels[:5], centroids)
     with pytest.raises(ValueError, match=r"blocking labels must be in \[0, 6\)"):
         find_probes(raw, labels + 6, centroids)
+
+
+# --- dedup(unit_rows=) ---
+
+
+def _dup_rows(seed: int = 11) -> np.ndarray:
+    """Near-duplicate rows of assorted norms, so that normalising them matters."""
+    x, _ = near_duplicates(300, 0.4, 32, 0.15, seed)
+    rng = np.random.default_rng(seed)
+    return (x * rng.uniform(0.5, 3.0, size=(len(x), 1))).astype(np.float32)
+
+
+def _same_report(a: _dedup.DedupReport, b: _dedup.DedupReport) -> None:
+    assert a.kept == b.kept
+    assert [(d.index, d.score, d.kept_index, d.reference_id) for d in a.drops] == [
+        (d.index, d.score, d.kept_index, d.reference_id) for d in b.drops
+    ]
+    assert a.cluster_ids == b.cluster_ids
+    assert a.num_clusters == b.num_clusters
+    assert a.backend == b.backend
+    assert a.info == b.info
+
+
+@pytest.mark.parametrize(
+    "case", ["leader", "components", "blocking", "types", "ids", "longest", "reference", "exact", "small"]
+)
+def test_dedup_identity(case: str) -> None:
+    raw = _dup_rows()
+    n = len(raw)
+    kw: dict[str, Any] = {"threshold": 0.9, "device": "cpu", "num_clusters": 8}
+    left_kw: dict[str, Any] = {}
+    right_kw: dict[str, Any] = {}
+    if case == "components":
+        kw["grouping"] = "components"
+    elif case == "blocking":
+        del kw["num_clusters"]
+        kw["blocking"] = _blocking(l2_normalize(raw))
+    elif case == "types":
+        kw["types"] = [i % 3 for i in range(n)]
+    elif case == "ids":
+        kw["ids"] = [f"r{i}" for i in range(n)]
+    elif case == "longest":
+        kw["keep"] = "longest"
+        kw["lengths"] = np.random.default_rng(1).integers(1, 50, n)
+    elif case == "reference":
+        ref = raw[:40] * np.float32(1.7)
+        ids = [f"ref-{i}" for i in range(40)]
+        left_kw["reference"] = _dedup.ReferenceVectors(ref, ids)
+        right_kw["reference"] = _dedup.ReferenceVectors(l2_normalize(ref), ids)
+    elif case == "exact":
+        del kw["num_clusters"]
+        kw["exact"] = True
+    elif case == "small":
+        del kw["num_clusters"]
+    left = _dedup.dedup(raw, **kw, **left_kw)
+    right = _dedup.dedup(l2_normalize(raw), unit_rows=True, **kw, **right_kw)
+    _same_report(left, right)
+    assert left.drops
+    if case == "reference":
+        assert any(d.reference_id is not None for d in left.drops)
+
+
+def test_dedup_not_unit_raises_naming_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_clustering(*args: object, **kw: object) -> None:
+        raise AssertionError("clustering ran before the arguments were checked")
+
+    monkeypatch.setattr(_dedup, "_block", no_clustering)
+    unit = l2_normalize(_dup_rows())
+    unit[9] *= np.float32(1.01)
+    ids = [f"r{i}" for i in range(len(unit))]
+    with pytest.raises(ValueError, match=r"unit_rows=True.*document id\(s\) \['r9'\]"):
+        _dedup.dedup(unit, unit_rows=True, ids=ids, num_clusters=8, device="cpu")
+
+
+def test_dedup_zero_row_raises_with_unit_rows() -> None:
+    unit = l2_normalize(_dup_rows())
+    unit[5] = 0
+    with pytest.raises(ValueError, match=r"all-zero embedding\(s\) at document index\(es\) \[5\]"):
+        _dedup.dedup(unit, unit_rows=True, num_clusters=8, device="cpu")
+
+
+def test_dedup_normalize_false_unit_rows() -> None:
+    unit = l2_normalize(_dup_rows())
+    unit = np.vstack([unit, unit[[3, 17, 40]]])  # exact copies at the end
+    n = len(unit)
+    report = _dedup.dedup(unit, normalize=False, unit_rows=True, num_clusters=8, device="cpu")
+    dropped = {d.index: d for d in report.drops}
+    for i in range(n - 3, n):
+        assert i in dropped
+        assert dropped[i].score == pytest.approx(1.0, abs=1e-6)
+
+
+def test_dedup_uses_the_given_bits(monkeypatch: pytest.MonkeyPatch) -> None:
+    unit = l2_normalize(l2_normalize(_dup_rows()))  # normalised twice: not what one normalisation gives
+    before = unit.view(np.uint32).copy()
+    seen: list[np.ndarray] = []
+    real = _dedup._probes
+
+    def recording(s: Any, u: np.ndarray, *args: Any) -> np.ndarray:
+        seen.append(u.copy())
+        return real(s, u, *args)
+
+    monkeypatch.setattr(_dedup, "_probes", recording)
+    expected = _dedup.dedup(unit, unit_rows=True, num_clusters=8, device="cpu")
+    assert len(seen) == 1
+    assert np.array_equal(seen[0].view(np.uint32), before)
+    assert np.array_equal(unit.view(np.uint32), before)
+    frozen = unit.copy()
+    frozen.flags.writeable = False
+    got = _dedup.dedup(frozen, unit_rows=True, num_clusters=8, device="cpu")
+    _same_report(expected, got)
+    assert np.array_equal(frozen.view(np.uint32), before)
+
+
+def test_dedup_reference_bits_unchanged() -> None:
+    unit = l2_normalize(_dup_rows())
+    ref = unit[:40].copy()
+    before = ref.view(np.uint32).copy()
+    ids = [f"ref-{i}" for i in range(40)]
+    report = _dedup.dedup(
+        unit, unit_rows=True, num_clusters=8, device="cpu", reference=_dedup.ReferenceVectors(ref, ids)
+    )
+    assert {d.index for d in report.drops if d.reference_id is not None} >= set(range(40))
+    assert np.array_equal(ref.view(np.uint32), before)
