@@ -407,7 +407,11 @@ def _same_report(a: _dedup.DedupReport, b: _dedup.DedupReport) -> None:
     assert a.cluster_ids == b.cluster_ids
     assert a.num_clusters == b.num_clusters
     assert a.backend == b.backend
-    assert a.info == b.info
+    timings = {key for key in a.info if key.endswith("_ns")}  # wall-clock times differ between runs
+    assert {k: v for k, v in a.info.items() if k not in timings} == {
+        k: v for k, v in b.info.items() if k not in timings
+    }
+    assert set(a.info) == set(b.info)
 
 
 @pytest.mark.parametrize(

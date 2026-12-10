@@ -17,7 +17,17 @@ import numpy as np
 from emeans_core import _backend
 from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
-from emeans_core._vectors import _CHUNK, ZERO_ROWS, as_matrix, checked_unit, clamp_k, l2_normalize, product_error, where
+from emeans_core._vectors import (
+    _CHUNK,
+    ZERO_ROWS,
+    as_matrix,
+    checked_unit,
+    clamp_k,
+    l2_normalize,
+    product_error,
+    unit_problems,
+    where,
+)
 
 _MAX_RESPLIT_ROUNDS = 4
 
@@ -202,6 +212,7 @@ class _Settings:
     blocking: tuple[np.ndarray, np.ndarray] | None = None
     grouping: str = "leader"
     types: Sequence[Any] | None = None
+    unit_rows: bool = False
 
 
 GROUPINGS: tuple[str, ...] = ("leader", "components")
@@ -239,6 +250,7 @@ def dedup(
     blocking: tuple[Any, Any] | None = None,
     grouping: Literal["leader", "components"] = "leader",
     types: Sequence[Any] | None = None,
+    unit_rows: bool = False,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -313,6 +325,11 @@ def dedup(
         types: One type per row (any values, compared as strings): rows are then only compared
             with rows, and reference vectors, of the same type, in either grouping. Clustering
             still uses every row. With ``reference``, the references need ``types`` too.
+        unit_rows: ``True``: the rows (and ``reference`` vectors) are already of unit norm. They are
+            checked (norms computed in float64 must be within 1e-6 of 1, else ``ValueError`` naming the
+            rows, before clustering) and used as given, their bits unchanged. Independent of
+            ``normalize``, which only chooses what clustering sees. Similarities are then inner products
+            of the given rows (they can differ from cosines by about 2e-6).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -435,6 +452,7 @@ def dedup(
         blocking=given,
         grouping=grouping,
         types=types,
+        unit_rows=unit_rows,
     )
     rows = [raw]  # handed over so that _analyse holds the only reference to the converted copy
     del raw
@@ -827,9 +845,12 @@ def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
     return np.arange(n)
 
 
-def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np.ndarray] | None:
+def _reference_rows(
+    reference: ReferenceVectors, d: int, unit_rows: bool = False
+) -> tuple[np.ndarray, np.ndarray] | None:
     """The reference rows and their normalised copy (``None`` when there are none), after checking
-    their count, dimension, values and norms."""
+    their count, dimension, values and norms. With ``unit_rows`` the rows are checked to be of unit
+    norm and given back as the second item too (no copy unless they are read-only)."""
     ref_raw = reference._shared_matrix()
     if not len(ref_raw):
         return None
@@ -837,13 +858,15 @@ def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np
         msg = f"ReferenceVectors: reference vectors have dimension {ref_raw.shape[1]} but documents have {d}"
         raise ValueError(msg)
     try:
+        if unit_rows:
+            return ref_raw, checked_unit(ref_raw, ids=list(reference.ids))
         return ref_raw, l2_normalize(ref_raw, ids=list(reference.ids))
     except ValueError as error:
         msg = f"ReferenceVectors: {error}"
         raise ValueError(msg) from error
 
 
-def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
+def _reference_looks_valid(reference: ReferenceVectors, d: int, unit_rows: bool = False) -> bool:
     """Whether the reference vectors pass ``_reference_rows``' checks, read a chunk at a time without
     building its copies. ``False`` also when this cannot tell (other array types)."""
     vectors, count = reference.vectors, len(reference.ids)
@@ -858,6 +881,8 @@ def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
             if part.ndim != 2 or part.shape[1] != d or _backend.nonfinite_rows(part).size:
                 return False
             if not part.any(axis=1).all():  # an all-zero row
+                return False
+            if unit_rows and unit_problems(part)[0].size:  # a row off unit norm
                 return False
     except (TypeError, ValueError):
         return False
@@ -876,16 +901,18 @@ def _analyse(
     # reference vectors are converted after it, so their copies do not add to its memory. Before it,
     # they are only read; the conversion runs early just to raise its error (its copies are dropped).
     order = _keep_order(s, lengths, n)
-    if isinstance(s.reference, ReferenceVectors) and not _reference_looks_valid(s.reference, raw.shape[1]):
-        _reference_rows(s.reference, raw.shape[1])
-    unit = l2_normalize(raw, ids=s.ids)
+    if isinstance(s.reference, ReferenceVectors) and not _reference_looks_valid(s.reference, raw.shape[1], s.unit_rows):
+        _reference_rows(s.reference, raw.shape[1], s.unit_rows)
+    unit = checked_unit(raw, ids=s.ids) if s.unit_rows else l2_normalize(raw, ids=s.ids)
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
     probes = _probes(s, unit, labels, centroids, backend, info)
     ref_x = ref_labels = None
     ref_ids: Sequence[str] = []
-    found = _reference_rows(s.reference, unit.shape[1]) if isinstance(s.reference, ReferenceVectors) else None
+    found = (
+        _reference_rows(s.reference, unit.shape[1], s.unit_rows) if isinstance(s.reference, ReferenceVectors) else None
+    )
     if found is not None and isinstance(s.reference, ReferenceVectors):
         ref_raw, ref_x = found
         if s.normalize:
