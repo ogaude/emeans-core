@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from emeans_core import PairGroups, _dedup, _pairs, connected_pairs, fit
+from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
 from tests.conftest import blobs
 
@@ -237,3 +237,153 @@ def test_connected_pairs_read_only_input_gpu() -> None:
 
 def test_internal_helper_renamed() -> None:
     assert hasattr(_dedup, "_find_probes")
+
+
+# --- find_probes ---
+
+
+def _probes_of_connected_pairs(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, **kw: Any) -> np.ndarray:
+    calls = _record_probes(monkeypatch)
+    connected_pairs(x, 0.9, **kw)
+    assert len(calls) == 1
+    monkeypatch.undo()
+    return calls[0]["probes"]
+
+
+@pytest.mark.parametrize("m", [0, 1, 2, 5])
+@pytest.mark.parametrize("given", ["raw", "unit", "keep-zero"])
+def test_find_probes_matches_connected_pairs(monkeypatch: pytest.MonkeyPatch, m: int, given: str) -> None:
+    raw = _raw_rows()
+    zero_rows: Literal["raise", "keep"] = "raise"
+    if given == "keep-zero":
+        raw[11] = 0
+        zero_rows = "keep"
+    labels, centroids = _blocking(raw)
+    x = l2_normalize(raw, zero_rows=zero_rows) if given == "unit" else raw
+    unit_rows = given == "unit"
+    expected = _probes_of_connected_pairs(
+        monkeypatch,
+        x,
+        blocking=(labels, centroids),
+        neighbor_clusters=m,
+        unit_rows=unit_rows,
+        zero_rows=zero_rows,
+        device="cpu",
+    )
+    got = find_probes(x, labels, centroids, m, unit_rows=unit_rows, zero_rows=zero_rows)
+    assert got.dtype == np.int64
+    assert np.array_equal(got, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [1, 2])
+def test_find_probes_gpu_matches_connected_pairs(monkeypatch: pytest.MonkeyPatch, m: int) -> None:
+    raw = _raw_rows(2000, 64)
+    labels, centroids = _blocking(raw, k=20)
+    expected = _probes_of_connected_pairs(
+        monkeypatch, raw, blocking=(labels, centroids), neighbor_clusters=m, device="gpu"
+    )
+    got = find_probes(raw, labels, centroids, m, device="gpu")
+    assert np.array_equal(got, expected)
+
+
+def _drift_rows() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unit rows whose components 0 and 1 are near-tied, and centroids e0, e1, -e2."""
+    rng = np.random.default_rng(0)
+    d = 16
+    r = rng.standard_normal((5000, d)).astype(np.float32)
+    r[:, 1] = np.nextafter(r[:, 0], np.float32(10))
+    r[:, :2] = np.abs(r[:, :2]) + 1
+    c = np.zeros((3, d), np.float32)
+    c[0, 0] = 1
+    c[1, 1] = 1
+    c[2, 2] = -1
+    return l2_normalize(r), np.full(len(r), 2), c
+
+
+def test_find_probes_drift_and_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    u, labels, c = _drift_rows()
+    given = find_probes(u, labels, c, 1, unit_rows=True)
+    again = find_probes(u, labels, c, 1)  # normalised once more: the last bits move
+    assert (given != again).any(axis=1).sum() > 0
+    calls = _record_probes(monkeypatch)
+    connected_pairs(u, 0.99, blocking=(labels, c), neighbor_clusters=1, unit_rows=True, device="cpu")
+    assert np.array_equal(calls[0]["unit"].view(np.uint32), u.view(np.uint32))
+    assert np.array_equal(given, calls[0]["probes"])
+
+
+def test_find_probes_shape() -> None:
+    raw = _raw_rows()
+    labels, centroids = _blocking(raw, k=6)
+    labels = (labels + 1) % 6  # column 0 is the label, even where another centroid is nearer
+    for m, width in ((0, 1), (2, 3), (5, 6), (9, 6)):
+        got = find_probes(raw, labels, centroids, m)
+        assert got.dtype == np.int64 and got.shape == (len(raw), width)
+        assert np.array_equal(got[:, 0], labels)
+        if width > 1:
+            assert not (got[:, 1:] == labels[:, None]).any()
+    empty = find_probes(np.zeros((0, raw.shape[1]), np.float32), np.zeros(0, np.int64), centroids, 2)
+    assert empty.dtype == np.int64 and empty.shape == (0, 3)
+    padded = find_probes(raw[:3], np.zeros(3, np.int64), centroids[:1], 2)
+    assert padded.shape == (3, 1)
+
+
+def test_find_probes_zero_norm_centroid(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _raw_rows()
+    labels, centroids = _blocking(raw)
+    centroids[3] = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        got = find_probes(raw, labels, centroids, 2)
+    expected = _probes_of_connected_pairs(
+        monkeypatch, raw, blocking=(labels, centroids), neighbor_clusters=2, device="cpu"
+    )
+    assert np.array_equal(got, expected)
+
+
+def test_find_probes_device_and_precision_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _raw_rows(40)
+    labels, centroids = _blocking(raw)
+    bad: list[dict[str, Any]] = [
+        {"device": "tpu"},
+        {"precision": "fp8"},
+        {"precision": "fp16", "device": "cpu"},
+        {"zero_rows": "drop"},
+    ]
+    for kw in bad:
+        with pytest.raises(ValueError):
+            find_probes(raw, labels, centroids, 2, **kw)
+    with pytest.raises(ValueError, match="device must be"):
+        find_probes(raw, labels, centroids, 2, device="tpu")
+    with pytest.raises(ValueError, match="precision='fp16' needs a GPU device"):
+        find_probes(raw, labels, centroids, 2, precision="fp16")
+    with pytest.raises(ValueError, match="neighbor_clusters must be >= 0"):
+        find_probes(raw, labels, centroids, -1)
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: "no GPU here")
+    with pytest.raises(RuntimeError, match="no GPU here"):
+        find_probes(raw, labels, centroids, 2, device="gpu")
+
+
+def test_find_probes_bad_rows() -> None:
+    raw = _raw_rows(40)
+    labels, centroids = _blocking(raw)
+    nan = raw.copy()
+    nan[5, 0] = np.nan
+    with pytest.raises(ValueError, match=r"NaN or infinite values at document index\(es\) \[5\]"):
+        find_probes(nan, labels, centroids)
+    off = l2_normalize(raw)
+    off[6] *= np.float32(1.01)
+    with pytest.raises(ValueError, match=r"unit_rows=True.*\[6\]"):
+        find_probes(off, labels, centroids, unit_rows=True)
+    zero = raw.copy()
+    zero[7] = 0
+    with pytest.raises(ValueError, match=r"all-zero embedding\(s\) at document index\(es\) \[7\]"):
+        find_probes(zero, labels, centroids)
+    with pytest.raises(ValueError, match="vectors must be a 2-D matrix"):
+        find_probes(raw[0], labels, centroids)
+    with pytest.raises(ValueError, match="blocking centroids must be a"):
+        find_probes(raw, labels, centroids[:, :3])
+    with pytest.raises(ValueError, match="blocking labels must be"):
+        find_probes(raw, labels[:5], centroids)
+    with pytest.raises(ValueError, match=r"blocking labels must be in \[0, 6\)"):
+        find_probes(raw, labels + 6, centroids)
