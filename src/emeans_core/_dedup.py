@@ -482,8 +482,7 @@ def _block(
         return np.zeros(n, dtype=np.int64), mean, mean, "none", info0
     if s.blocking is not None:
         given_labels, given_space = s.blocking
-        norms = np.linalg.norm(given_space, axis=1, keepdims=True)
-        unit_c = np.ascontiguousarray(given_space / np.where(norms > 0, norms, 1), dtype=np.float32)
+        unit_c = unit_centroids(given_space)
         info0 = {"blocking": "given", "resplits": 0}
         _check_device(s, float(n) * len(given_space), info0)
         return given_labels.copy(), unit_c, given_space, "none", info0
@@ -534,8 +533,7 @@ def _block(
             total += sub_k - 1
     info["resplits"] = splits
     space = np.ascontiguousarray(np.concatenate(centroids_list), dtype=np.float32)
-    norms = np.linalg.norm(space, axis=1, keepdims=True)
-    centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    centroids = unit_centroids(space)
     return labels, centroids, space, backend, info
 
 
@@ -684,10 +682,16 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
-    return find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+    return _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
 
 
-def find_probes(
+def unit_centroids(space: np.ndarray) -> np.ndarray:
+    """The centroids divided by their norms (all-zero ones stay zero)."""
+    norms = np.linalg.norm(space, axis=1, keepdims=True)
+    return np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+
+
+def _find_probes(
     unit: np.ndarray,
     labels: np.ndarray,
     centroids: np.ndarray,
