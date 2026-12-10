@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit
+from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit, match_external
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
 from tests.conftest import blobs, near_duplicates
 
@@ -515,3 +515,124 @@ def test_dedup_reference_bits_unchanged() -> None:
     )
     assert {d.index for d in report.drops if d.reference_id is not None} >= set(range(40))
     assert np.array_equal(ref.view(np.uint32), before)
+
+
+# --- match_external(unit_rows=) ---
+
+
+def _external(seed: int = 21) -> tuple[np.ndarray, list[np.ndarray], list[list[str]]]:
+    """Raw rows of assorted norms and per-row candidate sets: some empty, some holding near copies."""
+    rng = np.random.default_rng(seed)
+    x = _raw_rows(60, 24, seed)
+    candidates: list[np.ndarray] = []
+    for i in range(len(x)):
+        if i % 5 == 0:
+            candidates.append(np.zeros((0, x.shape[1]), dtype=np.float32))
+            continue
+        others = rng.standard_normal((4, x.shape[1])).astype(np.float32)
+        if i % 2:
+            others[2] = x[i] * np.float32(2.5) + np.float32(0.02) * rng.standard_normal(x.shape[1]).astype(np.float32)
+        candidates.append((others * rng.uniform(0.5, 3.0, size=(4, 1))).astype(np.float32))
+    ids = [[f"c{i}-{j}" for j in range(len(c))] for i, c in enumerate(candidates)]
+    return x, candidates, ids
+
+
+def _same_matches(a: _dedup.ExternalMatches, b: _dedup.ExternalMatches) -> None:
+    assert np.array_equal(a.matched, b.matched)
+    assert np.array_equal(a.scores.view(np.uint32), b.scores.view(np.uint32))
+    assert list(a.ids) == list(b.ids)
+
+
+def _unit_candidates(candidates: list[np.ndarray]) -> list[np.ndarray]:
+    return [l2_normalize(c) if len(c) else c for c in candidates]
+
+
+def test_match_external_identity() -> None:
+    x, candidates, ids = _external()
+    left = match_external(x, candidates, ids, 0.9)
+    right = match_external(l2_normalize(x), _unit_candidates(candidates), ids, 0.9, unit_rows=True)
+    _same_matches(left, right)
+    assert left.matched.sum() > 0
+
+
+def test_match_external_not_unit_rows_raise() -> None:
+    x, candidates, ids = _external()
+    unit, cands = l2_normalize(x), _unit_candidates(candidates)
+    off = unit.copy()
+    off[4] *= np.float32(1.01)
+    with pytest.raises(ValueError, match=r"^match_external: rows given as unit-norm .*document index\(es\) \[4\]"):
+        match_external(off, cands, ids, 0.9, unit_rows=True)
+    bad = list(cands)
+    bad[3] = bad[3].copy()
+    bad[3][1] *= np.float32(1.01)
+    with pytest.raises(
+        ValueError, match=r"^match_external: row 3 candidate vectors: rows given as unit-norm .*index\(es\) \[1\]"
+    ):
+        match_external(unit, bad, ids, 0.9, unit_rows=True)
+
+
+def test_match_external_zero_with_unit_rows() -> None:
+    x, candidates, ids = _external()
+    unit, cands = l2_normalize(x), _unit_candidates(candidates)
+    raw_zero, unit_zero = x.copy(), unit.copy()
+    raw_zero[6] = 0
+    unit_zero[6] = 0
+    with pytest.raises(ValueError) as default:
+        match_external(raw_zero, candidates, ids, 0.9)
+    with pytest.raises(ValueError) as given:
+        match_external(unit_zero, cands, ids, 0.9, unit_rows=True)
+    assert str(given.value) == str(default.value)
+    assert str(given.value).startswith("all-zero embedding(s)")
+    raw_c, unit_c = list(candidates), list(cands)
+    raw_c[3] = raw_c[3].copy()
+    unit_c[3] = unit_c[3].copy()
+    raw_c[3][2] = 0
+    unit_c[3][2] = 0
+    with pytest.raises(ValueError) as default:
+        match_external(x, raw_c, ids, 0.9)
+    with pytest.raises(ValueError) as given:
+        match_external(unit, unit_c, ids, 0.9, unit_rows=True)
+    assert str(given.value) == str(default.value)
+
+
+def test_match_external_bits() -> None:
+    x, candidates, ids = _external()
+    unit, cands = l2_normalize(x), _unit_candidates(candidates)
+    before_rows = unit.view(np.uint32).copy()
+    before_cands = [c.view(np.uint32).copy() for c in cands]
+    expected = match_external(unit, cands, ids, 0.9, unit_rows=True)
+    assert np.array_equal(unit.view(np.uint32), before_rows)
+    for c, b in zip(cands, before_cands, strict=True):
+        assert np.array_equal(c.view(np.uint32), b)
+    n, d = unit.shape
+    buf = np.zeros((n, 2 * d), dtype=np.float32)
+    buf[:, :d] = unit
+    strided = buf[:, :d]
+    assert not strided.flags.c_contiguous
+    _same_matches(expected, match_external(strided, cands, ids, 0.9, unit_rows=True))
+    frozen = unit.copy()
+    frozen.flags.writeable = False
+    _same_matches(expected, match_external(frozen, cands, ids, 0.9, unit_rows=True))
+
+
+def test_match_external_fortran_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    x, candidates, ids = _external()
+    expected = match_external(x, candidates, ids, 0.9)
+    fortran = np.asfortranarray(x)
+    assert not fortran.flags.c_contiguous
+    got = match_external(fortran, [np.asfortranarray(c) for c in candidates], ids, 0.9)
+    _same_matches(expected, got)
+    seen: list[np.ndarray] = []
+    real = _dedup.l2_normalize
+
+    def recording(rows: np.ndarray, *args: Any, **kwargs: Any) -> np.ndarray:
+        out = real(rows, *args, **kwargs)
+        seen.append(out.copy())
+        return out
+
+    monkeypatch.setattr(_dedup, "l2_normalize", recording)
+    match_external(fortran, candidates, ids, 0.9)
+    from_match = seen[0]
+    seen.clear()
+    _dedup.dedup(fortran, threshold=0.9, device="cpu")
+    assert np.array_equal(from_match.view(np.uint32), seen[0].view(np.uint32))
