@@ -217,8 +217,10 @@ Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3
 `detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`,
 `>=0.2.5,<0.3` for `l2_normalize(method="direct")`, `>=0.2.6,<0.3` for `unit_rows` and `find_probes`). 0.2 removes nothing and changes no result at
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
-dimensions) in float64, and that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
-products (rows whose nearest clusters are within rounding of each other can get another of them), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
+dimensions) in float64, that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
+products (rows whose nearest clusters are within rounding of each other can get another of them), and that from
+0.2.6 `match_external` converts non-C-contiguous input (Fortran-ordered, or a column slice) as its C-contiguous
+copy, so its results for such input can change in the last bits (C-contiguous input is unchanged), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
 asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
