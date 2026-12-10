@@ -11,8 +11,15 @@ import numpy as np
 
 from emeans_core import _backend
 from emeans_core._blocks import BlockSimilarities, Parts, _cluster_blocks, _Forest, scan_pairs
-from emeans_core._dedup import _check_blocking, check_budget, choose_check_device, find_probes, type_codes
-from emeans_core._vectors import EXACT_VALUES, ZERO_ROWS, l2_normalize, product_error, where
+from emeans_core._dedup import (
+    _check_blocking,
+    _find_probes,
+    check_budget,
+    choose_check_device,
+    type_codes,
+    unit_centroids,
+)
+from emeans_core._vectors import EXACT_VALUES, ZERO_ROWS, checked_unit, l2_normalize, product_error, where
 
 _OP = "connected_pairs"
 _MAX_ELEMENTS = 1 << 24
@@ -405,6 +412,7 @@ def connected_pairs(
     gpu_memory_fraction: float = 1.0,
     gpu_memory_strict: bool = False,
     ids: Sequence[Any] | None = None,
+    unit_rows: bool = False,
 ) -> PairGroups:
     """Group the rows of ``x`` connected by pairs whose FP32 cosine similarity is at least ``threshold``.
 
@@ -413,7 +421,7 @@ def connected_pairs(
     number of pairs compared; memory follows the rows, plus the listed pairs.
 
     Args:
-        x: ``(n, d)`` embeddings, normalised here.
+        x: ``(n, d)`` embeddings, normalised here unless ``unit_rows``.
         threshold: Used as given, without ``dedup``'s tolerance of 1e-6. Similarities near it are computed
             again in float64, so identical rows reach 1.
         blocking: ``(labels, centroids)``, for example from ``fit``: rows are compared within their
@@ -428,6 +436,9 @@ def connected_pairs(
         device, gpu_threshold, cpu_fallback, gpu_memory_fraction, gpu_memory_strict: As for the
             duplicate check of ``dedup``.
         ids: One id per row, named in errors.
+        unit_rows: ``True``: the rows are already of unit norm. They are checked (norms computed in
+            float64 must be within 1e-6 of 1, else ``ValueError``) and used as given, bits unchanged.
+            Scores are then inner products of the given rows, which can differ from cosines by about 2e-6.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -468,7 +479,10 @@ def connected_pairs(
     if bad.size:
         msg = f"embeddings contain NaN or infinite values at {where(bad, ids)}"
         raise ValueError(msg)
-    unit = l2_normalize(raw, ids=ids, zero_rows=zero_rows)
+    if unit_rows:  # checked, then used as given: the caller's bits and neighbour clusters
+        unit = checked_unit(raw, ids=ids, zero_rows=zero_rows)
+    else:
+        unit = l2_normalize(raw, ids=ids, zero_rows=zero_rows)
     del raw
 
     cut = np.float32(threshold)
@@ -486,9 +500,8 @@ def connected_pairs(
         else:
             info["blocking"] = "given"
             labels, space = given
-            norms = np.linalg.norm(space, axis=1, keepdims=True)
-            centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
-            probes = find_probes(
+            centroids = unit_centroids(space)
+            probes = _find_probes(
                 unit, labels, centroids, neighbor_clusters, started, budget, info, neighbor_precision, _OP
             )
         info["neighbor_clusters"] = int(probes.shape[1] - 1)

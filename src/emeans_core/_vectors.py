@@ -200,6 +200,53 @@ def _scaled(
     return scaled
 
 
+UNIT_TOLERANCE = 1e-6
+"""Largest ``|norm - 1|`` a row given as unit-norm (``unit_rows=True``) may have, its norm computed in float64."""
+
+
+def unit_problems(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Indexes of the rows of the FP32 matrix ``x`` whose float64 norm is off 1 by more than
+    ``UNIT_TOLERANCE``, and of its all-zero rows (int64, in row order). The squares are summed in float64
+    a block of rows at a time, with no copy of the rows."""
+    n = len(x)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    step = min(_CHUNK, max(1, _NORMALIZE_VALUES // max(1, x.shape[1])))
+    off: list[np.ndarray] = []
+    zero: list[np.ndarray] = []
+    for c0 in range(0, n, step):
+        rows = x[c0 : c0 + step]
+        sq = np.einsum("ij,ij->i", rows, rows, dtype=np.float64)
+        is_zero = sq == 0
+        off.append(c0 + np.flatnonzero(~is_zero & (np.abs(np.sqrt(sq) - 1.0) > UNIT_TOLERANCE)))
+        zero.append(c0 + np.flatnonzero(is_zero))
+    return np.concatenate(off).astype(np.int64), np.concatenate(zero).astype(np.int64)
+
+
+def checked_unit(x: np.ndarray, *, ids: Sequence[Any] | None = None, zero_rows: str = "raise") -> np.ndarray:
+    """Rows given as unit-norm (``unit_rows=True``), checked and returned with their bits unchanged.
+
+    ``x`` must already be FP32, C-contiguous and finite. A row whose norm, computed in float64, is off 1 by
+    more than ``UNIT_TOLERANCE`` raises ``ValueError`` naming it (its id when ``ids`` are given); this is
+    checked before all-zero rows, which follow ``zero_rows`` as in ``l2_normalize`` (``"raise"`` with the
+    same message, or ``"keep"``). ``x`` is never written to: it is returned itself when writeable, else as
+    a writeable copy with the same bits (so that ``torch.from_numpy`` on the GPU paths does not warn)."""
+    if zero_rows not in ZERO_ROWS:
+        msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
+        raise ValueError(msg)
+    off, zero = unit_problems(x)
+    if off.size:
+        msg = (
+            f"rows given as unit-norm (unit_rows=True) have norms off 1 by more than {UNIT_TOLERANCE} at "
+            f"{where(off, ids)}; pass unit_rows=False to normalise them"
+        )
+        raise ValueError(msg)
+    if zero_rows == "raise" and zero.size:
+        msg = f"all-zero embedding(s) at {where(zero, ids)}: they have no direction to compare"
+        raise ValueError(msg)
+    return x if x.flags.writeable else np.array(x)
+
+
 def prepare(
     x: np.ndarray,
     normalize: bool,

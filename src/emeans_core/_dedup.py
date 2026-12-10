@@ -17,7 +17,17 @@ import numpy as np
 from emeans_core import _backend
 from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
-from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, product_error, where
+from emeans_core._vectors import (
+    _CHUNK,
+    ZERO_ROWS,
+    as_matrix,
+    checked_unit,
+    clamp_k,
+    l2_normalize,
+    product_error,
+    unit_problems,
+    where,
+)
 
 _MAX_RESPLIT_ROUNDS = 4
 
@@ -117,6 +127,8 @@ def match_external(
     candidates: Sequence[Any],
     candidate_ids: Sequence[Sequence[str]],
     threshold: float,
+    *,
+    unit_rows: bool = False,
 ) -> ExternalMatches:
     """Compare each row with its own external candidates, by FP32 cosine similarity.
 
@@ -130,8 +142,12 @@ def match_external(
         candidates: One matrix of candidate vectors per row.
         candidate_ids: One id per candidate vector, per row.
         threshold: Cosine similarity at or above which a row duplicates a candidate.
+        unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
+            (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
+            their bits unchanged; similarities are then their inner products.
     """
-    raw = np.asarray(x, dtype=np.float32)
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        raw = np.ascontiguousarray(x, dtype=np.float32)
     if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
         msg = f"match_external: {len(raw)} rows but {len(candidates)} candidate sets and {len(candidate_ids)} id sets"
         raise ValueError(msg)
@@ -143,10 +159,11 @@ def match_external(
     matched = np.zeros(n, dtype=bool)
     sims = np.zeros(n, dtype=np.float32)
     ids: list[str | None] = [None] * n
-    unit = l2_normalize(raw)
+    unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
-        vecs = np.asarray(found, dtype=np.float32)
+        with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+            vecs = np.ascontiguousarray(found, dtype=np.float32)
         if vecs.size == 0:
             continue
         if len(candidate_ids[i]) != len(vecs):
@@ -160,7 +177,9 @@ def match_external(
             bad = np.flatnonzero(~np.isfinite(vecs).all(axis=1))[:10].tolist()
             msg = f"match_external: row {i} has candidate vectors with NaN or infinite values at {bad}"
             raise ValueError(msg)
-        cands = l2_normalize(vecs)
+        # With unit_rows, the error names candidates as "document index(es)": their place in this row's set.
+        context = f"match_external: row {i} candidate vectors: "
+        cands = l2_normalize(vecs) if not unit_rows else _given_unit(vecs, context)
         s = cands @ unit[i]
         near = np.flatnonzero(np.abs(s - cut) <= band)
         if near.size:
@@ -171,6 +190,18 @@ def match_external(
             sims[i] = min(1.0, float(s[a]))
             ids[i] = candidate_ids[i][a]
     return ExternalMatches(matched, sims, ids)
+
+
+def _given_unit(x: np.ndarray, context: str) -> np.ndarray:
+    """``checked_unit(x)``, its off-norm error prefixed with ``context``. The all-zero error is left as
+    ``l2_normalize`` words it, so that it reads the same with or without ``unit_rows``."""
+    try:
+        return checked_unit(x)
+    except ValueError as error:
+        if unit_problems(x)[0].size:
+            msg = f"{context}{error}"
+            raise ValueError(msg) from error
+        raise
 
 
 @dataclass(frozen=True)
@@ -202,6 +233,7 @@ class _Settings:
     blocking: tuple[np.ndarray, np.ndarray] | None = None
     grouping: str = "leader"
     types: Sequence[Any] | None = None
+    unit_rows: bool = False
 
 
 GROUPINGS: tuple[str, ...] = ("leader", "components")
@@ -239,6 +271,7 @@ def dedup(
     blocking: tuple[Any, Any] | None = None,
     grouping: Literal["leader", "components"] = "leader",
     types: Sequence[Any] | None = None,
+    unit_rows: bool = False,
 ) -> DedupReport:
     """Find near-duplicate rows of an ``(n, d)`` embedding matrix.
 
@@ -313,6 +346,11 @@ def dedup(
         types: One type per row (any values, compared as strings): rows are then only compared
             with rows, and reference vectors, of the same type, in either grouping. Clustering
             still uses every row. With ``reference``, the references need ``types`` too.
+        unit_rows: ``True``: the rows (and ``reference`` vectors) are already of unit norm. They are
+            checked (norms computed in float64 must be within 1e-6 of 1, else ``ValueError`` naming the
+            rows, before clustering) and used as given, their bits unchanged. Independent of
+            ``normalize``, which only chooses what clustering sees. Similarities are then inner products
+            of the given rows (they can differ from cosines by about 2e-6).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -435,6 +473,7 @@ def dedup(
         blocking=given,
         grouping=grouping,
         types=types,
+        unit_rows=unit_rows,
     )
     rows = [raw]  # handed over so that _analyse holds the only reference to the converted copy
     del raw
@@ -482,8 +521,7 @@ def _block(
         return np.zeros(n, dtype=np.int64), mean, mean, "none", info0
     if s.blocking is not None:
         given_labels, given_space = s.blocking
-        norms = np.linalg.norm(given_space, axis=1, keepdims=True)
-        unit_c = np.ascontiguousarray(given_space / np.where(norms > 0, norms, 1), dtype=np.float32)
+        unit_c = unit_centroids(given_space)
         info0 = {"blocking": "given", "resplits": 0}
         _check_device(s, float(n) * len(given_space), info0)
         return given_labels.copy(), unit_c, given_space, "none", info0
@@ -534,8 +572,7 @@ def _block(
             total += sub_k - 1
     info["resplits"] = splits
     space = np.ascontiguousarray(np.concatenate(centroids_list), dtype=np.float32)
-    norms = np.linalg.norm(space, axis=1, keepdims=True)
-    centroids = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    centroids = unit_centroids(space)
     return labels, centroids, space, backend, info
 
 
@@ -684,10 +721,16 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
-    return find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+    return _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
 
 
-def find_probes(
+def unit_centroids(space: np.ndarray) -> np.ndarray:
+    """The centroids divided by their norms (all-zero ones stay zero)."""
+    norms = np.linalg.norm(space, axis=1, keepdims=True)
+    return np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+
+
+def _find_probes(
     unit: np.ndarray,
     labels: np.ndarray,
     centroids: np.ndarray,
@@ -742,6 +785,72 @@ def find_probes(
     return probes
 
 
+def find_probes(
+    x: Any,
+    labels: Any,
+    centroids: Any,
+    neighbor_clusters: int = 2,
+    *,
+    unit_rows: bool = False,
+    zero_rows: Literal["raise", "keep"] = "raise",
+    device: Literal["cpu", "gpu", "cuda", "rocm"] = "cpu",
+    precision: Literal["fp32", "fp16"] = "fp32",
+) -> np.ndarray:
+    """The clusters each row of ``x`` is compared in by ``connected_pairs(blocking=(labels, centroids))``.
+
+    Returns an ``(n, m + 1)`` int64 array, ``m = min(neighbor_clusters, k - 1)``: column 0 is the row's own
+    cluster (its label), then the nearest other clusters by cosine against the centroids divided by their
+    norms (all-zero ones stay zero), nearest first, padded with the own cluster. The rows are normalised
+    unless ``unit_rows=True``, in which case they are checked and used as given, as in ``connected_pairs``.
+    The result equals the probes ``connected_pairs`` compares, bit for bit, on the same device
+    (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
+    applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
+    ``nearest_centroids``, a GPU lookup that fails or would need more memory than is free runs on the CPU
+    with a warning, as in ``connected_pairs``.
+    """
+    gpu = device in _backend.GPU_DEVICES
+    if device != "cpu" and not gpu:
+        msg = f"device must be 'cpu' or one of {_backend.GPU_DEVICES}, got {device!r}"
+        raise ValueError(msg)
+    if precision not in ("fp32", "fp16"):
+        msg = f"precision must be 'fp32' or 'fp16', got {precision!r}"
+        raise ValueError(msg)
+    if precision == "fp16" and not gpu:
+        msg = "precision='fp16' needs a GPU device"
+        raise ValueError(msg)
+    if neighbor_clusters < 0:
+        msg = f"neighbor_clusters must be >= 0, got {neighbor_clusters}"
+        raise ValueError(msg)
+    if zero_rows not in ZERO_ROWS:
+        msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
+        raise ValueError(msg)
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        raw = np.ascontiguousarray(x, dtype=np.float32)
+    if raw.ndim != 2:
+        msg = f"vectors must be a 2-D matrix, got shape {raw.shape}"
+        raise ValueError(msg)
+    given_labels, space = _check_blocking((labels, centroids), raw.shape)
+    if len(raw) == 0:
+        return np.zeros((0, max(0, min(neighbor_clusters, len(space) - 1)) + 1), dtype=np.int64)
+    bad = _backend.nonfinite_rows(raw)
+    if bad.size:
+        msg = f"embeddings contain NaN or infinite values at {where(bad, None)}"
+        raise ValueError(msg)
+    unit = checked_unit(raw, zero_rows=zero_rows) if unit_rows else l2_normalize(raw, zero_rows=zero_rows)
+    unit_c = unit_centroids(space)
+    if gpu:
+        problem = _backend.gpu_problem(device)
+        if problem is not None:
+            raise RuntimeError(problem)
+    budget = check_budget(device, None, 1.0, False)
+    try:
+        # Fresh int64 either way: a new array, or a view of the copy of the labels made by _check_blocking.
+        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, {}, precision, "find_probes")
+    finally:
+        if gpu:  # a long-lived process must not keep the lookup's memory
+            _backend.release_gpu_memory()
+
+
 # ---------------------------------------------------------------------------- core
 
 
@@ -757,9 +866,12 @@ def _keep_order(s: _Settings, lengths: np.ndarray | None, n: int) -> np.ndarray:
     return np.arange(n)
 
 
-def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np.ndarray] | None:
+def _reference_rows(
+    reference: ReferenceVectors, d: int, unit_rows: bool = False
+) -> tuple[np.ndarray, np.ndarray] | None:
     """The reference rows and their normalised copy (``None`` when there are none), after checking
-    their count, dimension, values and norms."""
+    their count, dimension, values and norms. With ``unit_rows`` the rows are checked to be of unit
+    norm and given back as the second item too (no copy unless they are read-only)."""
     ref_raw = reference._shared_matrix()
     if not len(ref_raw):
         return None
@@ -767,13 +879,15 @@ def _reference_rows(reference: ReferenceVectors, d: int) -> tuple[np.ndarray, np
         msg = f"ReferenceVectors: reference vectors have dimension {ref_raw.shape[1]} but documents have {d}"
         raise ValueError(msg)
     try:
+        if unit_rows:
+            return ref_raw, checked_unit(ref_raw, ids=list(reference.ids))
         return ref_raw, l2_normalize(ref_raw, ids=list(reference.ids))
     except ValueError as error:
         msg = f"ReferenceVectors: {error}"
         raise ValueError(msg) from error
 
 
-def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
+def _reference_looks_valid(reference: ReferenceVectors, d: int, unit_rows: bool = False) -> bool:
     """Whether the reference vectors pass ``_reference_rows``' checks, read a chunk at a time without
     building its copies. ``False`` also when this cannot tell (other array types)."""
     vectors, count = reference.vectors, len(reference.ids)
@@ -788,6 +902,8 @@ def _reference_looks_valid(reference: ReferenceVectors, d: int) -> bool:
             if part.ndim != 2 or part.shape[1] != d or _backend.nonfinite_rows(part).size:
                 return False
             if not part.any(axis=1).all():  # an all-zero row
+                return False
+            if unit_rows and unit_problems(part)[0].size:  # a row off unit norm
                 return False
     except (TypeError, ValueError):
         return False
@@ -806,16 +922,18 @@ def _analyse(
     # reference vectors are converted after it, so their copies do not add to its memory. Before it,
     # they are only read; the conversion runs early just to raise its error (its copies are dropped).
     order = _keep_order(s, lengths, n)
-    if isinstance(s.reference, ReferenceVectors) and not _reference_looks_valid(s.reference, raw.shape[1]):
-        _reference_rows(s.reference, raw.shape[1])
-    unit = l2_normalize(raw, ids=s.ids)
+    if isinstance(s.reference, ReferenceVectors) and not _reference_looks_valid(s.reference, raw.shape[1], s.unit_rows):
+        _reference_rows(s.reference, raw.shape[1], s.unit_rows)
+    unit = checked_unit(raw, ids=s.ids) if s.unit_rows else l2_normalize(raw, ids=s.ids)
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
     probes = _probes(s, unit, labels, centroids, backend, info)
     ref_x = ref_labels = None
     ref_ids: Sequence[str] = []
-    found = _reference_rows(s.reference, unit.shape[1]) if isinstance(s.reference, ReferenceVectors) else None
+    found = (
+        _reference_rows(s.reference, unit.shape[1], s.unit_rows) if isinstance(s.reference, ReferenceVectors) else None
+    )
     if found is not None and isinstance(s.reference, ReferenceVectors):
         ref_raw, ref_x = found
         if s.normalize:

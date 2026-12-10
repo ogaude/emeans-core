@@ -24,6 +24,7 @@ from emeans_core._dedup import (
     ExternalMatches,
     ReferenceVectors,
     dedup,
+    find_probes,
     match_external,
 )
 from emeans_core._info import backend_info, fp32_matmul_reduced, nearest_centroids
@@ -67,6 +68,7 @@ __all__ = [
     "dedup",
     "default_rungs",
     "detect_environment",
+    "find_probes",
     "fit",
     "fp32_matmul_reduced",
     "l2_normalize",

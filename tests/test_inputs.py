@@ -195,6 +195,47 @@ def test_valid_references_are_converted_once(monkeypatch: pytest.MonkeyPatch, ki
     assert np.array_equal(np.array(given), before)
 
 
+@pytest.mark.parametrize("normalize", [True, False])
+def test_references_not_of_unit_norm_are_rejected_before_clustering(
+    monkeypatch: pytest.MonkeyPatch, normalize: bool
+) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+    from emeans_core._vectors import l2_normalize
+
+    def no_clustering(*args: object, **kw: object) -> None:
+        raise AssertionError("clustering ran before the arguments were checked")
+
+    monkeypatch.setattr(_dedup, "_block", no_clustering)
+    x = l2_normalize(blobs(4, 50, dim=8))
+    ref = ReferenceVectors(x[:2] * np.float32(1.5), ["ref-0", "ref-1"])
+    with pytest.raises(ValueError, match=r"ReferenceVectors: rows given as unit-norm .*ref-1"):
+        dedup(x, normalize=normalize, unit_rows=True, reference=ref)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("kind", ["float32", "float64", "list"])
+def test_valid_unit_references_are_converted_once(monkeypatch: pytest.MonkeyPatch, kind: str, normalize: bool) -> None:
+    from emeans_core import ReferenceVectors, _dedup
+    from emeans_core._vectors import l2_normalize
+
+    monkeypatch.setattr(_dedup, "_CHUNK", 7)  # several chunks and a partial last one
+    x = l2_normalize(blobs(4, 50, dim=8))
+    ref = x[:30].copy()
+    given = {"float32": ref, "float64": ref.astype(np.float64), "list": ref.tolist()}[kind]
+    before = np.array(given, copy=True)
+    calls: list[str] = []
+    convert, cluster = _dedup._reference_rows, _dedup._block
+    monkeypatch.setattr(_dedup, "_reference_rows", lambda *a: calls.append("convert") or convert(*a))
+    monkeypatch.setattr(_dedup, "_block", lambda *a: calls.append("cluster") or cluster(*a))
+    ids = [f"ref-{i}" for i in range(30)]
+    report = dedup(
+        x, threshold=0.9, normalize=normalize, device="cpu", unit_rows=True, reference=ReferenceVectors(given, ids)
+    )
+    assert calls == ["cluster", "convert"]
+    assert {d.index for d in report.drops if d.reference_id is not None} >= set(range(30))
+    assert np.array_equal(np.array(given), before)
+
+
 def test_a_bad_reference_row_in_a_later_chunk_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     from emeans_core import ReferenceVectors, _dedup
 
