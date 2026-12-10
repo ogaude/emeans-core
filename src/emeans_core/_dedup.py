@@ -17,7 +17,7 @@ import numpy as np
 from emeans_core import _backend
 from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
-from emeans_core._vectors import _CHUNK, as_matrix, clamp_k, l2_normalize, product_error, where
+from emeans_core._vectors import _CHUNK, ZERO_ROWS, as_matrix, checked_unit, clamp_k, l2_normalize, product_error, where
 
 _MAX_RESPLIT_ROUNDS = 4
 
@@ -744,6 +744,72 @@ def _find_probes(
     picked = np.take_along_axis(near, first, axis=1)
     probes[:, 1:] = np.where(np.arange(m)[None, :] < other.sum(axis=1)[:, None], picked, labels[:, None])
     return probes
+
+
+def find_probes(
+    x: Any,
+    labels: Any,
+    centroids: Any,
+    neighbor_clusters: int = 2,
+    *,
+    unit_rows: bool = False,
+    zero_rows: Literal["raise", "keep"] = "raise",
+    device: Literal["cpu", "gpu", "cuda", "rocm"] = "cpu",
+    precision: Literal["fp32", "fp16"] = "fp32",
+) -> np.ndarray:
+    """The clusters each row of ``x`` is compared in by ``connected_pairs(blocking=(labels, centroids))``.
+
+    Returns an ``(n, m + 1)`` int64 array, ``m = min(neighbor_clusters, k - 1)``: column 0 is the row's own
+    cluster (its label), then the nearest other clusters by cosine against the centroids divided by their
+    norms (all-zero ones stay zero), nearest first, padded with the own cluster. The rows are normalised
+    unless ``unit_rows=True``, in which case they are checked and used as given, as in ``connected_pairs``.
+    The result equals the probes ``connected_pairs`` compares, bit for bit, on the same device
+    (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
+    applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
+    ``nearest_centroids``, a GPU lookup that fails or would need more memory than is free runs on the CPU
+    with a warning, as in ``connected_pairs``.
+    """
+    gpu = device in _backend.GPU_DEVICES
+    if device != "cpu" and not gpu:
+        msg = f"device must be 'cpu' or one of {_backend.GPU_DEVICES}, got {device!r}"
+        raise ValueError(msg)
+    if precision not in ("fp32", "fp16"):
+        msg = f"precision must be 'fp32' or 'fp16', got {precision!r}"
+        raise ValueError(msg)
+    if precision == "fp16" and not gpu:
+        msg = "precision='fp16' needs a GPU device"
+        raise ValueError(msg)
+    if neighbor_clusters < 0:
+        msg = f"neighbor_clusters must be >= 0, got {neighbor_clusters}"
+        raise ValueError(msg)
+    if zero_rows not in ZERO_ROWS:
+        msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
+        raise ValueError(msg)
+    with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
+        raw = np.ascontiguousarray(x, dtype=np.float32)
+    if raw.ndim != 2:
+        msg = f"vectors must be a 2-D matrix, got shape {raw.shape}"
+        raise ValueError(msg)
+    given_labels, space = _check_blocking((labels, centroids), raw.shape)
+    if len(raw) == 0:
+        return np.zeros((0, max(0, min(neighbor_clusters, len(space) - 1)) + 1), dtype=np.int64)
+    bad = _backend.nonfinite_rows(raw)
+    if bad.size:
+        msg = f"embeddings contain NaN or infinite values at {where(bad, None)}"
+        raise ValueError(msg)
+    unit = checked_unit(raw, zero_rows=zero_rows) if unit_rows else l2_normalize(raw, zero_rows=zero_rows)
+    unit_c = unit_centroids(space)
+    if gpu:
+        problem = _backend.gpu_problem(device)
+        if problem is not None:
+            raise RuntimeError(problem)
+    budget = check_budget(device, None, 1.0, False)
+    try:
+        # Fresh int64 either way: a new array, or a view of the copy of the labels made by _check_blocking.
+        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, {}, precision, "find_probes")
+    finally:
+        if gpu:  # a long-lived process must not keep the lookup's memory
+            _backend.release_gpu_memory()
 
 
 # ---------------------------------------------------------------------------- core

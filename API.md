@@ -15,7 +15,7 @@ Contents:
 
 - [Device names](#device-names): `"cpu"`, `"auto"`, `"gpu"`, `"rocm"`, `"cuda"`
 - [Duplicate checks](#duplicate-checks): `dedup`, `DedupReport`, `DuplicateDrop`,
-  `ReferenceVectors`, `match_external`, `ExternalMatches`, `connected_pairs`, `PairGroups`
+  `ReferenceVectors`, `match_external`, `ExternalMatches`, `connected_pairs`, `PairGroups`, `find_probes`
 - [Clustering](#clustering): `fit`, `FitOutput`, [run report](#run-report), `GpuMemoryError`,
   `nearest_centroids`, `make_assigner`, `Assigner`
 - [GPU selection](#gpu-selection): `select_backend`, `Backend`, `default_rungs`, `GpuRung`,
@@ -96,7 +96,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
 | `cluster_size` | `None` | Target rows per blocking cluster: `num_clusters = round(n / cluster_size)`, at least 1 |
-| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`; `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters |
+| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`; `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters, or use [`find_probes`](#find_probes) |
 | `grouping` | `"leader"` | `"leader"`: the rule above. `"components"`: every pair at or above `threshold` within the blocking joins one group, which keeps its earliest row (a reference row first); groups are transitive |
 | `types` | `None` | One type per row (compared as strings): rows are only compared with rows and references of the same type. Clustering still uses every row; with `reference`, the references need `types` too |
 
@@ -235,7 +235,7 @@ in a chain a ~ b ~ c, a and c share a group even when they are not similar.
 |---|---|---|
 | `x` | | `(n, d)` embeddings, normalised here unless `unit_rows=True`. Rows normalised before change in the last bits when normalised again (see `l2_normalize`), which can change a row's neighbour clusters where two are near-tied: pass the raw rows, or the unit rows with `unit_rows=True` |
 | `threshold` | | Used as given, without `dedup`'s tolerance of 1e-6. Similarities near it (within 2e-5, or the rounding bound of an FP32 product when that is more: 4.8e-5 at 768 dimensions, 1.9e-4 at 3,072) are computed again in float64, so identical rows reach 1 |
-| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero); `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters |
+| `blocking` | `None` | `(labels, centroids)`, for example from `fit`: rows are compared within their cluster and their nearest other clusters. `None` compares every pair. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero); `nearest_centroids` takes centroids as given, so call it with `centroids / norms` to get the same clusters, or use [`find_probes`](#find_probes) |
 | `neighbor_clusters` | `2` | How many other clusters, with `blocking`: a row's own cluster (its label), plus the nearest clusters other than it. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `neighbor_precision` | `"fp32"` | `"fp16"` finds them in float16 on the GPU (near-ties may swap). The CPU always uses FP32. On ROCm with Triton, for up to 3 neighbour clusters on large inputs, both values take `nearest_centroids`'s certified path (exact ranking at float16 cost) |
 | `types` | `None` | One value per row, compared as strings: only rows of the same type are compared |
@@ -272,6 +272,41 @@ The result of `connected_pairs` (a dataclass). Rows are indexes of `x`.
 | `comparisons` | Distinct pairs of rows compared |
 | `pairs` | `(i, j, similarity)` arrays of the listed pairs, `i < j`, sorted by `i` then `j`; empty when none are listed |
 | `info` | `check_device`, `neighbor_clusters`, `exact`, `blocking`, `types`, `check_fallback_code` and `check_fallback_reason`, with the meanings they have [in `dedup`](#dedupreport) |
+
+### `find_probes`
+
+```python
+find_probes(x, labels, centroids, neighbor_clusters=2, *, unit_rows=False, zero_rows="raise", device="cpu", precision="fp32")
+```
+
+New in 0.2.6. The clusters each row is compared in by `connected_pairs(blocking=(labels, centroids))`, as an
+int64 `(n, m + 1)` array with `m = min(neighbor_clusters, k - 1)`: column 0 is the row's own cluster (its
+label, even where another centroid is nearer), then the nearest other clusters by cosine, nearest first,
+padded with the own cluster. The rows are normalised as `connected_pairs` normalises them (or, with
+`unit_rows=True`, checked and used as given), and the centroids are divided by their norms (all-zero ones
+stay zero), so the same arguments give the probes `connected_pairs` uses, bit for bit, on the same device.
+`connected_pairs` defaults to `device="auto"`: pass the same device to both. `types` are not applied
+(`connected_pairs` splits the clusters by type after this lookup).
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `x` | | `(n, d)` embeddings, normalised here unless `unit_rows=True` |
+| `labels` | | One cluster id per row, in `[0, k)`, as in `connected_pairs`'s `blocking` |
+| `centroids` | | `(k, d)` centroids, as in `connected_pairs`'s `blocking`; divided by their norms here |
+| `neighbor_clusters` | `2` | How many other clusters per row; clamped to `k - 1` without an error |
+| `unit_rows` | `False` | As in `connected_pairs`: rows already of unit norm, checked (within 1e-6 of 1) and used as given |
+| `zero_rows` | `"raise"` | `"keep"`: all-zero rows are kept (as in `connected_pairs`), instead of raising |
+| `device` | `"cpu"` | `"cpu"` or a GPU device (`"gpu"`, `"rocm"`, `"cuda"`), as in `nearest_centroids` |
+| `precision` | `"fp32"` | `"fp16"` (a GPU device only) finds the clusters in float16, as `connected_pairs`'s `neighbor_precision` |
+
+Unlike `nearest_centroids`, a GPU lookup that fails, or would need more GPU memory than is free, runs on
+the CPU with one warning per process, as it does in `connected_pairs`. GPU memory is released afterwards.
+An empty `(0, d)` `x` gives a `(0, m + 1)` result.
+
+Raises `ValueError` for an unknown `device`, `precision` or `zero_rows`, `"fp16"` without a GPU device, a
+negative `neighbor_clusters`, a matrix that is not 2-D, NaN or infinite values, all-zero rows (unless kept),
+rows off unit norm with `unit_rows=True`, and malformed labels or centroids (the `blocking` errors of
+`connected_pairs`); `RuntimeError` for a GPU device when no GPU of that kind is usable.
 
 ## Clustering
 

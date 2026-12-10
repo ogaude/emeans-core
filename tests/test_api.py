@@ -49,6 +49,7 @@ EXPECTED = {
     "detect_environment",
     "PairGroups",
     "connected_pairs",
+    "find_probes",
     "GpuRung",
     "clear_probe_cache",
     "default_rungs",
