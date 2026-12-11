@@ -11,27 +11,16 @@ models, vector stores, metadata (see the
 [emeans repositories](https://github.com/ogaude?tab=repositories&q=emeans)). Use emeans-core directly
 when you already have embedding matrices, or to build another integration.
 
-Status: alpha (0.2.6). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
-results (only the logger name, some messages and the argument interface differ) and exposed as a
-small public API with emeans-langchain's parameter names; emeans-langchain 0.1.2
-gives bit-identical results through it on the CPU. 0.2.0 adds what the integrations asked for
-(GPU selection and fallback control, a run report, a precision query, reusable assigners,
-result-identity options) and leaves results at default settings unchanged. 0.2.1 extends the
-GPU memory check to the whole run and can refuse a run that does not fit (`gpu_memory_strict`).
-0.2.2 can return the labels of the training pass (`fit(labels="train")`), which skips a labelling
-pass that can take longer than training, and applies the GPU memory budget to `dedup`'s duplicate check.
-0.2.3 normalises vectors about twice as fast (300,000 x 768, same results), makes `detect_environment()`
-public, and says in the run report when installing emeans-rocm would help an AMD GPU.
-0.2.4 adds `connected_pairs` (groups of similar rows, with their similarities and pairs), compares every pair
-faster, and decides pairs within rounding of the threshold in float64, so `dedup` and `match_external` no longer miss
-exact copies at `threshold=1.0`.
-0.2.5 finds neighbour clusters on AMD GPUs, for large inputs, ranked by float64 products at float16 cost (certified lookup),
-lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, makes `l2_normalize`
-about 3 times faster where the memory allocator does not reuse its temporaries (the same speed where it does, same
-results), and adds a more accurate `l2_normalize(method="direct")`.
-0.2.6 adds `unit_rows=True` to `dedup`, `connected_pairs` and `match_external`, which take rows already of unit
-norm as given (checked, not normalised again, so their last bits and neighbour clusters stay the caller's), and a
-public `find_probes` that returns the clusters `connected_pairs` compares each row in.
+It offers:
+
+- `dedup` and `match_external`: near-duplicate rows to drop, within a batch, against vectors already
+  indexed, or against a vector store's hits.
+- `connected_pairs`: groups of similar rows with their similarities, for merging rather than dropping.
+- `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
+- GPU selection with a fallback to the CPU, and a report of how each run went.
+
+Status: alpha. While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+[CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
 
@@ -52,16 +41,17 @@ pip install "emeans-core[rocm]"
 ```
 
 Python 3.11 to 3.14. `[rocm]` adds `emeans-rocm` (`>=0.2.12,<0.3`; AMD kernels through Triton; emeans-core
-accepts an installed 0.2.5 or later, with a less complete GPU memory check) and does not install torch. There is no
-extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a CUDA
-build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
+accepts an installed 0.2.5 or later, with a less complete GPU memory check) and does not install torch.
+There is no extra that installs torch: `pip install torch` without an index URL takes the PyPI wheel (a
+CUDA build on Linux x86-64, never ROCm), so pick the torch build for your GPU yourself. torch and
 emeans-rocm are detected the first time a run considers a GPU; `import emeans_core` imports neither, nor
 faiss.
 
-**Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream
-faiss e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**.
-Intel GPUs (torch's `"xpu"` device) are not supported: neither GPU engine runs on them, so they
-count as no GPU (`device="auto"` uses the CPU; a GPU `device` raises unless `cpu_fallback=True`). GPU tests skip themselves when torch sees no GPU.
+**Supported GPUs**: AMD through ROCm, as covered by emeans-rocm. NVIDIA through CUDA uses upstream faiss
+e-means, which supports it, but **this package has not been tested on an NVIDIA GPU**. Intel GPUs (torch's
+`"xpu"` device) are not supported: neither GPU engine runs on them, so they count as no GPU
+(`device="auto"` uses the CPU; a GPU `device` raises unless `cpu_fallback=True`). GPU tests skip
+themselves when torch sees no GPU.
 
 **Choosing the device**: `device="gpu"` asks for any GPU torch sees, `device="rocm"` for an AMD GPU
 only (another GPU counts as none), `device="cpu"` for the CPU and `device="auto"` (the default) lets
@@ -153,6 +143,32 @@ print(report.kept, [(d.index, d.reference_id) for d in report.drops])
 [1, 2] [(0, 'doc-0')]
 ```
 
+### Groups of similar rows
+
+`connected_pairs` drops nothing: it returns the groups, for a caller that merges rows or wants to look at
+them first. Without `blocking`, it compares every pair.
+
+```python
+from emeans_core import connected_pairs
+
+rows = np.concatenate([x[:3], x[10_000:10_003]])  # rows 3 to 5 are near-copies of rows 0 to 2
+groups = connected_pairs(rows, 0.95, device="cpu")
+print(groups.pair_count, "pairs; group of each row:", groups.group.tolist())
+print("closest row:", groups.partner.tolist(), f"(row 0: cosine {groups.highest[0]:.3f})")
+```
+
+```text
+3 pairs; group of each row: [0, 1, 2, 0, 1, 2]
+closest row: [3, 4, 5, 0, 1, 2] (row 0: cosine 0.999)
+```
+
+### Rows already of unit norm
+
+`dedup`, `connected_pairs` and `match_external` normalise their rows themselves, so give them the raw rows.
+When only unit rows are at hand, `unit_rows=True` (new in 0.2.6) uses them as they are, after checking their
+norms: normalising again would change their last bits. `find_probes` (new in 0.2.6) returns the clusters that
+`connected_pairs` compares each row in with `blocking=`.
+
 ### Clustering
 
 ```python
@@ -201,56 +217,62 @@ with the code). In short:
 - `dedup`, `DedupReport`, `DuplicateDrop`, `ReferenceVectors`, `match_external`,
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
-- `connected_pairs`, `PairGroups` (new in 0.2.4), `find_probes` (new in 0.2.6): groups of similar rows with
+- `connected_pairs`, `PairGroups`, `find_probes`: groups of similar rows with
   their similarities and pairs, for merging rather than dropping, and the clusters each row is compared in.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
-- `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`, `clear_probe_cache`,
-  `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`: GPU selection.
+- `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`,
+  `clear_probe_cache`, `fp32_matmul_reduced`, `DEFAULT_GPU_THRESHOLD`: GPU selection.
 - `prepare`, `l2_normalize`, `as_matrix`, `clamp_k`, `BlockSimilarities`: vectors and blocks.
 - `EmbeddingCache`, `backend_info`, `collect_env`, `warn_once`, `reset_backend_cache`,
   `__version__`, and the `emeans_core.env` and `emeans_core.cache` modules: utilities for
   integrations. Modules whose name starts with an underscore are private.
 
-Versioning: semantic versioning, and while in 0.x a breaking change bumps the minor version.
-Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3` for
-`gpu_memory_strict` and `GpuMemoryError`, `>=0.2.2,<0.3` for `fit(labels=...)`, `>=0.2.3,<0.3` for
-`detect_environment`, `l2_normalize(zero_rows=...)` and `Backend.hint`, `>=0.2.4,<0.3` for `connected_pairs`,
-`>=0.2.5,<0.3` for `l2_normalize(method="direct")`, `>=0.2.6,<0.3` for `unit_rows` and `find_probes`). 0.2 removes nothing and changes no result at
-default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
-dimensions) in float64, that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
-products (rows whose nearest clusters are within rounding of each other can get another of them), and that from
-0.2.6 `l2_normalize`, `prepare(x, normalize=True)` and `match_external` treat non-C-contiguous input as its C-contiguous copy, so their results for
-Fortran-ordered arrays and their slices can change in the last bits (C-contiguous input is unchanged), `dedup` and
-`match_external` find exact copies that could be missed at a `threshold` above 0.999998, and `match_external` rejects a
-`threshold` outside [-1, 1], so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
-an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
-`"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
-asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
-said `device='cuda' was requested but no GPU is visible to torch (install ...)`; tests matching
-the old wording need updating); `dedup` on a small input with a GPU `device` but no usable GPU of that kind now raises, as larger inputs always
-did; `fit` and `nearest_centroids` raise `ValueError` for NaN or infinite rows
-(`nearest_centroids` used to return label -1 for them); `match_external` raises `ValueError` for NaN or infinite candidate vectors (0.1.1 let a NaN
-candidate hide a real match); `dedup(external=...)` of the wrong type raises `ValueError` instead of
-`AttributeError`, and `nearest_centroids` rows of the wrong dimension raise `ValueError` instead of
-`AssertionError`; errors about reference vectors start with `ReferenceVectors:` and name reference
-ids (a NaN reference row used to be reported as `... at document index(es) [0]`); the first GPU fit of a process takes about
-0.2 to 0.3 s longer (GPU selection's probe); a GPU whose first engine fails its probe now runs on the
-next rung of the GPU ladder instead of failing; and hosts that set
-`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` now get the slower FP32 re-check of GPU labels and
-candidates. The CHANGELOG lists the details.
+### Versioning
+
+Semantic versioning, and while in 0.x a breaking change bumps the minor version. Pin
+`emeans-core>=0.2,<0.3`, with a higher floor for what a later release added:
+
+| Floor | For |
+|---|---|
+| `>=0.2.1` | `gpu_memory_strict`, `GpuMemoryError` |
+| `>=0.2.2` | `fit(labels=...)` |
+| `>=0.2.3` | `detect_environment`, `l2_normalize(zero_rows=...)`, `Backend.hint` |
+| `>=0.2.4` | `connected_pairs` |
+| `>=0.2.5` | `l2_normalize(method="direct")` |
+| `>=0.2.6` | `unit_rows`, `find_probes` |
+
+Within 0.2, results at default settings have changed only in these cases:
+
+- **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
+  dimensions) in float64.
+- **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters rank by float64 products, so a row whose
+  nearest clusters are within rounding of each other can get another of them.
+- **0.2.6**: `l2_normalize`, `prepare(x, normalize=True)` and `match_external` give non-C-contiguous input
+  (Fortran-ordered arrays, slices) the result of its C-contiguous copy, which can change its last bits.
+  `dedup` and `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and
+  `match_external` rejects a `threshold` outside [-1, 1].
+
+**From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
+an AMD GPU warns once (use `"gpu"`), NaN or infinite rows raise `ValueError` in `fit`, `nearest_centroids`
+and `match_external`, and a GPU `device` without a usable GPU raises for small `dedup` inputs too. The
+[0.2.0 section of the
+CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md#020---2026-12-06) has the full
+list.
 
 ## How the duplicate check works
 
 - **Leader rule.** Rows are visited in keep order: input order with `keep="first"`, longest text
   first with `keep="longest"` (pass `lengths`; ties keep input order). A row is dropped when its
   FP32 cosine similarity to an earlier *kept* row, or to a reference vector, is at least
-  `threshold` (with a 1e-6 margin for FP32 rounding). From 0.2.4, similarities within the rounding bound
-  of an FP32 product of the threshold (4.8e-5 at 768 dimensions) are computed again in float64, so the CPU
-  and the GPU decide them the same way. Exact copies are found at any `threshold`: above 0.999998, the margin
-  grows for the whole batch if a row's copy would miss it (by less than 1e-6 on every row measured). A copy's score can be up to about 2e-6 below 1, so below `threshold`: for
-  rows with one dominant value, and for rows given with `unit_rows=True`, whose scores are inner products. Only kept rows absorb others, so there are
-  no chains, and every drop is a real pair above the threshold.
+  `threshold`, with a 1e-6 margin for FP32 rounding. Only kept rows absorb others, so there are no
+  chains, and every drop is a real pair at or above the threshold, within that margin.
+- **Near the threshold.** Similarities within the rounding bound of an FP32 product of the threshold
+  (4.8e-5 at 768 dimensions) are computed again in float64, so the CPU and the GPU decide them the same way.
+  Exact copies are found at any `threshold`: above 0.999998, the margin grows for the whole batch if a
+  row's copy would miss it (by less than 1e-6 on every row measured). A copy's score can be up to about
+  2e-6 below 1, so below `threshold`, for rows with one dominant value and for rows given with
+  `unit_rows=True`, whose scores are inner products.
 - **Blocking.** With `num_clusters=None`, inputs of at most `max_cluster_size` rows are compared
   exactly. Larger inputs are split into `round(sqrt(n))` e-means clusters (clusters larger than
   `max_cluster_size` are split again, up to 4 rounds), and each row is compared with the rows of
@@ -259,24 +281,29 @@ candidates. The CHANGELOG lists the details.
   missed duplicate that is kept can then absorb rows that the exact rule would have kept.
   The share of the exact rule's drops that blocking finds, for 0, 1 and 2 neighbours, is measured
   in [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md).
-  Three alternatives to that default: `exact=True` skips blocking whatever the size: every row is
-  compared with every earlier kept row (every pair with `grouping="components"`), up to `n²`
-  similarities, in blocks, on the GPU with a GPU `device`, a GPU `backend`, or `device="auto"`
-  when torch sees a GPU and `n² >= gpu_threshold`; `cluster_size` asks for clusters of about that
-  many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
-  blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
-  clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
-  the check ran. Measured on one machine (synthetic rows, d=384, threshold 0.92; medians of three runs with
-  their range, where [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows
-  the last run only): at 20,000 rows `exact=True` was faster than the default blocking (on the CPU 0.64 s
-  (0.61 to 0.65) against 1.46 s (1.40 to 1.53), on an RX 9060 XT 85 ms (78 to 86) against 340 ms (338 to 356)),
-  because clustering costs more than it saves there; at 50,000 rows blocking was faster (1.07 s (1.07 to 1.16)
-  against 3.76 s (3.54 to 3.90) on the CPU, 249 ms (248 to 249) against 356 ms (350 to 374) on the GPU) and found
-  99.9 to 100% of the exact drops. Exact components took 2.46 s (2.39 to 2.49) on the CPU and 0.31 s (0.30 to 0.34)
-  on the GPU at 50,000 rows.
+- **Other ways to block.** `info["check_device"]` says where the check ran.
+  - `exact=True` skips blocking whatever the size: every row is compared with every earlier kept row
+    (every pair with `grouping="components"`), up to `n²` similarities, in blocks. It runs on the GPU with a
+    GPU `device`, a GPU `backend`, or `device="auto"` when torch sees a GPU and `n² >= gpu_threshold`.
+  - `cluster_size` asks for clusters of about that many rows (`num_clusters = round(n / cluster_size)`).
+  - `blocking=(labels, centroids)` uses a blocking computed by the caller as it is: no e-means, no
+    re-splitting, centroids in the space clustering would use, neighbour clusters chosen from them.
+- **Exact or blocked?** Clustering costs more than it saves on smaller inputs. Measured on one machine
+  (RX 9060 XT; synthetic rows, d=384, threshold 0.92; medians of three runs with their range, where
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only):
+
+  | Rows | Check | CPU | GPU |
+  |---|---|---|---|
+  | 20,000 | default blocking | 1.46 s (1.40 to 1.53) | 340 ms (338 to 356) |
+  | 20,000 | `exact=True` | 0.64 s (0.61 to 0.65) | 85 ms (78 to 86) |
+  | 50,000 | default blocking | 1.07 s (1.07 to 1.16) | 249 ms (248 to 249) |
+  | 50,000 | `exact=True` | 3.76 s (3.54 to 3.90) | 356 ms (350 to 374) |
+  | 50,000 | `exact=True`, components | 2.46 s (2.39 to 2.49) | 0.31 s (0.30 to 0.34) |
+
+  At 50,000 rows, blocking found 99.9 to 100% of the exact drops.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
   similar enough, so every drop has its kept row at or above the threshold.
-  `grouping="components"` (emeans-lightrag's entity grouping) connects every pair at or above the
+  `grouping="components"` connects every pair at or above the
   threshold that the blocking compares, and each connected group keeps its earliest row (a
   reference row, lowest index first, when the group has one; otherwise the earliest in keep
   order). Groups are transitive: in a chain a ~ b ~ c, c drops even when it is not similar to a,
@@ -286,7 +313,7 @@ candidates. The CHANGELOG lists the details.
   the leader rule, which compares a duplicate with kept rows only, components compares every pair
   in a block, so a cluster that cannot be split (a large pile of near-identical rows) or
   `exact=True` costs every pair of its rows. Pairs between reference rows are not compared, and
-  `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs` (new in 0.2.4)
+  `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs`
   returns the same kind of groups with each row's highest and lowest similarity, its closest row, and the
   pairs of small groups.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
@@ -299,30 +326,30 @@ candidates. The CHANGELOG lists the details.
   reference loop, up to float rounding of the similarities (fuzz-tested for exact equality on
   vectors whose similarities are exact, ties included). `tie_break="index"` sends them to the
   earliest kept row in keep order instead, references first (with `keep="first"`, the lowest
-  row index: emeans-dify's rule). Only the reported `kept_index` (or `reference_id`) of such a
+  row index). Only the reported `kept_index` (or `reference_id`) of such a
   drop changes; which rows drop does not.
-- **Memory.** With the leader rule, similarities are computed in blocks of `block_size` rows (at
-  least 4096 on a GPU) against tiles of earlier rows, never as an `n × n` matrix;
-  `grouping="components"` sizes its batches itself and ignores `block_size`. Piles of identical or near-identical
-  rows are resolved against kept rows only, which keeps their memory bounded (tested; their run
-  time is not benchmarked).
-- **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the
-  small-input exact path, without clustering, stays on the CPU; `exact=True` and a given
-  `blocking` choose their own device, see Blocking); the leader rule and input normalisation
-  always run on the CPU. If the host process has enabled reduced-precision matrix
-  products (TF32 or bf16 through `torch.backends.cuda.matmul.allow_tf32`,
-  `torch.set_float32_matmul_precision`, torch >= 2.9's `fp32_precision` flags, global or
-  `torch.backends.cuda.matmul`, or the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold - 0.02` and all
-  recomputed in float64 on the CPU, so decisions stay exact as long as the reduced-precision error
-  stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16; not measured
-  here: on the GPU used, an RX 9060 XT, torch's `fp32_precision` flag changed nothing for TF32 and was refused for bf16).
-- **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
-  with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
-  `nearest_centroids` and `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with
-  `unit_rows=True` the rows themselves after a float64 check that their norms are within 1e-6 of 1
-  (similarities are then their inner products: see `unit_rows` in API.md). Either way all-zero rows raise `ValueError`
-  ("no direction to compare"). `normalize=False` only changes the clustering, which then uses raw
-  Euclidean distances (`unit_rows` is independent of it).
+- **Memory.** With the leader rule, similarities are computed in blocks of `block_size` rows (at least
+  4096 on a GPU) against tiles of earlier rows, never as an `n × n` matrix; `grouping="components"` sizes
+  its batches itself and ignores `block_size`. Piles of identical or near-identical rows are resolved
+  against kept rows only, which keeps their memory bounded (tested; their run time is not benchmarked).
+- **GPU.** When e-means trains on a GPU, the candidate similarity products run there too (the small-input
+  exact path, without clustering, stays on the CPU; `exact=True` and a given `blocking` choose their own
+  device, see Blocking); the leader rule and input normalisation always run on the CPU. If the host
+  process has enabled reduced-precision matrix products (TF32 or bf16 through
+  `torch.backends.cuda.matmul.allow_tf32`, `torch.set_float32_matmul_precision`, torch >= 2.9's
+  `fp32_precision` flags, global or `torch.backends.cuda.matmul`, or the
+  `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold -
+  0.02` and all recomputed in float64 on the CPU, so decisions stay exact as long as the reduced-precision
+  error stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16; not measured here: on
+  the GPU used, an RX 9060 XT, torch's `fp32_precision` flag changed nothing for TF32 and was refused for
+  bf16).
+- **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids with
+  `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates), `nearest_centroids` and
+  `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with `unit_rows=True` the rows
+  themselves after a float64 check that their norms are within 1e-6 of 1 (similarities are then their
+  inner products: see `unit_rows` in API.md). Either way all-zero rows raise `ValueError` ("no direction
+  to compare"). `normalize=False` only changes the clustering, which then uses raw Euclidean distances
+  (`unit_rows` is independent of it).
 
 ## Backends, precision and determinism
 
@@ -334,17 +361,17 @@ candidates. The CHANGELOG lists the details.
 | `precision="bf16-centered"` | falls back to fp32 (one warning) | yes | `spherical=False` only (untested here) |
 | Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
 
-- `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
-  1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
-  at `n × k = 1e3` and, for d=384, at 1.1e4 (0.85 times the CPU's speed, median of three runs); the GPU led
-  from about 3e4 up. The first GPU fit in a process also pays a start-up
-  cost (torch import, GPU initialisation and GPU selection, about 2 s here) that the threshold is meant to pay
-  back, so retrieval-sized inputs stay on the CPU (backend section of
-  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
-  A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is
-  usable (unless `cpu_fallback=True`). `dedup`'s small-input exact path (no clustering) checks that
-  GPU too but compares on the CPU, faster at that size than starting a GPU (`exact=True` follows `device`). The
-  active backend is logged once on the `emeans_core` logger.
+- `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default 1e6). In a
+  warm process, the recorded GPU fits were slower than the CPU fits of the same run at `n × k = 1e3` and,
+  for d=384, at 1.1e4 (0.85 times the CPU's speed, median of three runs); the GPU led from about 3e4 up.
+  The first GPU fit in a process also pays a start-up cost (torch import, GPU initialisation and GPU
+  selection, about 2 s here) that the threshold is meant to pay back, so retrieval-sized inputs stay on
+  the CPU (backend section of
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)). A GPU `device`
+  (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is usable (unless
+  `cpu_fallback=True`). `dedup`'s small-input exact path (no clustering) checks that GPU too but compares
+  on the CPU, faster at that size than starting a GPU (`exact=True` follows `device`). The active backend
+  is logged once on the `emeans_core` logger.
 - `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
   the GPU run raising, or, with a GPU `device`, no usable GPU of that kind. The default (`None`)
   keeps the behaviour of 0.1: yes for `device="auto"` (with a warning when the GPU run failed), no
@@ -352,14 +379,14 @@ candidates. The CHANGELOG lists the details.
   under `"auto"`; `cpu_fallback=True` lets a GPU `device` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`.
-- In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for
-  the duplicate check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a
-  check over the memory budget (below) goes to the CPU. A GPU duplicate check
-  that fails once started (out of GPU memory, a driver error) is redone on the CPU, which
-  gives the same FP32 answer, as in 0.1 (when the host itself runs out of memory, `MemoryError` is raised
-  instead, from 0.2.4): one warning, and `info["check_fallback_code"]` (new in
-  0.2.2) and `info["check_fallback_reason"]` say why. If the lookup of neighbouring clusters before it fails on the GPU, the CPU does the lookup and
-  the check, reported the same way.
+- In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for the duplicate
+  check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a check over
+  the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU
+  memory, a driver error) is redone on the CPU, which gives the same FP32 answer, as in 0.1 (when the host
+  itself runs out of memory, `MemoryError` is raised instead, from 0.2.4): one warning, and
+  `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
+  of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
+  same way.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
@@ -373,36 +400,38 @@ candidates. The CHANGELOG lists the details.
   - Free memory includes what torch's allocator holds for the process but does not use. A cap set
     with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, which
     can report it (the version limit was not re-checked for 0.2.6).
-  - The estimate bounds the memory the run allocates, and torch reserves more than that.
-    emeans-rocm advises leaving 25% above its estimate, which is `gpu_memory_fraction=0.8`, or 50% with its graph
-    replay, which is `0.66`. Graph replay is opt-in on AMD GPUs (`EMEANS_ROCM_GRAPH_REPLAY=1`) and
-    the default on NVIDIA ones, where emeans-rocm runs only if you install it.
+  - The estimate bounds the memory the run allocates, and torch reserves more than that. emeans-rocm
+    advises leaving 25% above its estimate, which is `gpu_memory_fraction=0.8`, or 50% with its graph
+    replay, which is `0.66`. Graph replay is opt-in on AMD GPUs (`EMEANS_ROCM_GRAPH_REPLAY=1`) and the
+    default on NVIDIA ones, where emeans-rocm runs only if you install it.
   - Use emeans-rocm 0.2.12 or later: its estimate counts memory that earlier versions missed, and
     covers `precision="bf16-centered"` and `max_points_per_centroid` subsets, which are not checked
     with earlier versions.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
-  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the duplicate check and to the
-    neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over).
-    Their bounds are computed from the sizes of the tensors, for the worst case (most checks need much
-    less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not in `info["memory_estimate_bytes"]`.
-- `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")`, which
-  scores in float16 on the GPU and is not ranked again, except where the certified path applies (ROCm
-  with Triton, up to 4 neighbours, large inputs; see API.md), which ranks by float64 products at about
-  the same cost (meant for blocking; a chunk of rows, sized for about 1 GB on the GPU in float16 (about 2 GB
-  when scored in FP32), is scored in FP32 when its rows or the centroids could exceed the float16
-  range, with one warning per process). Labels come from an FP32 assignment (except with
-  `fit(labels="train")`, which returns training's own, in the training precision) and every duplicate
-  decision is an FP32 cosine similarity. This holds even when the host process lets torch run FP32
-  products in reduced precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
-  `allow_tf32`/`set_float32_matmul_precision`): those GPU labels, `make_assigner` and
-  `nearest_centroids(device="gpu")` (in FP32) then take candidates from the product and rank them again with
-  exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU. `"bf16-centered"` trains on a BF16 cast of the rows minus
-  their mean (fitted on the first 100,000 rows), which keeps resolution on unit vectors packed in
-  a narrow cone where a plain BF16 cast loses it (emeans-dify's recipe). With `spherical=True` it
-  needs emeans-rocm: stock faiss centres Euclidean data only, and the run then trains in fp32 with
-  a warning.
+  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the
+    duplicate check and to the neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when
+    the CPU takes over). Their bounds are computed from the sizes of the tensors, for the worst case (most
+    checks need much less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They
+    are not in `info["memory_estimate_bytes"]`.
+- `precision` affects GPU training only, apart from `nearest_centroids(precision="fp16")` (below).
+  - Labels come from an FP32 assignment (except with `fit(labels="train")`, which returns training's own,
+    in the training precision) and every duplicate decision is an FP32 cosine similarity, or a float64 one
+    near the threshold. This holds even when the host process lets torch run FP32 products in reduced
+    precision (`torch.backends.cuda.matmul.fp32_precision = "tf32"` or the older
+    `allow_tf32`/`set_float32_matmul_precision`): those GPU labels, `make_assigner` and
+    `nearest_centroids(device="gpu")` (in FP32) then take candidates from the product and rank them again
+    with exact FP32 arithmetic, and rows where a centroid left out could still win are ranked on the CPU.
+  - `"bf16-centered"` trains on a BF16 cast of the rows minus their mean (fitted on the first 100,000
+    rows), which keeps resolution on unit vectors packed in a narrow cone where a plain BF16 cast loses it.
+    With `spherical=True` it needs emeans-rocm: stock faiss centres Euclidean data only, and the run then
+    trains in fp32 with a warning.
+  - `nearest_centroids(precision="fp16")` scores in float16 on the GPU and is not ranked again, except
+    where the certified path applies (ROCm with Triton, up to 4 neighbours, large inputs; see API.md),
+    which ranks by float64 products at about the same cost. It is meant for blocking. A chunk of rows, sized
+    for about 1 GB on the GPU in float16 (about 2 GB when scored in FP32), is scored in FP32 when its rows or
+    the centroids could exceed the float16 range, with one warning per process.
 - `Backend.supported_precisions()` says which precisions a backend can train in, so an
   integration can choose one itself (for example bf16 when it is listed, fp32 otherwise). The CPU
   and the `native` rungs answer `("fp32",)`. With emeans-rocm the answer comes from its
@@ -416,23 +445,24 @@ candidates. The CHANGELOG lists the details.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
-- **Import faiss before torch** if your application uses both: when torch was imported first, CPU
-  fits of 500 to 5,000 rows after the first one took 1.25 to 2.58 times as long (medians of 3 rounds in
-  fresh processes; single rounds 1.13 to 2.64), except at 5,000 rows of 1,024 dimensions (0.93); from 10,000
-  rows on, 0.85 to 1.02 times. A separate check (other random rows, a new process per shape) measured up to 3.27
-  times, at 500 rows of 1,024 dimensions. Both were measured for 0.2.6 and are not recorded in BENCHMARKS.md;
-  torch and faiss each load their own OpenMP runtime. `import faiss` before `import torch` avoided it. emeans-core imports torch itself only to use or look for a
-  GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
-  installed; for `dedup(exact=True)` and `connected_pairs` the work is `n²`, so from about 1,000 rows at the default
-  threshold, and `n × k` for a given `blocking=`), in `detect_environment()`, and in `backend_info()` and
-  `collect_env()` unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
-  first (unless torch is already loaded), so its own import does not slow the CPU fits: on the
-  benchmark machine, CPU fits of 1,000 × 384 after it took about 57 ms, as without torch, against
-  about 109 ms with torch first (fresh processes, not recorded in BENCHMARKS.md). The order also
-  matters for results: with torch loaded first, CPU fits can give a different, equally valid
-  clustering than without torch (faiss's threads then sum in another order); with faiss first
-  they give the same centroids, bit for bit. The advice above is for an application that imports
-  torch itself.
+- **Import faiss before torch** if your application uses both: torch and faiss each load their own OpenMP
+  runtime, and `import faiss` before `import torch` avoided the slowdown below.
+  - Speed: when torch was imported first, CPU fits of 500 to 5,000 rows after the first one took 1.25 to
+    2.58 times as long (medians of 3 rounds in fresh processes; single rounds 1.13 to 2.64), except at 5,000
+    rows of 1,024 dimensions (0.93); from 10,000 rows on, 0.85 to 1.02 times. A separate check (other random
+    rows, a new process per shape) measured up to 3.27 times, at 500 rows of 1,024 dimensions. Both were
+    measured for 0.2.6 and are not recorded in BENCHMARKS.md.
+  - Results: with torch loaded first, CPU fits can give a different, equally valid clustering than without
+    torch (faiss's threads then sum in another order); with faiss first they give the same centroids, bit
+    for bit.
+  - emeans-core's own torch import is safe: it imports faiss first, unless torch is already loaded. On the
+    benchmark machine, CPU fits of 1,000 × 384 after it took about 57 ms, as without torch, against about
+    109 ms with torch first (fresh processes, not recorded in BENCHMARKS.md).
+  - It imports torch only to use or look for a GPU: with a GPU `device`, with `device="auto"` once
+    `n × k >= gpu_threshold` (when torch is installed; for `dedup(exact=True)` and `connected_pairs` the work
+    is `n²`, so from about 1,000 rows at the default threshold, and `n × k` for a given `blocking=`), in
+    `detect_environment()`, and in `backend_info()` and `collect_env()` unless `include_gpu=False`. With
+    `device="cpu"` it does not.
 - `deterministic=True` requests PyTorch deterministic algorithms while training on a GPU
   (process-wide while it runs; deterministic fits in several threads are serialised, and the
   previous setting is restored after each). GPU fits are not expected to match CPU fits bit for bit: tests
@@ -469,13 +499,13 @@ does start-up work that the fit would otherwise do. Later fits in the process co
 before, and the memory check takes about 0.25 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
 
-`select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
-following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
-and optionally `engine` and `applies(env)`); with `device="auto"`, an `applies` or `usable` that
-raises counts as that rung failing and the next one is tried. When torch sees no GPU although one seems present,
-the reason (a torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it,
-missing device permissions, a broken torch install) is detected from the device nodes and torch's
-build information, logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
+`select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects following
+`GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason, and optionally
+`engine` and `applies(env)`); with `device="auto"`, an `applies` or `usable` that raises counts as that
+rung failing and the next one is tried. When torch sees no GPU although one seems present, the reason (a
+torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it, missing device
+permissions, a broken torch install) is detected from the device nodes and torch's build information,
+logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
 `backend_info()["gpu_problem"]`.
 
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
@@ -483,14 +513,15 @@ run on an RX 9060 XT in the GPU tests.
 
 ## Benchmarks
 
-[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and
-1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
-neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
-seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
-each with its platform manifest. Every table was recorded with emeans-core 0.2.6 on 2026-12-11.
-The backend, modes and selection workloads were run three times, and their tables show the last run, which was often the
-slowest: the figures quoted above are medians of the three. The earlier runs (emeans-langchain's, on the code that moved here,
-and those of emeans-core 0.1.0 and 0.2.0) stay in `benchmarks/results/`, and the file says which runs each table comes from.
+[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and 1M
+synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2 neighbouring
+clusters, CPU against GPU fit times, first-call cost, threads, and the small-input seeding defaults,
+`dedup`'s exact and components modes, and the first-fit cost of GPU selection, each with its platform
+manifest. Every table was recorded with emeans-core 0.2.6 on 2026-12-11. The backend, modes and selection
+workloads were run three times, and their tables show the last run, which was often the slowest: the
+figures quoted above are medians of the three. The earlier runs (emeans-langchain's, on the code that
+moved here, and those of emeans-core 0.1.0 and 0.2.0) stay in `benchmarks/results/`, and the file says
+which runs each table comes from.
 
 ## Bug reports
 
