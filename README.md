@@ -316,7 +316,7 @@ candidates. The CHANGELOG lists the details.
   with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
   `nearest_centroids` and `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with
   `unit_rows=True` the rows themselves after a float64 check that their norms are within 1e-6 of 1
-  (how similarities then use those norms: see `unit_rows` in API.md). Either way all-zero rows raise `ValueError`
+  (similarities are then their inner products: see `unit_rows` in API.md). Either way all-zero rows raise `ValueError`
   ("no direction to compare"). `normalize=False` only changes the clustering, which then uses raw
   Euclidean distances (`unit_rows` is independent of it).
 

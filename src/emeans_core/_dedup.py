@@ -19,13 +19,13 @@ from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
 from emeans_core._vectors import (
     _CHUNK,
+    UNIT_TOLERANCE,
     ZERO_ROWS,
     as_matrix,
     checked_unit,
     clamp_k,
-    exact_similarities,
     l2_normalize,
-    needs_norms,
+    lowest_square,
     product_error,
     unit_problems,
     where,
@@ -146,8 +146,8 @@ def match_external(
         threshold: Cosine similarity at or above which a row duplicates a candidate.
         unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
             (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
-            their bits unchanged. Vectors from ``l2_normalize`` give the default's results. Where a norm is off 1
-            by more than 4e-7, the similarities that can match are divided by the norms (scores are cosines).
+            their bits unchanged; similarities are then their inner products, which can differ from cosines by
+            about 2e-6. Exact copies match at any ``threshold``, as in ``dedup``.
     """
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         raw = np.ascontiguousarray(x, dtype=np.float32)
@@ -165,6 +165,8 @@ def match_external(
     if n == 0:
         return ExternalMatches(matched, sims, ids)
     unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
+    if unit_rows:
+        threshold = _copies_threshold(threshold, unit)
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
         with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
@@ -186,17 +188,25 @@ def match_external(
         context = f"match_external: row {i} candidate vectors: "
         cands = l2_normalize(vecs) if not unit_rows else _given_unit(vecs, context)
         s = cands @ unit[i]
-        # As cosines, every candidate that can match: cosines and inner products do not rank together.
-        cosine = unit_rows and (needs_norms(unit[i : i + 1]) or needs_norms(cands))
-        near = np.flatnonzero(s >= cut - band if cosine else np.abs(s - cut) <= band)
+        near = np.flatnonzero(np.abs(s - cut) <= band)
         if near.size:
-            s[near] = exact_similarities(cands[near], unit[i], cosine=cosine)
+            s[near] = np.einsum("ij,j->i", cands[near], unit[i], dtype=np.float64)
         a = int(s.argmax())
         if s[a] >= cut:
             matched[i] = True
             sims[i] = min(1.0, float(s[a]))
             ids[i] = candidate_ids[i][a]
     return ExternalMatches(matched, sims, ids)
+
+
+def _copies_threshold(threshold: float, unit: np.ndarray) -> float:
+    """``threshold``, lowered if an exact copy of a row given as unit-norm would miss it: rows accepted by the
+    check can have an inner product with their copies of 1 - 2e-6, below ``threshold - TOL`` at 1. Other
+    thresholds are kept, so rows from ``l2_normalize`` are compared as they are without ``unit_rows``."""
+    if threshold - TOL <= (1 - UNIT_TOLERANCE) ** 2 - 1e-7:  # no accepted row can miss it
+        return threshold
+    low = np.float32(lowest_square(unit))
+    return threshold if low >= np.float32(threshold - TOL) else float(np.nextafter(low, np.float32(0))) + TOL
 
 
 def _given_unit(x: np.ndarray, context: str) -> np.ndarray:
@@ -356,9 +366,10 @@ def dedup(
         unit_rows: ``True``: the rows (and ``reference`` vectors) are already of unit norm. They are
             checked (norms computed in float64 must be within 1e-6 of 1, else ``ValueError`` naming the
             rows, before clustering) and used as given, their bits unchanged. Independent of
-            ``normalize``, which only chooses what clustering sees. Rows from ``l2_normalize`` give
-            the default's results. If a norm is off 1 by more than 4e-7, the similarities that can match are
-            divided by the norms (scores are cosines).
+            ``normalize``, which only chooses what clustering sees. Similarities are then inner
+            products of the given rows, which can differ from cosines by about 2e-6: between candidates that
+            close, the one of larger norm can win. Exact copies match at any ``threshold``: at one within
+            about 1e-6 of 1, the tolerance of 1e-6 grows as needed, up to 2e-6.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -969,7 +980,7 @@ def _analyse(
     info["check_device"] = check
     info["grouping"] = s.grouping
     budget = _memory_budget(s)
-    cosine = s.unit_rows and (needs_norms(unit) or (ref_x is not None and needs_norms(ref_x)))
+    threshold = _copies_threshold(s.threshold, unit) if s.unit_rows else s.threshold
 
     def run(
         xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None
@@ -979,19 +990,18 @@ def _analyse(
                 xs,
                 rows,
                 ps,
-                s.threshold,
+                threshold,
                 ref_x=rx,
                 ref_labels=rl,
                 device=check,
                 notes=info,
                 budget=budget,
-                cosine=cosine,
             )
         return leader_dedup(
             xs,
             rows,
             ps,
-            s.threshold,
+            threshold,
             ref_x=rx,
             ref_labels=rl,
             block=s.block_size,
@@ -999,7 +1009,6 @@ def _analyse(
             notes=info,
             tie_break=s.tie_break,
             budget=budget,
-            cosine=cosine,
         )
 
     try:

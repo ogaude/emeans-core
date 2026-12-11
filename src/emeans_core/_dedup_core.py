@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error, row_norms
+from emeans_core._vectors import EXACT_VALUES, product_error
 
 if TYPE_CHECKING:
     from emeans_core._backend import MemoryBudget
@@ -70,18 +70,13 @@ class _Kept:
         self.codes[self.count : need] = codes
         self.count = need
 
-    def best(self, rows: np.ndarray, tile: int, *, cosine: bool = False) -> tuple[np.ndarray, np.ndarray]:
-        """Best similarity and absorber code of each row against kept vectors, tile by tile (divided by the
-        norms with ``cosine``)."""
-        own = row_norms(rows) if cosine else None
+    def best(self, rows: np.ndarray, tile: int) -> tuple[np.ndarray, np.ndarray]:
+        """Best similarity and absorber code of each row against kept vectors, tile by tile."""
         best = np.full(len(rows), -np.inf, dtype=np.float32)
         code = np.full(len(rows), KEPT, dtype=np.int64)
         for t0 in range(0, self.count, tile):
             t1 = min(self.count, t0 + tile)
             sims = rows @ self.mat[t0:t1].T
-            if own is not None:
-                sims /= row_norms(self.mat[t0:t1])
-                sims /= own[:, None]
             arg = sims.argmax(axis=1)
             val = sims[np.arange(len(rows)), arg]
             better = val > best
@@ -115,7 +110,6 @@ def leader_dedup(
     notes: dict[str, Any] | None = None,
     tie_break: str = "probe",
     budget: MemoryBudget | None = None,
-    cosine: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(absorber, score)`` for every row of ``x``.
 
@@ -138,9 +132,6 @@ def leader_dedup(
             one in the earliest probe column, then the earliest filed; ``"index"``, the earliest in
             keep order (reference rows first, by reference index). Which rows drop never changes.
         budget: GPU memory the check may need (``None``: not checked).
-        cosine: Divide the similarities of the pairs that can match by the rows' norms: for rows given as
-            unit-norm with norms off 1 by more than ``FP32_NORM_ERROR``. Candidates are then ranked and
-            scored as cosines, whatever their norms.
     """
     if tie_break not in TIE_BREAKS:
         msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
@@ -167,7 +158,6 @@ def leader_dedup(
         notes=notes,
         by_index=tie_break == "index",
         budget=budget,
-        cosine=cosine,
     )
     np.clip(score, -1.0, 1.0, out=score)
     return absorber, score
@@ -247,7 +237,6 @@ def _by_row(
     notes: dict[str, Any] | None = None,
     by_index: bool = False,
     budget: MemoryBudget | None = None,
-    cosine: bool = False,
 ) -> None:
     """The leader rule in two passes (one or several probes per row).
 
@@ -307,9 +296,7 @@ def _by_row(
 
     index = _ClusterIndex(clusters, mem_rows, m_lo, m_hi, q_rows, q_col, q_lo, q_hi, pos)
     found: _Found | None = None
-    # False when the lists were cut to ``top`` by reduced-precision GPU products, or by products not yet
-    # divided by the norms.
-    exact_lists = not cosine
+    exact_lists = True  # False when the lists were ranked with reduced-precision GPU products
     if device == "gpu":
         from emeans_core import _backend
 
@@ -325,8 +312,8 @@ def _by_row(
             host_memory: str | None = None
             try:
                 gpu = _GpuSims(x)
-                found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, cosine, gpu)
-                exact_lists = exact_lists and not gpu.verify
+                found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, gpu)
+                exact_lists = not gpu.verify
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
                 host_memory = _backend.host_memory_message(error)
                 if host_memory is None:
@@ -340,7 +327,7 @@ def _by_row(
             if host_memory is not None:  # the CPU needs as much
                 raise MemoryError(host_memory)
     if found is None:
-        found = _candidate_pass(x, kept, index, cut, block, tile, top, cosine, None)
+        found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
     parts, trunc, dense = found
     if not parts and not dense and not trunc:  # a truncated list can lose all it holds to ``_verify``
         return
@@ -373,7 +360,7 @@ def _by_row(
         else:
             queue = t_rows[t_labs == c]
             queue = queue[np.argsort(pos[queue], kind="stable")]
-        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile, cut, cosine=cosine)
+        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile, cut)
     searcher_rows = np.zeros(n, dtype=bool)
     if searchers:
         searched = np.fromiter(searchers, dtype=np.int64)
@@ -439,7 +426,6 @@ class _KeptSearch:
         "batch",
         "best_code",
         "best_sim",
-        "cosine",
         "cut",
         "pos",
         "queue",
@@ -460,13 +446,11 @@ class _KeptSearch:
         tile: int,
         cut: np.float32,
         batch: int = 256,
-        *,
-        cosine: bool = False,
     ) -> None:
         self.cut, self.band = float(cut), product_error(x.shape[1])
         self.x, self.store, self.queue, self.pos, self.tile = x, store, queue, pos, tile
         self.queue_pos = pos[queue]
-        self.batch, self.refresh, self.cosine = batch, 4 * batch, cosine
+        self.batch, self.refresh = batch, 4 * batch
         self.snap = 0
         self.best_sim: dict[int, float] = {}
         self.best_code: dict[int, int] = {}
@@ -476,15 +460,13 @@ class _KeptSearch:
         if j not in self.best_sim or store.count - self.snap > self.refresh:
             i = int(np.searchsorted(self.queue_pos, self.pos[j]))
             rows = self.queue[i : i + self.batch]
-            sims, codes = store.best(self.x[rows], self.tile, cosine=self.cosine)
+            sims, codes = store.best(self.x[rows], self.tile)
             self.best_sim = dict(zip(rows.tolist(), sims.tolist(), strict=True))
             self.best_code = dict(zip(rows.tolist(), codes.tolist(), strict=True))
             self.snap = store.count
         s, k_code = self.best_sim[j], self.best_code[j]
         if store.count > self.snap:
             sims = store.mat[self.snap : store.count] @ self.x[j]
-            if self.cosine:
-                sims /= row_norms(store.mat[self.snap : store.count]) * row_norms(self.x[j][None, :])
             k = int(np.argmax(sims))
             if float(sims[k]) > s:  # later rows win only when strictly better
                 s, k_code = float(sims[k]), int(store.codes[self.snap + k])
@@ -493,7 +475,7 @@ class _KeptSearch:
             sims = store.mat[: store.count] @ self.x[j]
             near = np.flatnonzero(sims >= self.cut - 2 * self.band)
             if near.size:
-                exact = exact_similarities(store.mat[near], self.x[j], cosine=self.cosine).astype(np.float32)
+                exact = np.einsum("ij,j->i", store.mat[near], self.x[j], dtype=np.float64).astype(np.float32)
                 k = int(np.argmax(exact))
                 s, k_code = float(exact[k]), int(store.codes[near[k]])
         return s, k_code
@@ -544,7 +526,6 @@ def _candidate_pass(
     block: int,
     tile: int,
     top: int,
-    cosine: bool,
     gpu: _GpuSims | None,
 ) -> _Found:
     """Candidate pairs of every probed cluster: ``(row, code, filed position, column, similarity,
@@ -579,8 +560,8 @@ def _candidate_pass(
             else:
                 r, j, sv, total = _candidates(x[qi], pos[qi], mat, mem_key, limit, low, tile, top)
             if len(r):
-                every = cosine or (gpu is not None and gpu.verify)
-                r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every, cosine=cosine)
+                every = gpu is not None and gpu.verify
+                r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every)
             over = np.flatnonzero(total > top)
             if len(queries) > block and 4 * len(over) > len(qi):
                 # Most lists overflow: a pile of near-identical rows. Comparing every pair would be
@@ -608,11 +589,9 @@ def _verify(
     cut: np.float32,
     *,
     every: bool,
-    cosine: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute the similarities near ``cut`` again in float64 (``every`` one when torch may run
-    reduced-precision matrix products, such as TF32, or with ``cosine``, which divides them by the norms)
-    and drop the pairs below ``cut``."""
+    reduced-precision matrix products, such as TF32) and drop the pairs below ``cut``."""
     near = np.arange(len(r)) if every else np.flatnonzero(np.abs(sv - cut) <= product_error(x.shape[1]))
     sv = sv.astype(np.float32)  # a copy
     chunk = max(1, EXACT_VALUES // x.shape[1])
@@ -623,7 +602,7 @@ def _verify(
         filed = x[np.maximum(rows, 0)]
         if store is not None and (rows < 0).any():
             filed[rows < 0] = store.mat[jj[rows < 0]]
-        sv[at] = exact_similarities(x[qi[r[at]]], filed, cosine=cosine)
+        sv[at] = np.einsum("ij,ij->i", x[qi[r[at]]], filed, dtype=np.float64)
     keep = sv >= cut
     return r[keep], j[keep], sv[keep]
 

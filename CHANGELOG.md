@@ -15,11 +15,12 @@ the minor version.
   `match_external` (rows and candidate vectors). `True` takes rows already of unit norm as given, after
   checking in float64 that each norm is within 1e-6 of 1 (`ValueError` naming the rows otherwise; all-zero
   rows follow the usual rules). Their bits are not changed, so their neighbour clusters are the caller's.
-  In `dedup` and `match_external`, rows from `l2_normalize` give the default's results bit for bit; if a norm
-  is off 1 by more than 4e-7 (more than FP32 normalisation leaves), the similarities that can match are divided
-  by the norms, so exact copies still match at `threshold=1.0`. In `connected_pairs`, similarities are inner products of the given rows
-  (they can differ from cosines by about 2e-6), except that those computed again in float64 near the
-  threshold are cosines.
+  Similarities are then inner products of the given rows, which can differ from cosines by about 2e-6:
+  between candidates that close, the one of larger norm can be reported. In `dedup` and `match_external`,
+  exact copies match at any `threshold` (above 0.999998, the tolerance of 1e-6 grows as needed, up to about
+  2e-6), and up to 0.999998 rows from `l2_normalize` with its default arguments give the default's results bit
+  for bit (in `dedup`, with `normalize=True`). In `connected_pairs`, the similarities computed again in float64
+  near the threshold are cosines.
   Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them.
 - `find_probes(x, labels, centroids, neighbor_clusters=2, *, unit_rows=False, zero_rows="raise",
   device="cpu", precision="fp32")`: the clusters each row is compared in by

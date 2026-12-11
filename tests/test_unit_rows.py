@@ -707,12 +707,17 @@ def _edge_copies(n: int = 60, d: int = 64, off: float = -9e-7, copies: int = 2) 
     return x
 
 
+def _assert_copies_score(scores: np.ndarray, off: float) -> None:
+    """Copies score their squared norm (at most 1), to FP32 rounding."""
+    assert np.abs(scores - min(1.0, (1 + off) ** 2)).max() < 4e-7
+
+
 _DEVICES = ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)]
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("grouping", ["leader", "components"])
-@pytest.mark.parametrize("off", [-9e-7, -3.9e-7, 3.9e-7, 9e-7])  # on both sides of FP32_NORM_ERROR
+@pytest.mark.parametrize("off", [-9e-7, -5.2e-7, -3.4e-7, 3.4e-7, 9e-7])  # the first two miss 1 - 1e-6
 @pytest.mark.parametrize("copies", [2, 40])  # 40: more than a candidate list holds, searched by _KeptSearch
 def test_dedup_drops_exact_copies_at_the_tolerance_edge(
     copies: int, off: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
@@ -721,7 +726,7 @@ def test_dedup_drops_exact_copies_at_the_tolerance_edge(
     report = _dedup.dedup(x, threshold=1.0, exact=True, grouping=grouping, device=device, unit_rows=True)
     assert report.kept == list(range(60))
     assert "check_fallback_code" not in report.info
-    assert {drop.score for drop in report.drops} == {1.0}
+    _assert_copies_score(np.array([drop.score for drop in report.drops]), off)
 
 
 @pytest.mark.parametrize("grouping", ["leader", "components"])
@@ -739,7 +744,16 @@ def test_match_external_matches_exact_copies_at_the_tolerance_edge() -> None:
     x = _edge_copies(copies=1)
     got = match_external(x, [row[None, :] for row in x], [[str(i)] for i in range(len(x))], 1.0, unit_rows=True)
     assert got.matched.all()
-    assert (got.scores == 1.0).all()
+    _assert_copies_score(got.scores, -9e-7)
+
+
+def test_threshold_is_lowered_only_for_copies_that_would_miss_it() -> None:
+    low = _edge_copies(copies=1)
+    for threshold in (-1.0, 0.5, 0.92, 0.999998):
+        assert _dedup._copies_threshold(threshold, low) == threshold
+    assert 1 - 1.1e-6 < _dedup._copies_threshold(1.0, low) < 1 - 7e-7
+    assert _dedup._copies_threshold(1.0, _edge_copies(off=-3.4e-7, copies=1)) == 1.0
+    assert _dedup._copies_threshold(1.0, low[:0]) == 1.0
 
 
 # --- shapes ---
@@ -841,49 +855,59 @@ def test_find_probes_empty_batch_with_list_labels() -> None:
         find_probes(np.zeros((0, 8)), [], centroids[:, :4])
 
 
-# --- one scale for every score: cosines ---
+# --- rows with one dominant value: normalising leaves their norms furthest from 1 ---
 
 
-def _exact_and_near_copies(n: int = 30, d: int = 64, near: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Rows of norm about ``1 - 9e-7``, and for each ``near`` near copies (cosine about ``1 - 5e-7``) of
-    norm about ``1 + 9e-7``: their inner products with the row are higher than its own copy's."""
-    rng = np.random.default_rng(11)
-    a = rng.standard_normal((n, d))
-    a /= np.linalg.norm(a, axis=1, keepdims=True)
-    o = rng.standard_normal((n, near, d))
-    o -= np.einsum("npd,nd->np", o, a)[:, :, None] * a[:, None, :]
-    o /= np.linalg.norm(o, axis=2, keepdims=True)
-    angle = np.sqrt(2 * 5e-7)
-    b = a[:, None, :] * np.cos(angle) + o * np.sin(angle)
-    rows = (a * (1 - 9e-7)).astype(np.float32)
-    others = (b * (1 + 9e-7)).astype(np.float32)
-    own = np.einsum("nd,nd->n", rows, rows, dtype=np.float64)
-    assert (np.einsum("npd,nd->np", others, rows, dtype=np.float64) > own[:, None]).all()
-    return rows, others, own
-
-
-@pytest.mark.parametrize("threshold", [0.9, 0.99999324, 1.0])
-def test_match_external_prefers_the_exact_copy(threshold: float) -> None:
-    rows, others, _ = _exact_and_near_copies()
-    candidates = [np.vstack([b, a[None]]) for a, b in zip(rows, others, strict=True)]
-    got = match_external(rows, candidates, [["near", "exact"]] * len(rows), threshold, unit_rows=True)
-    assert list(got.ids) == ["exact"] * len(rows)
-    assert (got.scores == 1.0).all()
+def _dominant_rows(n: int = 200, d: int = 128) -> np.ndarray:
+    rng = np.random.default_rng(0)
+    x = rng.choice([-1.0, 1.0], (n, d)) * 2.3e-4 * rng.uniform(0.9, 1.1, (n, 1))
+    x[:, 0] = 1
+    x = x.astype(np.float32)
+    norms = np.linalg.norm(l2_normalize(x).astype(np.float64), axis=1)
+    assert np.abs(norms - 1).max() > 4e-7
+    return x
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("near", [1, 20])  # 20: more than a candidate list holds, searched by _KeptSearch
-@pytest.mark.parametrize("threshold", [0.9, 0.99999324, 1.0])
-def test_dedup_reports_the_exact_copy(threshold: float, near: int, device: Literal["cpu", "gpu"]) -> None:
-    rows, others, _ = _exact_and_near_copies(near=near)
-    vectors = np.vstack([*others, rows])
-    ids = ["near"] * (len(vectors) - len(rows)) + [f"exact{i}" for i in range(len(rows))]
-    reference = _dedup.ReferenceVectors(vectors=vectors, ids=ids)
-    for grouping in ("leader", "components"):
-        report = _dedup.dedup(
-            rows, threshold=threshold, reference=reference, exact=True, grouping=grouping, device=device, unit_rows=True
-        )
-        assert report.kept == []
-        assert min(drop.score for drop in report.drops) > 1 - 3e-7  # FP32 rounding; a near copy scores 1 - 5e-7
-        if grouping == "leader":  # components name the group's earliest reference row
-            assert [drop.reference_id for drop in report.drops] == [f"exact{i}" for i in range(len(rows))]
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("threshold", [0.9, 0.999998])
+def test_dedup_identity_with_dominant_values(
+    threshold: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
+) -> None:
+    rows = _dominant_rows()
+    x = np.vstack([np.random.default_rng(1).standard_normal((200, 128)).astype(np.float32), rows, rows])
+    want, got = (
+        _dedup.dedup(given, threshold=threshold, exact=True, grouping=grouping, device=device, unit_rows=unit_rows)
+        for given, unit_rows in ((x, False), (l2_normalize(x), True))
+    )
+    assert len(want.drops) >= 200
+    assert got.kept == want.kept
+    assert got.drops == want.drops
+
+
+def test_match_external_identity_with_dominant_values() -> None:
+    x = _dominant_rows()
+    unit = l2_normalize(x)
+    ids = [[str(i) for i in range(len(x))]] * len(x)
+    want = match_external(x, [x] * len(x), ids, 0.9)
+    got = match_external(unit, [unit] * len(x), ids, 0.9, unit_rows=True)
+    assert want.matched.all()
+    assert np.array_equal(got.scores, want.scores)
+    assert list(got.ids) == list(want.ids)
+
+
+def test_larger_norm_can_win_over_the_exact_copy() -> None:
+    """The documented limit: candidates within about 2e-6 rank by inner product, and the row still matches."""
+    rng = np.random.default_rng(11)
+    a, o = rng.standard_normal((2, 64))
+    a /= np.linalg.norm(a)
+    o -= (o @ a) * a
+    o /= np.linalg.norm(o)
+    angle = np.sqrt(2 * 5e-7)
+    row = (a * (1 - 9e-7)).astype(np.float32)[None]
+    near = ((a * np.cos(angle) + o * np.sin(angle)) * (1 + 9e-7)).astype(np.float32)[None]
+    for threshold in (0.9, 1.0):
+        got = match_external(row, [np.vstack([row, near])], [["exact", "near"]], threshold, unit_rows=True)
+        assert got.matched.all()
+        assert got.ids[0] == "near"
+        assert match_external(row, [row], [["exact"]], threshold, unit_rows=True).matched.all()
