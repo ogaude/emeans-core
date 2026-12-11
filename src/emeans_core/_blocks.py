@@ -19,7 +19,7 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 
 from emeans_core import _backend
-from emeans_core._vectors import EXACT_VALUES, product_error
+from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error
 
 KEPT = -1
 CHECK_NAMES = {"dedup": "the duplicate check", "connected_pairs": "the pair comparison"}
@@ -355,8 +355,8 @@ class _Groups:
     ``cut - band``. A pair within ``band`` of ``cut`` is decided by its similarity in float64, unless its
     rows already share a group: the pair then changes no group, and a pile of rows costs few of them."""
 
-    def __init__(self, x: np.ndarray, cut: np.float32) -> None:
-        self.x, self.cut, self.band = x, cut, product_error(x.shape[1])
+    def __init__(self, x: np.ndarray, cut: np.float32, *, cosine: bool = False) -> None:
+        self.x, self.cut, self.band, self.cosine = x, cut, product_error(x.shape[1]), cosine
         self.forest = _Forest(len(x))
         self.row_max = np.full(len(x), -np.inf, dtype=np.float32)
 
@@ -376,7 +376,7 @@ class _Groups:
             i, j, s = i[apart], j[apart], s[apart]
             for at in range(0, min(step, i.size), chunk):
                 a, b = i[at : min(at + chunk, step)], j[at : min(at + chunk, step)]
-                exact = np.einsum("ij,ij->i", self.x[a], self.x[b], dtype=np.float64).astype(np.float32)
+                exact = exact_similarities(self.x[a], self.x[b], cosine=self.cosine).astype(np.float32)
                 ok = exact >= self.cut
                 self._join(a[ok], b[ok], exact[ok])
             i, j, s = i[step:], j[step:], s[step:]
@@ -403,6 +403,7 @@ def components(
     max_elements: int = 1 << 24,
     notes: dict[str, Any] | None = None,
     budget: _backend.MemoryBudget | None = None,
+    cosine: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Connected-pairs grouping: ``(absorber, score)`` for every row of ``x``, as ``leader_dedup``
     encodes them.
@@ -413,8 +414,8 @@ def components(
     keeps its earliest member: a reference row (lowest index) if it has one, otherwise the earliest
     row in ``order``; every other member drops, absorbed by that one, with its highest similarity
     to any member of the group as its score (its similarity to the kept row can be lower, since
-    groups are transitive). Pairs between reference rows are not compared. ``notes`` and ``budget``:
-    as in ``leader_dedup``.
+    groups are transitive). Pairs between reference rows are not compared. ``notes``, ``budget``
+    and ``cosine``: as in ``leader_dedup``.
     """
     from emeans_core._dedup_core import TOL, encode_ref
 
@@ -459,7 +460,7 @@ def components(
         float(cut) - product_error(d),
         blocks_v,
         blocks_h,
-        lambda: _Groups(both, cut),
+        lambda: _Groups(both, cut, cosine=cosine),
         device=device,
         max_elements=max_elements,
         notes=notes,

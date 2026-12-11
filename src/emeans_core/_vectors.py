@@ -81,6 +81,12 @@ def product_error(d: int) -> float:
     return 1.01 * d * 2.0**-24 + 2e-6
 
 
+def _check_matrix(x: np.ndarray) -> None:
+    if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
+        msg = f"vectors must be a 2-D matrix of non-empty rows, got shape {x.shape}"
+        raise ValueError(msg)
+
+
 def l2_normalize(
     x: np.ndarray,
     *,
@@ -119,9 +125,7 @@ def l2_normalize(
         msg = f"method='direct' works in float32 arithmetic only, got dtype {work}"
         raise ValueError(msg)
     x = np.asarray(x, dtype=work)
-    if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
-        msg = f"vectors must be a 2-D matrix of non-empty rows, got shape {x.shape}"
-        raise ValueError(msg)
+    _check_matrix(x)
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
     zero: list[np.ndarray] = []
@@ -201,6 +205,17 @@ def _scaled(
     return scaled
 
 
+def exact_similarities(a: np.ndarray, b: np.ndarray, *, cosine: bool = False) -> np.ndarray:
+    """Inner products in float64 of the rows of ``a`` with those of ``b`` (or with ``b``, one row). ``cosine``
+    divides them by the norms, for rows given as unit-norm: they may be off 1 by ``UNIT_TOLERANCE``, and
+    the product of two copies then off 1 by twice that."""
+    dot: np.ndarray = np.einsum("ij,ij->i" if b.ndim == 2 else "ij,j->i", a, b, dtype=np.float64)
+    if cosine:
+        squares = np.einsum("...j,...j->...", b, b, dtype=np.float64)
+        dot /= np.sqrt(np.einsum("ij,ij->i", a, a, dtype=np.float64) * squares)
+    return dot
+
+
 UNIT_TOLERANCE = 1e-6
 """Largest ``|norm - 1|`` a row given as unit-norm (``unit_rows=True``) may have, its norm computed in float64."""
 
@@ -227,14 +242,16 @@ def unit_problems(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def checked_unit(x: np.ndarray, *, ids: Sequence[Any] | None = None, zero_rows: str = "raise") -> np.ndarray:
     """Rows given as unit-norm (``unit_rows=True``), checked and returned with their bits unchanged.
 
-    ``x`` must already be FP32, C-contiguous and finite. A row whose norm, computed in float64, is off 1 by
-    more than ``UNIT_TOLERANCE`` raises ``ValueError`` naming it (its id when ``ids`` are given); this is
-    checked before all-zero rows, which follow ``zero_rows`` as in ``l2_normalize`` (``"raise"`` with the
-    same message, or ``"keep"``). ``x`` is never written to: it is returned itself when writeable, else as
-    a writeable copy with the same bits (so that ``torch.from_numpy`` on the GPU paths does not warn)."""
+    ``x`` must already be FP32, C-contiguous and finite; its shape is checked as in ``l2_normalize``. A row
+    whose norm, computed in float64, is off 1 by more than ``UNIT_TOLERANCE`` raises ``ValueError`` naming it
+    (its id when ``ids`` are given); this is checked before all-zero rows, which follow ``zero_rows`` as in
+    ``l2_normalize`` (``"raise"`` with the same message, or ``"keep"``). ``x`` is never written to: it is
+    returned itself when writeable, else as a writeable copy with the same bits (so that
+    ``torch.from_numpy`` on the GPU paths does not warn)."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
+    _check_matrix(x)
     off, zero = unit_problems(x)
     if off.size:
         msg = (

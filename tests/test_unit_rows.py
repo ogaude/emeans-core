@@ -687,3 +687,144 @@ def test_documented_recipe_needs_the_float32_cast() -> None:
     assert np.array_equal(documented.view(np.int32), used.view(np.int32))
     assert not np.array_equal(without_cast.view(np.int32), used.view(np.int32))
     assert not without_cast[5].any() and not used[5].any()  # an all-zero centroid stays zero either way
+
+
+# --- rows at the edge of the unit-norm tolerance ---
+
+
+def _edge_copies(n: int = 60, d: int = 64, off: float = -9e-7, copies: int = 2) -> np.ndarray:
+    """``n`` distinct rows of norm about ``1 + off`` (accepted by the check), then exact copies of them."""
+    rows = np.random.default_rng(7).standard_normal((n, d))
+    rows *= (1 + off) / np.linalg.norm(rows, axis=1, keepdims=True)
+    x = np.tile(rows.astype(np.float32), (copies, 1))
+    norms = np.linalg.norm(x.astype(np.float64), axis=1)
+    assert (np.abs(norms - 1 - off) < 9e-8).all()
+    assert (np.abs(norms - 1) <= UNIT_TOLERANCE).all()
+    return x
+
+
+_DEVICES = ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(not _backend.gpu_usable(), reason="needs a GPU"))]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("off", [-9e-7, 9e-7])
+@pytest.mark.parametrize("copies", [2, 40])  # 40: more than a candidate list holds, searched by _KeptSearch
+def test_dedup_drops_exact_copies_at_the_tolerance_edge(
+    copies: int, off: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
+) -> None:
+    x = _edge_copies(off=off, copies=copies)
+    report = _dedup.dedup(x, threshold=1.0, exact=True, grouping=grouping, device=device, unit_rows=True)
+    assert report.kept == list(range(60))
+    assert "check_fallback_code" not in report.info
+    assert {drop.score for drop in report.drops} == {1.0}
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_dedup_matches_exact_reference_copies_at_the_tolerance_edge(
+    grouping: Literal["leader", "components"],
+) -> None:
+    x = _edge_copies(copies=1)
+    reference = _dedup.ReferenceVectors(vectors=x.copy(), ids=[str(i) for i in range(len(x))])
+    report = _dedup.dedup(x, threshold=1.0, reference=reference, grouping=grouping, device="cpu", unit_rows=True)
+    assert report.kept == []
+    assert [drop.reference_id for drop in report.drops] == [str(i) for i in range(len(x))]
+
+
+def test_match_external_matches_exact_copies_at_the_tolerance_edge() -> None:
+    x = _edge_copies(copies=1)
+    got = match_external(x, [row[None, :] for row in x], [[str(i)] for i in range(len(x))], 1.0, unit_rows=True)
+    assert got.matched.all()
+    assert (got.scores == 1.0).all()
+
+
+# --- shapes ---
+
+
+def test_match_external_empty_batch() -> None:
+    for x in ([], np.zeros((0, 8), dtype=np.float32)):
+        for unit_rows in (False, True):
+            got = match_external(x, [], [], 0.9, unit_rows=unit_rows)  # type: ignore[arg-type]
+            assert (got.matched.shape, got.scores.shape, list(got.ids)) == ((0,), (0,), [])
+
+
+@pytest.mark.parametrize("shape", [(8,), (2, 3, 4), (3, 0)])
+def test_unit_rows_reject_the_shapes_l2_normalize_rejects(shape: tuple[int, ...]) -> None:
+    x = np.ones(shape, dtype=np.float32)
+    n = len(x)
+    message = r"vectors must be a 2-D matrix of non-empty rows"
+    with pytest.raises(ValueError, match=message):
+        checked_unit(x, zero_rows="keep")
+    for unit_rows in (False, True):
+        with pytest.raises(ValueError, match=message):
+            match_external(x, [[]] * n, [[]] * n, 0.9, unit_rows=unit_rows)
+
+
+def test_connected_pairs_rejects_rows_without_values() -> None:
+    with pytest.raises(ValueError, match="non-empty rows"):
+        connected_pairs(np.zeros((3, 0), dtype=np.float32), 0.9, unit_rows=True, zero_rows="keep")
+
+
+# --- find_probes on a GPU that cannot do the lookup ---
+
+
+def test_find_probes_reports_every_fallback(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    x = _raw_rows()
+    labels, centroids = _blocking(x)
+    want = find_probes(x, labels, centroids)
+    lookup = _backend.nearest_centroids
+
+    def broken(*args: Any, **kwargs: Any) -> np.ndarray:
+        if kwargs.get("backend") == "gpu":
+            msg = "broken driver"
+            raise RuntimeError(msg)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_backend, "nearest_centroids", broken)
+    for _ in range(2):  # the warning comes once per process, the info record every time
+        caplog.clear()
+        with caplog.at_level("INFO", logger="emeans_core"):
+            assert np.array_equal(find_probes(x, labels, centroids, device="gpu"), want)
+        told = [r for r in caplog.records if r.levelname == "INFO" and "find_probes" in r.getMessage()]
+        assert len(told) == 1
+        assert "broken driver" in told[0].getMessage()
+
+
+def test_find_probes_over_budget_stays_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As ``connected_pairs`` with a GPU ``device`` and the default ``cpu_fallback``."""
+    budgets: list[_backend.MemoryBudget] = []
+
+    def refusal(step: str, need: Any, budget: _backend.MemoryBudget, op: str) -> None:
+        budgets.append(budget)
+
+    x = _raw_rows()
+    labels, centroids = _blocking(x)
+    lookup = _backend.nearest_centroids
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", refusal)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_backend, "nearest_centroids", lambda u, c, m, **kwargs: lookup(u, c, m))
+    find_probes(x, labels, centroids, device="gpu")
+    assert budgets == [_dedup.check_budget("gpu", None, 1.0, False)]
+    assert not budgets[0].allow_cpu
+
+
+# --- the documented recipe, followed to the letter ---
+
+
+def test_recipe_keeps_only_neighbor_clusters_others() -> None:
+    """The own cluster is often outside the ``m + 1`` nearest: then one cluster too many comes back."""
+    rng = np.random.default_rng(0)
+    x, centroids = rng.standard_normal((1000, 16)), rng.standard_normal((12, 16))
+    labels, m = rng.integers(0, 12, 1000), 2
+    c32 = centroids.astype(np.float32)
+    norms = np.linalg.norm(c32, axis=1, keepdims=True)
+    unit = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    near = _backend.nearest_centroids(unit, c32 / np.where(norms > 0, norms, 1), m + 1)
+    others = [[c for c in row if c != own] for row, own in zip(near.tolist(), labels.tolist(), strict=True)]
+    assert any(len(row) > m for row in others)
+    want = [[own, *row[:m]] for row, own in zip(others, labels.tolist(), strict=True)]
+    assert find_probes(x, labels, centroids, m).tolist() == want

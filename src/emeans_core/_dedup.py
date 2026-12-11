@@ -23,6 +23,7 @@ from emeans_core._vectors import (
     as_matrix,
     checked_unit,
     clamp_k,
+    exact_similarities,
     l2_normalize,
     product_error,
     unit_problems,
@@ -144,7 +145,8 @@ def match_external(
         threshold: Cosine similarity at or above which a row duplicates a candidate.
         unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
             (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
-            their bits unchanged; similarities are then their inner products.
+            their bits unchanged; similarities are then their inner products, and cosines near ``threshold``,
+            so identical vectors reach 1 there.
     """
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         raw = np.ascontiguousarray(x, dtype=np.float32)
@@ -159,6 +161,8 @@ def match_external(
     matched = np.zeros(n, dtype=bool)
     sims = np.zeros(n, dtype=np.float32)
     ids: list[str | None] = [None] * n
+    if n == 0:
+        return ExternalMatches(matched, sims, ids)
     unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
@@ -183,7 +187,7 @@ def match_external(
         s = cands @ unit[i]
         near = np.flatnonzero(np.abs(s - cut) <= band)
         if near.size:
-            s[near] = np.einsum("ij,j->i", cands[near], unit[i], dtype=np.float64)
+            s[near] = exact_similarities(cands[near], unit[i], cosine=unit_rows)
         a = int(s.argmax())
         if s[a] >= cut:
             matched[i] = True
@@ -198,7 +202,7 @@ def _given_unit(x: np.ndarray, context: str) -> np.ndarray:
     try:
         return checked_unit(x)
     except ValueError as error:
-        if unit_problems(x)[0].size:
+        if x.ndim == 2 and unit_problems(x)[0].size:
             msg = f"{context}{error}"
             raise ValueError(msg) from error
         raise
@@ -805,8 +809,10 @@ def find_probes(
     The result equals the probes ``connected_pairs`` compares, bit for bit, on the same device
     (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
     applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
-    ``nearest_centroids``, a GPU lookup that fails or would need more memory than is free runs on the CPU
-    with a warning, as in ``connected_pairs``.
+    ``nearest_centroids``, a GPU lookup that fails runs on the CPU, as in ``connected_pairs``: with one warning
+    per process, and a log record at INFO level each time (near-tied clusters can then differ from a GPU
+    lookup's). One whose memory estimate exceeds the free GPU memory is still tried on the GPU, as
+    ``connected_pairs`` does with a GPU ``device``.
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
@@ -842,11 +848,14 @@ def find_probes(
         problem = _backend.gpu_problem(device)
         if problem is not None:
             raise RuntimeError(problem)
-    budget = check_budget(device, None, 1.0, False)
+    budget = check_budget(device, None, 1.0, False)  # the rule of connected_pairs(device=device)
+    info: dict[str, Any] = {}
     try:
         # Fresh int64 either way: a new array, or a view of the copy of the labels made by _check_blocking.
-        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, {}, precision, "find_probes")
+        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, info, precision, "find_probes")
     finally:
+        if "check_fallback_reason" in info:
+            _backend.logger.info("find_probes: %s; used the CPU", info["check_fallback_reason"])
         if gpu:  # a long-lived process must not keep the lookup's memory
             _backend.release_gpu_memory()
 
@@ -960,7 +969,16 @@ def _analyse(
     ) -> tuple[np.ndarray, np.ndarray]:
         if s.grouping == "components":
             return components(
-                xs, rows, ps, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info, budget=budget
+                xs,
+                rows,
+                ps,
+                s.threshold,
+                ref_x=rx,
+                ref_labels=rl,
+                device=check,
+                notes=info,
+                budget=budget,
+                cosine=s.unit_rows,
             )
         return leader_dedup(
             xs,
@@ -974,6 +992,7 @@ def _analyse(
             notes=info,
             tie_break=s.tie_break,
             budget=budget,
+            cosine=s.unit_rows,
         )
 
     try:

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from emeans_core._vectors import EXACT_VALUES, product_error
+from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error
 
 if TYPE_CHECKING:
     from emeans_core._backend import MemoryBudget
@@ -110,6 +110,7 @@ def leader_dedup(
     notes: dict[str, Any] | None = None,
     tie_break: str = "probe",
     budget: MemoryBudget | None = None,
+    cosine: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(absorber, score)`` for every row of ``x``.
 
@@ -132,6 +133,8 @@ def leader_dedup(
             one in the earliest probe column, then the earliest filed; ``"index"``, the earliest in
             keep order (reference rows first, by reference index). Which rows drop never changes.
         budget: GPU memory the check may need (``None``: not checked).
+        cosine: Divide the similarities computed again in float64 by the rows' norms: for rows given as
+            unit-norm, whose norms may be off 1 by up to ``UNIT_TOLERANCE``.
     """
     if tie_break not in TIE_BREAKS:
         msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
@@ -158,6 +161,7 @@ def leader_dedup(
         notes=notes,
         by_index=tie_break == "index",
         budget=budget,
+        cosine=cosine,
     )
     np.clip(score, -1.0, 1.0, out=score)
     return absorber, score
@@ -237,6 +241,7 @@ def _by_row(
     notes: dict[str, Any] | None = None,
     by_index: bool = False,
     budget: MemoryBudget | None = None,
+    cosine: bool = False,
 ) -> None:
     """The leader rule in two passes (one or several probes per row).
 
@@ -312,7 +317,7 @@ def _by_row(
             host_memory: str | None = None
             try:
                 gpu = _GpuSims(x)
-                found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, gpu)
+                found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, cosine, gpu)
                 exact_lists = not gpu.verify
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
                 host_memory = _backend.host_memory_message(error)
@@ -327,7 +332,7 @@ def _by_row(
             if host_memory is not None:  # the CPU needs as much
                 raise MemoryError(host_memory)
     if found is None:
-        found = _candidate_pass(x, kept, index, cut, block, tile, top, None)
+        found = _candidate_pass(x, kept, index, cut, block, tile, top, cosine, None)
     parts, trunc, dense = found
     if not parts and not dense and not trunc:  # a truncated list can lose all it holds to ``_verify``
         return
@@ -360,7 +365,7 @@ def _by_row(
         else:
             queue = t_rows[t_labs == c]
             queue = queue[np.argsort(pos[queue], kind="stable")]
-        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile, cut)
+        searchers[c] = _KeptSearch(x, kept.setdefault(c, _Kept(d)), queue, pos, tile, cut, cosine=cosine)
     searcher_rows = np.zeros(n, dtype=bool)
     if searchers:
         searched = np.fromiter(searchers, dtype=np.int64)
@@ -426,6 +431,7 @@ class _KeptSearch:
         "batch",
         "best_code",
         "best_sim",
+        "cosine",
         "cut",
         "pos",
         "queue",
@@ -446,11 +452,13 @@ class _KeptSearch:
         tile: int,
         cut: np.float32,
         batch: int = 256,
+        *,
+        cosine: bool = False,
     ) -> None:
         self.cut, self.band = float(cut), product_error(x.shape[1])
         self.x, self.store, self.queue, self.pos, self.tile = x, store, queue, pos, tile
         self.queue_pos = pos[queue]
-        self.batch, self.refresh = batch, 4 * batch
+        self.batch, self.refresh, self.cosine = batch, 4 * batch, cosine
         self.snap = 0
         self.best_sim: dict[int, float] = {}
         self.best_code: dict[int, int] = {}
@@ -475,7 +483,7 @@ class _KeptSearch:
             sims = store.mat[: store.count] @ self.x[j]
             near = np.flatnonzero(sims >= self.cut - 2 * self.band)
             if near.size:
-                exact = np.einsum("ij,j->i", store.mat[near], self.x[j], dtype=np.float64).astype(np.float32)
+                exact = exact_similarities(store.mat[near], self.x[j], cosine=self.cosine).astype(np.float32)
                 k = int(np.argmax(exact))
                 s, k_code = float(exact[k]), int(store.codes[near[k]])
         return s, k_code
@@ -526,6 +534,7 @@ def _candidate_pass(
     block: int,
     tile: int,
     top: int,
+    cosine: bool,
     gpu: _GpuSims | None,
 ) -> _Found:
     """Candidate pairs of every probed cluster: ``(row, code, filed position, column, similarity,
@@ -561,7 +570,7 @@ def _candidate_pass(
                 r, j, sv, total = _candidates(x[qi], pos[qi], mat, mem_key, limit, low, tile, top)
             if len(r):
                 every = gpu is not None and gpu.verify
-                r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every)
+                r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every, cosine=cosine)
             over = np.flatnonzero(total > top)
             if len(queries) > block and 4 * len(over) > len(qi):
                 # Most lists overflow: a pile of near-identical rows. Comparing every pair would be
@@ -589,9 +598,11 @@ def _verify(
     cut: np.float32,
     *,
     every: bool,
+    cosine: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute the similarities near ``cut`` again in float64 (``every`` one when torch may run
-    reduced-precision matrix products, such as TF32) and drop the pairs below ``cut``."""
+    reduced-precision matrix products, such as TF32), as cosines with ``cosine``, and drop the pairs below
+    ``cut``."""
     near = np.arange(len(r)) if every else np.flatnonzero(np.abs(sv - cut) <= product_error(x.shape[1]))
     sv = sv.astype(np.float32)  # a copy
     chunk = max(1, EXACT_VALUES // x.shape[1])
@@ -602,7 +613,7 @@ def _verify(
         filed = x[np.maximum(rows, 0)]
         if store is not None and (rows < 0).any():
             filed[rows < 0] = store.mat[jj[rows < 0]]
-        sv[at] = np.einsum("ij,ij->i", x[qi[r[at]]], filed, dtype=np.float64)
+        sv[at] = exact_similarities(x[qi[r[at]]], filed, cosine=cosine)
     keep = sv >= cut
     return r[keep], j[keep], sv[keep]
 
