@@ -33,4 +33,4 @@ def test_readme_python_blocks_print_what_they_claim() -> None:
         if expected is not None:
             assert out.getvalue() == expected, f"README block {i} printed:\n{out.getvalue()}"
             checked += 1
-    assert checked == 4
+    assert checked == 5
