@@ -24,17 +24,18 @@ the minor version.
 ### Fixed
 
 - `match_external` converts its rows and candidate vectors to C-contiguous float32
-  (`np.ascontiguousarray`), as `dedup` and `connected_pairs` do, so a non-C-contiguous input (for example
-  Fortran-ordered, or a column slice) gives the same unit rows and results as its C-contiguous copy; before,
-  such input could differ in the last bits. Results for C-contiguous input are unchanged. Float64 values
+  (`np.ascontiguousarray`), as `dedup` and `connected_pairs` do, so a non-C-contiguous input gives the same
+  unit rows and results as its C-contiguous copy; before, Fortran-ordered arrays and their slices could differ in
+  the last bits. Results for C-contiguous input are unchanged. Float64 values
   beyond the float32 range are still rejected, now without numpy's cast-overflow `RuntimeWarning`.
 
 ### Documentation
 
 - `dedup`, `connected_pairs` and `match_external` normalise their rows themselves. `l2_normalize` in
   float32 arithmetic is not idempotent bit for bit: normalising unit rows again changes some values by up
-  to 2 ulp (3,951 of 19,200 with `"scaled"`, 2,816 with `"direct"`, for 600 Gaussian rows of 32 values;
-  float64 arithmetic gave the same bits). Rows normalised before can therefore get other clusters where two
+  to 4 ulp with `"scaled"` and 2 with `"direct"` (for 600 Gaussian rows of 32 values, 3,951 and 2,816 of 19,200;
+  float64 arithmetic gave the same bits from 128 values per row, and changed a few values by 1 ulp in shorter
+  rows). Rows normalised before can therefore get other clusters where two
   are near-tied: pass the raw rows, or `unit_rows=True` for rows already of unit norm. With `blocking`,
   neighbour clusters are found against the centroids divided by their norms, as `find_probes` returns them;
   API.md gives the exact `nearest_centroids` steps that reproduce them.

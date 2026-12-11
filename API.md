@@ -587,7 +587,7 @@ l2_normalize(x, *, dtype=np.float32, ids=None, zero_rows="raise", method="scaled
 Unit-norm float32 rows, in row chunks. With `method="scaled"` (the default) each row is divided by its largest
 absolute value, then by its norm: emeans-langchain 0.1.1's results, bit for bit. `method="direct"` (new in
 0.2.5, float32 arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64:
-about 1.1 times faster at 500,000 x 768 and at 10,000 (one CPU), and closer to the exact
+about 1.1 to 1.2 times faster at 500,000 x 768 and at 10,000 (one CPU), and closer to the exact
 result (largest difference 1.7e-8 against 2.2e-8, norms within 5.9e-8 of 1 against 1.3e-7, at 500,000 x
 768 Gaussian rows), but different from `"scaled"` in the last bits; rows with a norm below 2^-100 or above 2^100, or with
 NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
@@ -596,10 +596,11 @@ result to float32 (emeans-haystack's steps, bit for bit). All-zero rows have no 
 zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
 `zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
 Does not check for NaN or infinite values. In float32 arithmetic (`dtype=np.float32`, either method) it is
-not idempotent bit for bit: normalising unit rows again changes some values in their last bits (up to 2 ulp,
-at most 6e-8): for 600 Gaussian rows of 32 values, 3,951 of the 19,200 values with `"scaled"` and 2,816 with
-`"direct"`. With `dtype=np.float64` normalising again gave the same bits (measured at 32, 64 and 768
-values per row). `dedup`, `connected_pairs` and `match_external` normalise their input themselves unless
+not idempotent bit for bit: normalising unit rows again changes some values in their last bits (up to 4 ulp with
+`"scaled"` and 2 with `"direct"`, at most 1.2e-7, measured on rows of 2 to 4,096 values): for 600 Gaussian rows of
+32 values, 3,951 of the 19,200 values with `"scaled"` and 2,816 with `"direct"`. With `dtype=np.float64`
+normalising again changed nothing in rows of 128 values or more; in shorter rows it changed a few values by 1 ulp
+(fewer than 1 in 10,000 at 32 and 64 values per row, fewer than 1 in 200 at 2 to 16). `dedup`, `connected_pairs` and `match_external` normalise their input themselves unless
 given `unit_rows=True`, so give them the raw rows, or rows already of unit norm with `unit_rows=True`: rows
 normalised again give similarities that can differ in the last bits, other neighbour clusters where two are
 near-tied, and in `dedup` other clusters too (e-means trains on those rows).

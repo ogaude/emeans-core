@@ -27,7 +27,8 @@ faster, and decides pairs within rounding of the threshold in float64, so `dedup
 exact copies at `threshold=1.0`.
 0.2.5 finds neighbour clusters on AMD GPUs, for large inputs, ranked by float64 products at float16 cost (certified lookup),
 lets `connected_pairs` handle piles of near-identical rows in the memory of their rows, makes `l2_normalize`
-up to 2.3 times faster in a fresh process (same results), and adds a more accurate `l2_normalize(method="direct")`.
+about 3 times faster where the memory allocator does not reuse its temporaries (the same speed where it does, same
+results), and adds a more accurate `l2_normalize(method="direct")`.
 0.2.6 adds `unit_rows=True` to `dedup`, `connected_pairs` and `match_external`, which take rows already of unit
 norm as given (checked, not normalised again, so their last bits and neighbour clusters stay the caller's), and a
 public `find_probes` that returns the clusters `connected_pairs` compares each row in.
@@ -219,8 +220,8 @@ Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
 dimensions) in float64, that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
 products (rows whose nearest clusters are within rounding of each other can get another of them), and that from
-0.2.6 `match_external` converts non-C-contiguous input (Fortran-ordered, or a column slice) as its C-contiguous
-copy, so its results for such input can change in the last bits (C-contiguous input is unchanged), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
+0.2.6 `match_external` converts non-C-contiguous input as its C-contiguous copy, so its results for
+Fortran-ordered arrays and their slices can change in the last bits (C-contiguous input is unchanged), so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
 an integration may notice: `device="cuda"` on an AMD GPU now warns once (`FutureWarning`; move to
 `"gpu"`, or test suites run with `-W error` fail); errors for a missing GPU name the device
 asked for and give a new reason (`device='cuda' was requested but no usable GPU: ...`, where 0.1
@@ -420,7 +421,7 @@ candidates. The CHANGELOG lists the details.
   `collect_env()` unless `include_gpu=False`. With `device="cpu"` it does not. When it does, it imports faiss
   first (unless torch is already loaded), so its own import does not slow the CPU fits: on the
   benchmark machine, CPU fits of 1,000 × 384 after it took about 57 ms, as without torch, against
-  about 103 ms with torch first (fresh processes, not recorded in BENCHMARKS.md). The order also
+  about 109 ms with torch first (fresh processes, not recorded in BENCHMARKS.md). The order also
   matters for results: with torch loaded first, CPU fits can give a different, equally valid
   clustering than without torch (faiss's threads then sum in another order); with faiss first
   they give the same centroids, bit for bit. The advice above is for an application that imports
