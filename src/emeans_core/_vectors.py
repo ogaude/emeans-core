@@ -55,8 +55,9 @@ _CHUNK = 16384
 _NORMALIZE_VALUES = 1 << 18
 """Values per step of ``l2_normalize``: its working arrays then stay in the CPU cache, which makes it
 about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768. They are allocated once per call: a
-block-sized temporary (1 MB) is above glibc's mmap threshold, and new pages for every block made the
-scaled method 2.2 times slower in a fresh process (0.81 s against 0.37 s at 300,000 x 768)."""
+block-sized temporary (1 MB) is above glibc's initial mmap threshold, and where glibc does not raise it
+(held at 128 KiB), new pages for every block made the scaled method 2.9 times slower (0.94 s against
+0.32 s at 300,000 x 768); where it does, the speed is the same."""
 
 _SQUARES = (2.0**-200, 2.0**200)
 """Squared norms outside which ``method="direct"`` takes the scaled path for a row: one over its norm would
@@ -93,8 +94,8 @@ def l2_normalize(
 
     ``method="scaled"`` (default) divides each row by its largest absolute value, then by its norm: the
     results of emeans-langchain 0.1.1, bit for bit. ``method="direct"`` (FP32 arithmetic only) multiplies
-    each row by one over its norm, whose squares are summed in float64: faster (about 1.2 times at
-    500,000 x 768, 1.3 times at 10,000) and closer to the exact result, but different in the last bits.
+    each row by one over its norm, whose squares are summed in float64: faster (about 1.1 to 1.2 times
+    at 500,000 x 768 and at 10,000) and closer to the exact result, but different in the last bits.
     Rows with a norm below 2^-100 or above 2^100, or with NaN or infinite values, take the scaled path.
 
     ``dtype`` is the arithmetic's precision: ``np.float32`` (default) works on the FP32 input;
