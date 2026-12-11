@@ -25,9 +25,12 @@ Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
   1,000,000 x 1024: 9.1 s against 7.9 s, slower than in the earlier run. That cell was not repeated
   and the cause is unknown; training took about the same time.
   CPU times are within 3%.
-- Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU.
+- Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU. The
+  other dedup modes take 0.97 to 1.11 times as long on the CPU (0.97 to 1.06 for the medians of the three
+  runs) and 0.77 to 1.07 times on the GPU.
 - The CPU fits of the GPU run are no longer slowed by torch: the platform manifest now imports faiss
-  before torch. At 50,000 rows and more they are slower than in the earlier run.
+  before torch. Larger fits are slower than in the earlier run: 1.07 to 1.29 times as long from 10,000
+  rows on, and 1.11 times at 5,000 x 1024.
 - Drops, precision, recall and share of exact drops are unchanged (one drop less in one bf16 run of
   1,000,000 rows), and so is the seeding table.
 

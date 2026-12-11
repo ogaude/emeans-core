@@ -311,12 +311,12 @@ candidates. The CHANGELOG lists the details.
   `torch.backends.cuda.matmul`, or the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold - 0.02` and all
   recomputed in float64 on the CPU, so decisions stay exact as long as the reduced-precision error
   stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16; not measured
-  here, as the GPU used, an RX 9060 XT, does not apply these settings).
+  here: on the GPU used, an RX 9060 XT, torch's `fp32_precision` flag changed nothing for TF32 and was refused for bf16).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
   with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
   `nearest_centroids` and `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with
   `unit_rows=True` the rows themselves after a float64 check that their norms are within 1e-6 of 1
-  (similarities are then inner products of the given rows). Either way all-zero rows raise `ValueError`
+  (similarities are then inner products of the given rows, and cosines near the threshold). Either way all-zero rows raise `ValueError`
   ("no direction to compare"). `normalize=False` only changes the clustering, which then uses raw
   Euclidean distances (`unit_rows` is independent of it).
 

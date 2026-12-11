@@ -15,7 +15,8 @@ the minor version.
   `match_external` (rows and candidate vectors). `True` takes rows already of unit norm as given, after
   checking in float64 that each norm is within 1e-6 of 1 (`ValueError` naming the rows otherwise; all-zero
   rows follow the usual rules). Their bits are not changed, so their neighbour clusters are the caller's.
-  Similarities are then inner products of the given rows (they can differ from cosines by about 2e-6).
+  Similarities are then inner products of the given rows (they can differ from cosines by about 2e-6),
+  except that those computed again in float64 near the threshold are cosines, so exact copies reach 1 there.
   Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them.
 - `find_probes(x, labels, centroids, neighbor_clusters=2, *, unit_rows=False, zero_rows="raise",
   device="cpu", precision="fp32")`: the clusters each row is compared in by
@@ -28,6 +29,7 @@ the minor version.
   unit rows and results as its C-contiguous copy; before, Fortran-ordered arrays and their slices could differ in
   the last bits. Results for C-contiguous input are unchanged. Float64 values
   beyond the float32 range are still rejected, now without numpy's cast-overflow `RuntimeWarning`.
+- `match_external([], [], [], threshold)` returns an empty result; it raised `IndexError`.
 
 ### Documentation
 
