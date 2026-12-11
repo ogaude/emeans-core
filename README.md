@@ -6,10 +6,10 @@ faiss `contrib/e_means`) and a near-duplicate check built on it. It works on pla
 matrices. It runs on the CPU out of the box; an AMD (ROCm) or NVIDIA GPU can be used for large
 inputs.
 
-[emeans-langchain](https://github.com/ogaude/emeans-langchain) is built on it. The
-integrations add the framework layer: documents, embedding models, vector stores, metadata.
-Use emeans-core directly when you already have embedding matrices, or to build another
-integration.
+Each integration is a separate package that adds the layer of its framework: documents, embedding
+models, vector stores, metadata (see the
+[emeans repositories](https://github.com/ogaude?tab=repositories&q=emeans)). Use emeans-core directly
+when you already have embedding matrices, or to build another integration.
 
 Status: alpha (0.2.6). The code is emeans-langchain 0.1.1's engine, moved here with unchanged
 results (only the logger name, some messages and the argument interface differ) and exposed as a
