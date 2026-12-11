@@ -72,9 +72,9 @@ major version on purpose:
   `pip install -U`. The floor, 1.16.0, is the faiss release the parity baseline was recorded with.
 - **numpy.** Results are meant to be reproducible for a given seed. The parity test compares
   centroids, labels and duplicate decisions bit for bit with emeans-langchain 0.1.1, and its
-  baseline is strict only under the numpy and faiss versions it was recorded with. numpy does not
-  promise the same random streams or rounding across releases, and a major release is the most
-  likely to change them, so a new major is adopted only after the test suite and the parity
+  baseline is strict only under the numpy and faiss versions, and on the CPU, it was recorded with.
+  numpy does not promise the same random streams or rounding across releases, and a major release is
+  the most likely to change them, so a new major is adopted only after the test suite and the parity
   comparison have run against it.
 - **The cost.** A cap can hold back an application that wants the new major. When numpy 3 or
   faiss 2 ships, the cap is raised in a release once the tests pass against it, with the
@@ -166,7 +166,7 @@ closest row: [3, 4, 5, 0, 1, 2] (row 0: cosine 0.999)
 
 `dedup`, `connected_pairs` and `match_external` normalise their rows themselves, so give them the raw rows.
 When only unit rows are at hand, `unit_rows=True` (new in 0.2.6) uses them as they are, after checking their
-norms: normalising again would change their last bits. `find_probes` (new in 0.2.6) returns the clusters that
+norms: normalising again can change their last bits. `find_probes` (new in 0.2.6) returns the clusters that
 `connected_pairs` compares each row in with `blocking=`.
 
 ### Clustering
@@ -242,8 +242,10 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.5` | `l2_normalize(method="direct")` |
 | `>=0.2.6` | `unit_rows`, `find_probes` |
 
-Within 0.2, results at default settings have changed only in these cases:
+Within 0.2, these releases can change results at default settings:
 
+- **0.2.1**: the GPU memory check covers the whole run, so a run whose labelling needs more GPU memory than
+  its training can go to the CPU, where 0.2.0 trained it on the GPU.
 - **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
   dimensions) in float64.
 - **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters rank by float64 products, so a row whose
@@ -489,7 +491,7 @@ precision), its result cached. A probe failure that mentions running out of memo
 device is not cached. With `"auto"`, a probe running out of GPU memory counts as that rung
 failing. The probe covers neither every shape nor every mode, so a rung that passes it can still
 fail on real data; that goes through `cpu_fallback` like any GPU error. Without emeans-rocm, the
-first `"auto"` rungs pick what 0.1 picked, so results at default settings are those of 0.1.
+first `"auto"` rungs pick what 0.1 picked, so GPU selection changes no result there.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
