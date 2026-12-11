@@ -34,14 +34,17 @@ the minor version.
   beyond the float32 range are still rejected, now without numpy's cast-overflow `RuntimeWarning`.
 - `match_external([], [], [], threshold)` returns an empty result; it raised `IndexError`.
 - `dedup` and `match_external` find exact copies at any `threshold`. At one above 0.999998, rows with one
-  dominant value could miss theirs: normalising leaves their squared norm up to 1.4e-6 below 1 (the most measured), over the
-  margin of 1e-6. The margin now grows for the whole batch when a row's copy would miss it (with
-  `unit_rows=True`, up to about 2e-6). Other results are unchanged.
-- `l2_normalize` gives non-C-contiguous input the same result as its C-contiguous copy. Fortran-ordered rows had
+  dominant value could miss theirs: normalising leaves their squared norm up to 1.8e-6 below 1 (the most measured), over the
+  margin of 1e-6. The margin now grows for the whole batch when a row's copy would miss it (up
+  to about 2e-6); the copy's score can then be below `threshold`. Other results are unchanged.
+- `l2_normalize`, and `prepare(x, normalize=True)` with it, gives non-C-contiguous input the same result as its C-contiguous copy. Fortran-ordered rows had
   less accurate norms (off 1 by up to 1.4e-6 at 3,072 values per row, against 1.1e-7, on 4,000 Gaussian rows).
   Results for C-contiguous input are unchanged.
-- `match_external` raises `ValueError` for a `threshold` outside [-1, 1] or NaN, as `dedup` does; such a threshold
-  matched nothing above 1.
+- `match_external` raises `ValueError` for a `threshold` outside [-1, 1] or NaN, as `dedup` does; before,
+  one up to about 1 + 1e-6 still matched exact copies, a higher one or NaN matched nothing, and one below -1 matched
+  every row with candidates. Clamp thresholds that rounding can take out of range.
+- `dedup` and `match_external` keep their margin of 1e-6 when `threshold` is a numpy float16 scalar; it was lost
+  in float16 rounding, so `np.float16(1.0)` missed exact copies.
 
 ### Documentation
 

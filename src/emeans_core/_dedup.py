@@ -151,6 +151,7 @@ def match_external(
             their bits unchanged; similarities are then their inner products, which can differ from cosines by
             about 2e-6.
     """
+    threshold = float(threshold)  # a float16 scalar would absorb the margin
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
         raise ValueError(msg)
@@ -206,7 +207,7 @@ def match_external(
 def _copies_threshold(threshold: float, unit: np.ndarray) -> float:
     """``threshold``, lowered (for the whole batch) if an exact copy of one of its rows would miss it. The inner
     product of a row and its copy can be below ``threshold - TOL`` at 1: down to 1 - 2e-6 for rows given as
-    unit-norm, and 1 - 1.4e-6 (the lowest measured) for rows with one dominant value normalised here. Other thresholds
+    unit-norm, and 1 - 1.8e-6 (the lowest measured) for rows with one dominant value normalised here. Other thresholds
     are kept."""
     if threshold - TOL <= (1 - UNIT_TOLERANCE) ** 2 - 1e-7:  # no accepted row can miss it
         return threshold
@@ -377,6 +378,7 @@ def dedup(
             products of the given rows, which can differ from cosines by about 2e-6: between candidates that
             close, the one of larger norm can win.
     """
+    threshold = float(threshold)  # a float16 scalar would absorb the margin
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
         raise ValueError(msg)

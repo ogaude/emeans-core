@@ -71,7 +71,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `x` | | `(n, d)` array-like of embeddings; NaN or infinite values raise |
-| `threshold` | `0.92` | Cosine similarity at or above which two rows are duplicates, in `[-1, 1]`. From 0.2.4, similarities within the rounding bound of an FP32 product (4.8e-5 at 768 dimensions) are computed again in float64. Rows match from `threshold - 1e-6`. From 0.2.6, identical rows match at any `threshold`: above 0.999998, that margin grows for the whole batch if a row's copy would miss it (by at most 0.5e-6 measured on rows normalised here, 1e-6 with `unit_rows=True`) |
+| `threshold` | `0.92` | Cosine similarity at or above which two rows are duplicates, in `[-1, 1]`. From 0.2.4, similarities within the rounding bound of an FP32 product (4.8e-5 at 768 dimensions) are computed again in float64. Rows match from `threshold - 1e-6`. From 0.2.6, identical rows match at any `threshold`: above 0.999998, that margin grows for the whole batch if a row's copy would miss it (by less than 1e-6 on every row measured). A copy's score can then be up to about 2e-6 below 1, so below `threshold` |
 | `keep` | `"first"` | `"first"`: keep order is the input order. `"longest"`: longest first (needs `lengths`), ties by index |
 | `lengths` | `None` | Text length of each row, for `keep="longest"` |
 | `num_clusters` | `None` | Blocking clusters (>= 1; values above `n` are cut to `n`, with a warning). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |

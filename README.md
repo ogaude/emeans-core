@@ -220,7 +220,7 @@ Integrations pin `emeans-core>=0.2,<0.3` to use the 0.2 additions (`>=0.2.1,<0.3
 default settings, except that from 0.2.4 `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
 dimensions) in float64, that from 0.2.5 GPU neighbour-cluster lookups on ROCm with Triton rank by float64
 products (rows whose nearest clusters are within rounding of each other can get another of them), and that from
-0.2.6 `l2_normalize` and `match_external` treat non-C-contiguous input as its C-contiguous copy, so their results for
+0.2.6 `l2_normalize`, `prepare(x, normalize=True)` and `match_external` treat non-C-contiguous input as its C-contiguous copy, so their results for
 Fortran-ordered arrays and their slices can change in the last bits (C-contiguous input is unchanged), `dedup` and
 `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and `match_external` rejects a
 `threshold` outside [-1, 1], so a `>=0.1,<0.2` pin can move to `<0.3` as it is. Things
@@ -248,9 +248,8 @@ candidates. The CHANGELOG lists the details.
   `threshold` (with a 1e-6 margin for FP32 rounding). From 0.2.4, similarities within the rounding bound
   of an FP32 product of the threshold (4.8e-5 at 768 dimensions) are computed again in float64, so the CPU
   and the GPU decide them the same way. Exact copies are found at any `threshold`: above 0.999998, the margin
-  grows for the whole batch if a row's copy would miss it (by at most 0.5e-6 measured on rows normalised here, 1e-6 with
-  `unit_rows=True`). With `unit_rows=True`, scores are inner products of the given rows, so a copy can score
-  about 2e-6 below 1. Only kept rows absorb others, so there are
+  grows for the whole batch if a row's copy would miss it (by less than 1e-6 on every row measured). A copy's score can be up to about 2e-6 below 1, so below `threshold`: for
+  rows with one dominant value, and for rows given with `unit_rows=True`, whose scores are inner products. Only kept rows absorb others, so there are
   no chains, and every drop is a real pair above the threshold.
 - **Blocking.** With `num_clusters=None`, inputs of at most `max_cluster_size` rows are compared
   exactly. Larger inputs are split into `round(sqrt(n))` e-means clusters (clusters larger than

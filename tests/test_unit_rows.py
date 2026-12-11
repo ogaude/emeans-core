@@ -747,6 +747,13 @@ def test_match_external_matches_exact_copies_at_the_tolerance_edge() -> None:
     _assert_copies_score(got.scores, -9e-7)
 
 
+@pytest.mark.parametrize("scalar", [np.float16, np.float32, np.float64])
+def test_numpy_scalar_thresholds_keep_the_margin(scalar: Any) -> None:
+    x = np.random.default_rng(0).standard_normal((200, 768)).astype(np.float32)
+    assert _dedup.dedup(np.vstack([x, x]), threshold=scalar(1.0), exact=True, device="cpu").kept == list(range(200))
+    assert match_external(x, [row[None] for row in x], [["a"]] * len(x), scalar(1.0)).matched.all()
+
+
 @pytest.mark.parametrize("unit_rows", [False, True])
 @pytest.mark.parametrize("threshold", [1.1, 2.0, -1.5, float("nan"), float("inf")])
 def test_match_external_rejects_a_threshold_out_of_range(threshold: float, unit_rows: bool) -> None:
