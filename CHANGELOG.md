@@ -7,6 +7,8 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-11
+
 ### Added
 
 - `unit_rows=False` keyword on `dedup` (rows and `reference` vectors), `connected_pairs` and
@@ -461,7 +463,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/ogaude/emeans-core/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/ogaude/emeans-core/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/ogaude/emeans-core/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/ogaude/emeans-core/compare/v0.2.2...v0.2.3
