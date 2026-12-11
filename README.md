@@ -1,14 +1,15 @@
 # emeans-core
 
 The framework-free engine behind the emeans integrations: an
-[e-means](https://github.com/ogaude/e-means-rocm) clustering backend (the mini-batch k-means from
-faiss `contrib/e_means`) and a near-duplicate check built on it. It works on plain numpy
-matrices. It runs on the CPU out of the box; an AMD (ROCm) or NVIDIA GPU can be used for large
-inputs.
+[e-means](https://github.com/ogaude/e-means-rocm) clustering backend and a near-duplicate
+check built on it. e-means is Meta FAIR's mini-batch k-means
+([paper](https://arxiv.org/abs/2611.09501)), shipped in faiss as `contrib/e_means`.
+emeans-core works on plain numpy matrices. It runs on the CPU out of the box; an AMD
+(ROCm) or NVIDIA GPU can be used for large inputs.
 
 Each integration is a separate package that adds the layer of its framework: documents, embedding
 models, vector stores, metadata (see the
-[emeans repositories](https://github.com/ogaude?tab=repositories&q=emeans)). Use emeans-core directly
+[emeans repositories](https://github.com/ogaude?tab=repositories&q=e-means)). Use emeans-core directly
 when you already have embedding matrices, or to build another integration.
 
 It offers:
@@ -19,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha. While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.6). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
