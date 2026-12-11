@@ -46,48 +46,32 @@ METHODOLOGY = """\
 PROVENANCE = """\
 ## Where these results come from
 
-Every table shows the latest run of its workload. All were re-run on 2026-12-05 with pre-release
-emeans-core 0.2.0 code (manifests name emeans-core commit `4888d4c`, or `5bc0791` and `0b06f3a` for
-the dedup-modes and selection workloads; the GPU dedup runs on synthetic vectors were run once more
-on 2026-12-06, and the selection workload on 2026-12-07, see below), with the same parameters as the
-earlier runs: CPU timings from a CPU-only run (torch not installed), GPU timings from a GPU run, so
-torch is never imported before faiss in a CPU-only figure. The earlier records stay in
-`benchmarks/results/`: emeans-langchain's runs at commits `6aa2086` (dedup and backend) and
-`f06b40c` (seeding defaults), whose code emeans-core 0.1.0 holds unchanged, and two CPU-only backend
-runs of emeans-core 0.1.0. Between those and 0.2.0, dedup end-to-end times moved by a few percent
-either way (GPU: -9% to +6%), and CPU-only backend fits by -6% to +27% depending on the earlier run
-compared with, changes beyond 6% only at 5,000 rows or fewer (1,000 x 384: 58 to 64 ms in the
-earlier runs, 74 ms in 0.2.0); fits of a few milliseconds, the GPU run's backend fits and the OpenMP
-rows of the threads table at small n vary more from run to run, and the first GPU fit of a process
-is about 0.23 s longer (GPU selection's probe; 0.28 s in the 2026-12-07 run). The quality columns
-(precision, recall, ARI, share of exact drops) are unchanged.
+Every table shows the latest run of its workload. All were re-run on 2026-12-11 with emeans-core
+0.2.6 (commit `10ab4ac`) and emeans-rocm 0.2.16, with the same parameters as the earlier runs, which
+stay in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, and
+those of emeans-core 0.1.0 and 0.2.0). CPU timings come from CPU-only runs, GPU timings from GPU runs.
+Torch was installed for the CPU-only runs but not imported: checked at the end of each run's main
+process, and for the fresh processes of the first-fit table in one separate run of their script.
 
-The GPU fp16 dedup runs at 1,000,000 rows (d=768 and 1024, the runs with the most host memory:
-about 10.8 and 13.6 GiB) were slow in the first pass while the machine was short of free memory
-(at d=1024, 10.7 s, then 10.0 s on a first retry, against 8.2 s in the 0.1 run; training time
-unchanged; timing 0.1.1 and 0.2.0 alternately gave the same times for both). They were repeated
-with more free memory (the d=1024 case at commit `d5523da`, same code); the 2026-12-06 runs below
-have since replaced them in the tables, and all these records stay in the file.
+The backend, dedup-modes and selection workloads were run three times, in fresh processes, CPU and
+GPU runs alternated. **Their tables show the last of the three runs**, not the median, and it was the
+slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
+in the dedup modes, up to 39% in its GPU fits (10,000 x 1024), and up to about twice it in the threads
+table (OpenMP, 100 rows). The cause was not found. README.md gives medians, with ranges for the dedup modes; all
+runs are in the files. The synthetic dedup workloads and the seeding table were run once.
 
-The GPU dedup runs on synthetic vectors (precisions, neighbour clusters and the exact baseline)
-were run again on 2026-12-06, first at emeans-core commit `aed1e99` (faiss imported before
-torch), then at `38a08e8`, the 0.2.0 code on the benchmarked paths (float32 input without
-references; later commits change argument checks, memory handling for other inputs and references,
-and `EmbeddingCache`, not these paths), which copies fp16 rows to the GPU in float16
-(no float32 copy on the GPU: fp16 peak VRAM at 1,000,000 x 1024 went from 5.83 to 3.97 GiB). The
-tables show the `38a08e8` runs. Drops, precision, recall, cluster counts and share of exact drops
-are unchanged from 2026-12-05; at 1,000,000 rows the fits themselves differ slightly (inertia
-within 0.004% of the FP32 CPU fit in every run). End-to-end times are within -3% to +7% of
-2026-12-05. The fp16 run at 1,000,000 x 1024 was repeated: 9.2 s the first time (training time
-unchanged; probably host memory pressure, as on 2026-12-05), 7.9 s the second; both records stay
-in the file. The CPU reference of those tables is the CPU-only run of 2026-12-05.
+Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
 
-The GPU selection workload was run again on 2026-12-07 at emeans-core commit `c05babc`, development
-code after 0.2.0 (its table still says 0.2.0), with emeans-rocm 0.2.13: the memory check, now for
-the whole fit, takes about 0.26 ms (0.09 before, for training only and with emeans-rocm 0.2.11).
-Both source trees were slower than on 2026-12-05 (first fit: 0.1.1 at 1.73 s against 1.58 s). The
-other tables were not re-run: that code also frees the training data on the GPU before labelling, so
-their peak VRAM can be higher than it would be now.
+- Blocked GPU dedup on synthetic vectors takes 0.79 to 1.00 times as long (neighbour sweep included; the
+  exact rule 0.99 to 1.04 times), with less peak VRAM at 100,000 rows, except fp16 at
+  1,000,000 x 1024: 9.1 s against 7.9 s, slower than in the earlier run. That cell was not repeated
+  and the cause is unknown; training took about the same time.
+  CPU times are within 3%.
+- Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU.
+- The CPU fits of the GPU run are no longer slowed by torch: the platform manifest now imports faiss
+  before torch. At 50,000 rows and more they are slower than in the earlier run.
+- Drops, precision, recall and share of exact drops are unchanged (one drop less in one bf16 run of
+  1,000,000 rows), and so is the seeding table.
 """
 
 
@@ -311,8 +295,7 @@ def _torch_first_note(mid: list[float], large: list[float], cpu_runs: set[str]) 
     text = (
         "Two CPU columns, from two kinds of run on the same machine. *CPU-only run*: a process that did "
         "not import torch. *GPU run*: the CPU fits of the run that also timed the GPU, in a process that had "
-        "imported torch (for the platform manifest) before faiss. Torch and faiss each load their own "
-        "OpenMP runtime."
+        "imported faiss, then torch (for the platform manifest)."
     )
     if cpu_runs:
         text += " The CPU-only columns show the run started " + " and ".join(_utc(r) for r in sorted(cpu_runs)) + "."
@@ -325,9 +308,9 @@ def _torch_first_note(mid: list[float], large: list[float], cpu_runs: set[str]) 
             f"were within {math.ceil(100 * spread)}% either way."
         )
     text += (
-        " A separate check (not recorded here) reproduced the slowdown with `import torch` alone, "
-        "and none with faiss imported before torch: an application that imports torch before its first fit is in the "
-        "GPU run's situation. Each speed-up divides times from one run only."
+        " Importing torch before faiss is another matter: it slows most CPU fits of 500 to 5,000 rows "
+        '(measured apart, not recorded here; see "Import faiss before torch" in README.md). '
+        "Each speed-up divides times from one run only."
     )
     return [text]
 
@@ -337,8 +320,8 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
     gpu_runs = {
         _run_key(r) for r in backend_records if r.get("workload") == "backend-fit" and r["params"]["device"] == "cuda"
     }
-    # CPU timings from a GPU run were taken in a process that had imported torch before faiss,
-    # which slows faiss' CPU fits; they are shown apart from CPU-only runs, never mixed in a ratio.
+    # CPU timings from a GPU run were taken in a process that had imported torch (before faiss in the runs
+    # recorded before 2026-12-11); they are shown apart from CPU-only runs, never mixed in a ratio.
     in_gpu_run = [r for r in backend_records if _run_key(r) in gpu_runs]
     cpu_only = [r for r in backend_records if _run_key(r) not in gpu_runs]
     fits_cpu = [r for r in cpu_only if r.get("workload") == "backend-fit"]
@@ -455,10 +438,10 @@ def init_quality(records: list[dict[str, Any]]) -> list[str]:
 
 
 def dedup_modes(records: list[dict[str, Any]]) -> list[str]:
-    """dedup's modes (0.2.0): exact at any size and connected-pairs grouping."""
+    """dedup's modes: exact at any size and connected-pairs grouping."""
     rows = [r for r in records if r.get("workload") == "dedup-modes"]
     out = [
-        "## Dedup modes: exact and components (0.2.0)",
+        "## Dedup modes: exact and components",
         "",
         "`dedup` on synthetic rows (10% noisy copies, cosine about 0.94-0.995 to their original; "
         "threshold 0.92) at emeans-dify's sizes: the default blocked leader rule, `exact=True`, and "
@@ -495,9 +478,9 @@ def dedup_modes(records: list[dict[str, Any]]) -> list[str]:
 
 
 def selection(records: list[dict[str, Any]]) -> list[str]:
-    """What GPU selection (0.2.0) adds to a GPU run: the rung probe and the memory check."""
+    """What GPU selection adds to a GPU run: the rung probe and the memory check."""
     ok = [r for r in records if str(r.get("workload", "")).startswith("selection-") and r.get("status") == "ok"]
-    out = ["## GPU selection: first-fit cost (0.2.0)", ""]
+    out = ["## GPU selection: first-fit cost", ""]
     if not ok:
         return [*out, "- no results yet"]
     out += [*_platforms(ok), ""]

@@ -262,13 +262,14 @@ candidates. The CHANGELOG lists the details.
   many rows (`num_clusters = round(n / cluster_size)`); `blocking=(labels, centroids)` uses a
   blocking computed by the caller as it is (no e-means, no re-splitting; centroids in the space
   clustering would use, neighbour clusters chosen from them). `info["check_device"]` says where
-  the check ran. Measured on one machine (synthetic rows, threshold 0.92; see
-  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): at 20,000 rows
-  `exact=True` was faster than the default blocking (0.61 s against 1.40 s on the CPU at d=384,
-  81 ms against 322 ms on an RX 9060 XT), because clustering costs more than it saves there; at
-  50,000 rows blocking was faster (1.04 s against 3.55 s on the CPU, 261 ms against 354 ms on the
-  GPU) and found 99.9 to 100% of the exact drops. Exact components took 5.7 s (CPU) and 0.39 s
-  (GPU) at 50,000 × 384.
+  the check ran. Measured on one machine (synthetic rows, d=384, threshold 0.92; medians of three runs with
+  their range, where [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows
+  the last run only): at 20,000 rows `exact=True` was faster than the default blocking (on the CPU 0.64 s
+  (0.61 to 0.65) against 1.46 s (1.40 to 1.53), on an RX 9060 XT 85 ms (78 to 86) against 340 ms (338 to 356)),
+  because clustering costs more than it saves there; at 50,000 rows blocking was faster (1.07 s (1.07 to 1.16)
+  against 3.76 s (3.54 to 3.90) on the CPU, 249 ms (248 to 249) against 356 ms (350 to 374) on the GPU) and found
+  99.9 to 100% of the exact drops. Exact components took 2.46 s (2.39 to 2.49) on the CPU and 0.31 s (0.30 to 0.34)
+  on the GPU at 50,000 rows.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
   similar enough, so every drop has its kept row at or above the threshold.
   `grouping="components"` (emeans-lightrag's entity grouping) connects every pair at or above the
@@ -309,7 +310,8 @@ candidates. The CHANGELOG lists the details.
   `torch.set_float32_matmul_precision`, torch >= 2.9's `fp32_precision` flags, global or
   `torch.backends.cuda.matmul`, or the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` environment variable), GPU candidates are kept down to `threshold - 0.02` and all
   recomputed in float64 on the CPU, so decisions stay exact as long as the reduced-precision error
-  stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16).
+  stays below 0.02 (the code's estimate: about 1e-3 for TF32, 8e-3 for bf16; not measured
+  here, as the GPU used, an RX 9060 XT, does not apply these settings).
 - **Inputs.** NaN or infinite values raise `ValueError` naming the rows (the first 10; their ids
   with `ids=`), in `dedup` and also in `fit`, `match_external` (rows and candidates),
   `nearest_centroids` and `make_assigner(...).assign`. Scores use L2-normalised FP32 copies, or with
@@ -330,14 +332,14 @@ candidates. The CHANGELOG lists the details.
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default
   1e6). In a warm process, the recorded GPU fits were slower than the CPU fits of the same run
-  only at `n × k = 1e3`; against a process that had not imported torch the CPU was also faster at 1.1e4 for
-  d=384, and the GPU led from about 3e4 up. The first GPU fit in a process also pays a start-up
+  at `n × k = 1e3` and, for d=384, at 1.1e4 (0.85 times the CPU's speed, median of three runs); the GPU led
+  from about 3e4 up. The first GPU fit in a process also pays a start-up
   cost (torch import, GPU initialisation and GPU selection, about 2 s here) that the threshold is meant to pay
   back, so retrieval-sized inputs stay on the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)).
   A GPU `device` (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is
   usable (unless `cpu_fallback=True`). `dedup`'s small-input exact path (no clustering) checks that
-  GPU too but compares on the CPU, faster at that size (`exact=True` follows `device`). The
+  GPU too but compares on the CPU, faster at that size than starting a GPU (`exact=True` follows `device`). The
   active backend is logged once on the `emeans_core` logger.
 - `cpu_fallback` decides whether a GPU problem may send the run to the CPU instead of raising:
   the GPU run raising, or, with a GPU `device`, no usable GPU of that kind. The default (`None`)
@@ -366,7 +368,7 @@ candidates. The CHANGELOG lists the details.
     `limit_bytes`).
   - Free memory includes what torch's allocator holds for the process but does not use. A cap set
     with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, which
-    can report it.
+    can report it (the version limit was not re-checked for 0.2.6).
   - The estimate bounds the memory the run allocates, and torch reserves more than that.
     emeans-rocm advises leaving 25% above its estimate, which is `gpu_memory_fraction=0.8`, or 50% with its graph
     replay, which is `0.66`. Graph replay is opt-in on AMD GPUs (`EMEANS_ROCM_GRAPH_REPLAY=1`) and
@@ -411,10 +413,11 @@ candidates. The CHANGELOG lists the details.
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
 - **Import faiss before torch** if your application uses both: when torch was imported first, CPU
-  fits of 500 to 5,000 rows ran 1.10 to 2.48x slower in all but one case (d=1024 at 5,000 rows,
-  0.91x; bounds rounded outward) in the BENCHMARKS.md backend table (torch and
-  faiss each load their own OpenMP runtime); `import faiss` before `import torch` avoided it, in a
-  check not recorded in BENCHMARKS.md. emeans-core imports torch itself only to use or look for a
+  fits of 500 to 5,000 rows after the first one took 1.25 to 2.58 times as long (medians of 3 rounds in
+  fresh processes; single rounds 1.13 to 2.64), except at 5,000 rows of 1,024 dimensions (0.93); from 10,000
+  rows on, 0.85 to 1.02 times. A separate check (other random rows, a new process per shape) measured up to 3.27
+  times, at 500 rows of 1,024 dimensions. Both were measured for 0.2.6 and are not recorded in BENCHMARKS.md;
+  torch and faiss each load their own OpenMP runtime. `import faiss` before `import torch` avoided it. emeans-core imports torch itself only to use or look for a
   GPU: with a GPU `device`, with `device="auto"` once `n × k >= gpu_threshold` (when torch is
   installed; for `dedup(exact=True)` and `connected_pairs` the work is `n²`, so from about 1,000 rows at the default
   threshold, and `n × k` for a given `blocking=`), in `detect_environment()`, and in `backend_info()` and
@@ -456,10 +459,11 @@ first `"auto"` rungs pick what 0.1 picked, so results at default settings are th
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 1.0 s on its own in a fresh process, but the first GPU fit pays only
-about 0.28 s more than with 0.1.1 (2.02 s against 1.73 s for 1,000 rows), because the probe also
+`rocm-triton` rung takes about 0.95 s on its own in a fresh process, but the first GPU fit pays only
+about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
-before, and the memory check takes about 0.3 ms. Other GPUs and engines were not measured.
+before, and the memory check takes about 0.25 ms (medians of three runs; BENCHMARKS.md shows
+the last one). Other GPUs and engines were not measured.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects
 following `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason,
@@ -479,10 +483,10 @@ run on an RX 9060 XT in the GPU tests.
 1M synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2
 neighbouring clusters, CPU against GPU fit times, first-call cost, threads, and the small-input
 seeding defaults, `dedup`'s exact and components modes, and the first-fit cost of GPU selection,
-each with its platform manifest. Every table was recorded with emeans-core 0.2.0 on 2026-12-05,
-except the GPU runs of the synthetic dedup tables, re-run on 2026-12-06 on the final 0.2.0 code, and
-the GPU selection section, re-run on 2026-12-07 on later code; the earlier runs (emeans-langchain's, on the code that moved here, two CPU-only backend runs of
-emeans-core 0.1.0, and the superseded 0.2.0 runs) stay in `benchmarks/results/`, and the file says which runs each table comes from.
+each with its platform manifest. Every table was recorded with emeans-core 0.2.6 on 2026-12-11.
+The backend, modes and selection workloads were run three times, and their tables show the last run, which was often the
+slowest: the figures quoted above are medians of the three. The earlier runs (emeans-langchain's, on the code that moved here,
+and those of emeans-core 0.1.0 and 0.2.0) stay in `benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports
 

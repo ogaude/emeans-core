@@ -22,7 +22,8 @@ SLOTS = 8
 """Candidates per row: the kernel's width (``_topk_kernel.SLOTS``)."""
 MAX_M = 4
 """Most neighbours looked up this way: rows are certified by the spare slots, and with fewer than four
-spare most rows of spread data were not (74% at m = 7 on Gaussian rows; 0.03% at m = 3)."""
+spare most rows of spread data were not (on Gaussian rows, 74% at m = 7; at m = 3,
+0.02% of 200,000 x 384 with 2,000 centroids and 0.20% of 500,000 x 768 with 50,000)."""
 MIN_CELLS = 1 << 27
 """Smallest ``n * k`` that uses the kernel: below it the plain products are as fast, and the kernel's first
 compilation in a process (about a second, cached on disk by Triton) would not pay."""

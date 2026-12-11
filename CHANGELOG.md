@@ -39,6 +39,9 @@ the minor version.
   are near-tied: pass the raw rows, or `unit_rows=True` for rows already of unit norm. With `blocking`,
   neighbour clusters are found against the centroids divided by their norms, as `find_probes` returns them;
   API.md gives the exact `nearest_centroids` steps that reproduce them.
+- The figures of README.md, API.md and BENCHMARKS.md were measured again with 0.2.6. Corrected, among others: a
+  GPU fit is slower than a CPU fit at `n * k = 1.1e4` too (d=384), not only at 1e3, and `dedup`'s exact components
+  take 2.46 s on the CPU at 50,000 x 384 (5.7 s with 0.2.0). The figures that could not be measured here say so.
 
 ## [0.2.5] - 2026-12-09
 
