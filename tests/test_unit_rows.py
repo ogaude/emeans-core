@@ -641,30 +641,34 @@ def test_match_external_fortran_input(monkeypatch: pytest.MonkeyPatch) -> None:
 # --- documented recipe ---
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
 @pytest.mark.parametrize("centroid_dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("m", [1, 2])
-def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int) -> None:
+def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int, order: Any) -> None:
     """API.md's ``nearest_centroids`` recipe gives ``find_probes``'s clusters exactly (CPU)."""
     from emeans_core import nearest_centroids
 
     rng = np.random.default_rng(40 + m)
     n, d, k = 3000, 48, 12
     x = np.asfortranarray(rng.standard_normal((n, d)))  # float64, Fortran-ordered
-    centroids = (rng.standard_normal((k, d)) * 3).astype(centroid_dtype)
+    centroids = (rng.standard_normal((k, d)) * 3).astype(centroid_dtype, order=order)
     centroids[5] = 0  # an all-zero centroid stays zero
+    x[7] = 0  # kept
     labels = rng.integers(0, k, n)
 
-    c32 = np.asarray(centroids, dtype=np.float32)
+    c32 = np.ascontiguousarray(centroids, dtype=np.float32)
     norms = np.linalg.norm(c32, axis=1, keepdims=True)
     uc = c32 / np.where(norms > 0, norms, 1)
-    u = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    used = _dedup.unit_centroids(_dedup._check_blocking((labels, centroids), x.shape)[1])
+    assert np.array_equal(uc.view(np.int32), used.view(np.int32))
+    u = l2_normalize(np.ascontiguousarray(x, dtype=np.float32), zero_rows="keep")
     near = nearest_centroids(u, uc, m + 1)
     expected = np.empty((n, m + 1), dtype=np.int64)
     for i in range(n):
         others = [c for c in near[i] if c != labels[i]][:m]
         expected[i] = [labels[i], *others, *[labels[i]] * (m - len(others))]
 
-    assert np.array_equal(find_probes(x, labels, centroids, m), expected)
+    assert np.array_equal(find_probes(x, labels, centroids, m, zero_rows="keep"), expected)
 
 
 def test_documented_recipe_needs_the_float32_cast() -> None:
@@ -687,3 +691,302 @@ def test_documented_recipe_needs_the_float32_cast() -> None:
     assert np.array_equal(documented.view(np.int32), used.view(np.int32))
     assert not np.array_equal(without_cast.view(np.int32), used.view(np.int32))
     assert not without_cast[5].any() and not used[5].any()  # an all-zero centroid stays zero either way
+
+
+# --- rows at the edge of the unit-norm tolerance ---
+
+
+def _edge_copies(n: int = 60, d: int = 64, off: float = -9e-7, copies: int = 2) -> np.ndarray:
+    """``n`` distinct rows of norm about ``1 + off`` (accepted by the check), then exact copies of them."""
+    rows = np.random.default_rng(7).standard_normal((n, d))
+    rows *= (1 + off) / np.linalg.norm(rows, axis=1, keepdims=True)
+    x = np.tile(rows.astype(np.float32), (copies, 1))
+    norms = np.linalg.norm(x.astype(np.float64), axis=1)
+    assert (np.abs(norms - 1 - off) < 9e-8).all()
+    assert (np.abs(norms - 1) <= UNIT_TOLERANCE).all()
+    return x
+
+
+def _assert_copies_score(scores: np.ndarray, off: float) -> None:
+    """Copies score their squared norm (at most 1), to FP32 rounding."""
+    assert np.abs(scores - min(1.0, (1 + off) ** 2)).max() < 4e-7
+
+
+_DEVICES = ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("off", [-9e-7, -5.2e-7, -3.4e-7, 3.4e-7, 9e-7])  # the first two miss 1 - 1e-6
+@pytest.mark.parametrize("copies", [2, 40])  # 40: more than a candidate list holds, searched by _KeptSearch
+def test_dedup_drops_exact_copies_at_the_tolerance_edge(
+    copies: int, off: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
+) -> None:
+    x = _edge_copies(off=off, copies=copies)
+    report = _dedup.dedup(x, threshold=1.0, exact=True, grouping=grouping, device=device, unit_rows=True)
+    assert report.kept == list(range(60))
+    assert "check_fallback_code" not in report.info
+    _assert_copies_score(np.array([drop.score for drop in report.drops]), off)
+
+
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_dedup_matches_exact_reference_copies_at_the_tolerance_edge(
+    grouping: Literal["leader", "components"],
+) -> None:
+    x = _edge_copies(copies=1)
+    reference = _dedup.ReferenceVectors(vectors=x.copy(), ids=[str(i) for i in range(len(x))])
+    report = _dedup.dedup(x, threshold=1.0, reference=reference, grouping=grouping, device="cpu", unit_rows=True)
+    assert report.kept == []
+    assert [drop.reference_id for drop in report.drops] == [str(i) for i in range(len(x))]
+
+
+def test_match_external_matches_exact_copies_at_the_tolerance_edge() -> None:
+    x = _edge_copies(copies=1)
+    got = match_external(x, [row[None, :] for row in x], [[str(i)] for i in range(len(x))], 1.0, unit_rows=True)
+    assert got.matched.all()
+    _assert_copies_score(got.scores, -9e-7)
+
+
+@pytest.mark.parametrize("scalar", [np.float16, np.float32, np.float64])
+def test_numpy_scalar_thresholds_keep_the_margin(scalar: Any) -> None:
+    x = np.random.default_rng(0).standard_normal((200, 768)).astype(np.float32)
+    assert _dedup.dedup(np.vstack([x, x]), threshold=scalar(1.0), exact=True, device="cpu").kept == list(range(200))
+    assert match_external(x, [row[None] for row in x], [["a"]] * len(x), scalar(1.0)).matched.all()
+
+
+@pytest.mark.parametrize("unit_rows", [False, True])
+@pytest.mark.parametrize("threshold", [1.1, 2.0, -1.5, float("nan"), float("inf")])
+def test_match_external_rejects_a_threshold_out_of_range(threshold: float, unit_rows: bool) -> None:
+    x = _unit(3, 8)
+    for rows, n in ((x, 3), (x[:0], 0)):
+        with pytest.raises(ValueError, match=r"threshold must be in \[-1, 1\]"):
+            match_external(rows, [x] * n, [["a", "b", "c"]] * n, threshold, unit_rows=unit_rows)
+
+
+def test_threshold_is_lowered_only_for_copies_that_would_miss_it() -> None:
+    low = _edge_copies(copies=1)
+    for threshold in (-1.0, 0.5, 0.92, 0.999998):
+        assert _dedup._copies_threshold(threshold, low) == threshold
+    assert 1 - 1.1e-6 < _dedup._copies_threshold(1.0, low) < 1 - 7e-7
+    assert _dedup._copies_threshold(1.0, _edge_copies(off=-3.4e-7, copies=1)) == 1.0
+    assert _dedup._copies_threshold(1.0, low[:0]) == 1.0
+
+
+# --- shapes ---
+
+
+def test_match_external_empty_batch() -> None:
+    for x in ([], np.zeros((0, 8), dtype=np.float32)):
+        for unit_rows in (False, True):
+            got = match_external(x, [], [], 0.9, unit_rows=unit_rows)  # type: ignore[arg-type]
+            assert (got.matched.shape, got.scores.shape, list(got.ids)) == ((0,), (0,), [])
+
+
+@pytest.mark.parametrize("shape", [(8,), (2, 3, 4), (3, 0)])
+def test_unit_rows_reject_the_shapes_l2_normalize_rejects(shape: tuple[int, ...]) -> None:
+    x = np.ones(shape, dtype=np.float32)
+    n = len(x)
+    message = r"vectors must be a 2-D matrix of non-empty rows"
+    with pytest.raises(ValueError, match=message):
+        checked_unit(x, zero_rows="keep")
+    for unit_rows in (False, True):
+        with pytest.raises(ValueError, match=message):
+            match_external(x, [[]] * n, [[]] * n, 0.9, unit_rows=unit_rows)
+
+
+def test_connected_pairs_rejects_rows_without_values() -> None:
+    with pytest.raises(ValueError, match="non-empty rows"):
+        connected_pairs(np.zeros((3, 0), dtype=np.float32), 0.9, unit_rows=True, zero_rows="keep")
+
+
+# --- find_probes on a GPU that cannot do the lookup ---
+
+
+def test_find_probes_reports_every_fallback(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    x = _raw_rows()
+    labels, centroids = _blocking(x)
+    want = find_probes(x, labels, centroids)
+    lookup = _backend.nearest_centroids
+
+    def broken(*args: Any, **kwargs: Any) -> np.ndarray:
+        if kwargs.get("backend") == "gpu":
+            msg = "broken driver"
+            raise RuntimeError(msg)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_backend, "nearest_centroids", broken)
+    for _ in range(2):  # the warning comes once per process, the info record every time
+        caplog.clear()
+        with caplog.at_level("INFO", logger="emeans_core"):
+            assert np.array_equal(find_probes(x, labels, centroids, device="gpu"), want)
+        told = [r for r in caplog.records if r.levelname == "INFO" and "find_probes" in r.getMessage()]
+        assert len(told) == 1
+        assert "broken driver" in told[0].getMessage()
+
+
+def test_find_probes_over_budget_stays_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As ``connected_pairs`` with a GPU ``device`` and the default ``cpu_fallback``."""
+    budgets: list[_backend.MemoryBudget] = []
+
+    def refusal(step: str, need: Any, budget: _backend.MemoryBudget, op: str) -> None:
+        budgets.append(budget)
+
+    x = _raw_rows()
+    labels, centroids = _blocking(x)
+    lookup = _backend.nearest_centroids
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", refusal)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    monkeypatch.setattr(_backend, "nearest_centroids", lambda u, c, m, **kwargs: lookup(u, c, m))
+    find_probes(x, labels, centroids, device="gpu")
+    assert budgets == [_dedup.check_budget("gpu", None, 1.0, False)]
+    assert not budgets[0].allow_cpu
+
+
+# --- the documented recipe, followed to the letter ---
+
+
+def test_recipe_keeps_only_neighbor_clusters_others() -> None:
+    """The own cluster is often outside the ``m + 1`` nearest: then one cluster too many comes back."""
+    rng = np.random.default_rng(0)
+    x, centroids = rng.standard_normal((1000, 16)), rng.standard_normal((12, 16))
+    labels, m = rng.integers(0, 12, 1000), 2
+    c32 = centroids.astype(np.float32)
+    norms = np.linalg.norm(c32, axis=1, keepdims=True)
+    unit = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    near = _backend.nearest_centroids(unit, c32 / np.where(norms > 0, norms, 1), m + 1)
+    others = [[c for c in row if c != own] for row, own in zip(near.tolist(), labels.tolist(), strict=True)]
+    assert any(len(row) > m for row in others)
+    want = [[own, *row[:m]] for row, own in zip(others, labels.tolist(), strict=True)]
+    assert find_probes(x, labels, centroids, m).tolist() == want
+
+
+def test_find_probes_empty_batch_with_list_labels() -> None:
+    centroids = _unit(5, 8)
+    assert find_probes(np.zeros((0, 8)), [], centroids).shape == (0, 3)
+    with pytest.raises(ValueError, match="centroids"):
+        find_probes(np.zeros((0, 8)), [], centroids[:, :4])
+
+
+# --- rows with one dominant value: normalising leaves their norms furthest from 1 ---
+
+
+def _dominant_rows(n: int = 200, d: int = 128) -> np.ndarray:
+    rng = np.random.default_rng(0)
+    x = rng.choice([-1.0, 1.0], (n, d)) * 2.3e-4 * rng.uniform(0.9, 1.1, (n, 1))
+    x[:, 0] = 1
+    x = x.astype(np.float32)
+    norms = np.linalg.norm(l2_normalize(x).astype(np.float64), axis=1)
+    assert np.abs(norms - 1).max() > 4e-7
+    return x
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+@pytest.mark.parametrize("threshold", [0.9, 0.999998, 1.0])
+def test_dedup_identity_with_dominant_values(
+    threshold: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
+) -> None:
+    rows = _dominant_rows()
+    x = np.vstack([np.random.default_rng(1).standard_normal((200, 128)).astype(np.float32), rows, rows])
+    want, got = (
+        _dedup.dedup(given, threshold=threshold, exact=True, grouping=grouping, device=device, unit_rows=unit_rows)
+        for given, unit_rows in ((x, False), (l2_normalize(x), True))
+    )
+    assert len(want.drops) >= 200
+    assert got.kept == want.kept
+    assert got.drops == want.drops
+
+
+def test_match_external_identity_with_dominant_values() -> None:
+    x = _dominant_rows()
+    unit = l2_normalize(x)
+    ids = [[str(i) for i in range(len(x))]] * len(x)
+    want = match_external(x, [x] * len(x), ids, 0.9)
+    got = match_external(unit, [unit] * len(x), ids, 0.9, unit_rows=True)
+    assert want.matched.all()
+    assert np.array_equal(got.scores, want.scores)
+    assert list(got.ids) == list(want.ids)
+
+
+def _copies_that_missed(d: int = 127) -> np.ndarray:
+    """Rows with one dominant value whose normalised copies have an inner product below 1 - 1e-6."""
+    x = np.repeat(np.linspace(2e-4, 3e-4, 400, dtype=np.float32)[:, None], d, axis=1)
+    x[:, 0] = 1
+    unit = l2_normalize(x)
+    x = x[np.einsum("ij,ij->i", unit, unit, dtype=np.float64) < 1 - 1.02e-6]
+    assert len(x) > 10
+    return x
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("grouping", ["leader", "components"])
+def test_default_finds_exact_copies_of_dominant_values(
+    grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
+) -> None:
+    for row in _copies_that_missed()[:10]:
+        x = np.stack([row, row])
+        assert _dedup.dedup(x, threshold=1.0, exact=True, grouping=grouping, device=device).kept == [0]
+        reference = _dedup.ReferenceVectors(vectors=x[:1], ids=["r"])
+        one = _dedup.dedup(x[:1], threshold=1.0, reference=reference, exact=True, grouping=grouping, device=device)
+        assert one.kept == []
+
+
+def test_match_external_default_finds_exact_copies_of_dominant_values() -> None:
+    x = _copies_that_missed()
+    for row in x:
+        assert match_external(row[None], [row[None]], [["a"]], 1.0).matched.all()
+    assert match_external(x, [row[None] for row in x], [["a"]] * len(x), 1.0).matched.all()
+
+
+def test_larger_norm_can_win_over_the_exact_copy() -> None:
+    """The documented limit: candidates within about 2e-6 rank by inner product, and the row still matches."""
+    rng = np.random.default_rng(11)
+    a, o = rng.standard_normal((2, 64))
+    a /= np.linalg.norm(a)
+    o -= (o @ a) * a
+    o /= np.linalg.norm(o)
+    angle = np.sqrt(2 * 5e-7)
+    row = (a * (1 - 9e-7)).astype(np.float32)[None]
+    near = ((a * np.cos(angle) + o * np.sin(angle)) * (1 + 9e-7)).astype(np.float32)[None]
+    for threshold in (0.9, 1.0):
+        got = match_external(row, [np.vstack([row, near])], [["exact", "near"]], threshold, unit_rows=True)
+        assert got.matched.all()
+        assert got.ids[0] == "near"
+        assert match_external(row, [row], [["exact"]], threshold, unit_rows=True).matched.all()
+
+
+@pytest.mark.parametrize("neighbor_clusters", [2, 3, 7])
+def test_recipe_clamps_to_the_number_of_other_clusters(neighbor_clusters: int) -> None:
+    rng = np.random.default_rng(1)
+    k = 3
+    x, centroids = rng.standard_normal((500, 16)), rng.standard_normal((k, 16)).astype(np.float32)
+    labels, m = rng.integers(0, k, 500), min(neighbor_clusters, k - 1)
+    unit = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    near = _backend.nearest_centroids(unit, centroids / np.linalg.norm(centroids, axis=1, keepdims=True), m + 1)
+    want = [[own, *[c for c in row if c != own][:m]] for row, own in zip(near.tolist(), labels.tolist(), strict=True)]
+    assert find_probes(x, labels, centroids, neighbor_clusters).tolist() == want
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monkeypatch: pytest.MonkeyPatch) -> None:
+    """API.md: the clusters ``dedup(blocking=)`` compares are ``find_probes``'s on the CPU, wherever the check runs."""
+    rng = np.random.default_rng(0)
+    half = rng.standard_normal((16, 32))
+    centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)  # near-tied
+    x, labels = rng.standard_normal((4000, 32)).astype(np.float32), rng.integers(0, 32, 4000)
+    used: list[np.ndarray] = []
+    probes = _dedup._probes
+
+    def spy(*args: Any, **kwargs: Any) -> np.ndarray:
+        used.append(probes(*args, **kwargs).copy())
+        return used[-1]
+
+    monkeypatch.setattr(_dedup, "_probes", spy)
+    report = _dedup.dedup(x, blocking=(labels, centroids), device=device)
+    assert report.info["check_device"] == device
+    assert len(used) == 1
+    assert np.array_equal(used[0], find_probes(x, labels, centroids))

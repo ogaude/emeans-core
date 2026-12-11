@@ -55,8 +55,9 @@ _CHUNK = 16384
 _NORMALIZE_VALUES = 1 << 18
 """Values per step of ``l2_normalize``: its working arrays then stay in the CPU cache, which makes it
 about twice as fast as steps of ``_CHUNK`` rows at 300,000 x 768. They are allocated once per call: a
-block-sized temporary (1 MB) is above glibc's mmap threshold, and new pages for every block made the
-scaled method 2.2 times slower in a fresh process (0.81 s against 0.37 s at 300,000 x 768)."""
+block-sized temporary (1 MB) is above glibc's initial mmap threshold, and where glibc does not raise it
+(held at 128 KiB), new pages for every block made the scaled method 2.9 times slower (0.94 s against
+0.32 s at 300,000 x 768); where it does, the speed is the same."""
 
 _SQUARES = (2.0**-200, 2.0**200)
 """Squared norms outside which ``method="direct"`` takes the scaled path for a row: one over its norm would
@@ -80,6 +81,12 @@ def product_error(d: int) -> float:
     return 1.01 * d * 2.0**-24 + 2e-6
 
 
+def _check_matrix(x: np.ndarray) -> None:
+    if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
+        msg = f"vectors must be a 2-D matrix of non-empty rows, got shape {x.shape}"
+        raise ValueError(msg)
+
+
 def l2_normalize(
     x: np.ndarray,
     *,
@@ -92,18 +99,19 @@ def l2_normalize(
     zero with ``zero_rows="keep"`` (their similarity to every row is then 0).
 
     ``method="scaled"`` (default) divides each row by its largest absolute value, then by its norm: the
-    results of emeans-langchain 0.1.1, bit for bit. ``method="direct"`` (FP32 arithmetic only) multiplies
-    each row by one over its norm, whose squares are summed in float64: faster (about 1.2 times at
-    500,000 x 768, 1.3 times at 10,000) and closer to the exact result, but different in the last bits.
+    results of emeans-langchain 0.1.1, bit for bit (for C-contiguous input). ``method="direct"`` (FP32
+    arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64: faster
+    (about 1.1 to 1.2 times at 500,000 x 768 and at 10,000) and closer to the exact result, but different
+    in the last bits.
     Rows with a norm below 2^-100 or above 2^100, or with NaN or infinite values, take the scaled path.
 
     ``dtype`` is the arithmetic's precision: ``np.float32`` (default) works on the FP32 input;
     ``np.float64`` reads the input as float64, computes in float64 and casts the result to FP32
-    (emeans-haystack's steps, bit for bit). ``ids`` (one per row) makes errors name document ids
+    (emeans-haystack's steps, bit for bit, for C-contiguous input). ``ids`` (one per row) makes errors name document ids
     instead of indexes.
 
-    Rows go a block at a time into one output array. For C-contiguous input a row's result does not
-    depend on the blocks; in other layouts, a row alone in its block can differ in the last bits."""
+    Rows go a block at a time into one output array, each block C-contiguous: a row's result does not
+    depend on the blocks, nor on the layout of ``x``."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
@@ -118,22 +126,19 @@ def l2_normalize(
         msg = f"method='direct' works in float32 arithmetic only, got dtype {work}"
         raise ValueError(msg)
     x = np.asarray(x, dtype=work)
-    if x.ndim == 0 or (len(x) and (x.ndim != 2 or x.shape[1] == 0)):
-        msg = f"vectors must be a 2-D matrix of non-empty rows, got shape {x.shape}"
-        raise ValueError(msg)
+    _check_matrix(x)
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
     zero: list[np.ndarray] = []
-    step = _CHUNK
-    if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change
-        step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1]))
+    step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1])) if x.size else _CHUNK
     buffers = None
-    if method == "scaled" and x.size and x.flags.c_contiguous:  # other layouts keep numpy's own temporaries
+    if method == "scaled" and x.size:
         # Working arrays reused by every block; float64 work needs its own result array before the cast.
         shape = (min(step, len(x)), x.shape[1])
         buffers = (np.empty(shape, dtype=work), None if work == np.float32 else np.empty(shape, dtype=work))
     for c0 in range(0, len(x), step):
-        rows = x[c0 : c0 + step]
+        # Other layouts would sum a row's squares in another order, less accurately in long rows.
+        rows = np.ascontiguousarray(x[c0 : c0 + step])
         if method == "direct":
             # Squares summed in float64: no FP32 value overflows or underflows there.
             sq = np.einsum("ij,ij->i", rows, rows, dtype=np.float64)
@@ -146,9 +151,7 @@ def l2_normalize(
             rest = np.flatnonzero(~plain)  # zero, tiny, huge or non-finite rows
             out[c0 + rest] = _scaled(rows[rest], c0 + rest, zero_rows, zero)
             continue
-        if buffers is None:  # their layout decides the order of the sums
-            out[c0 : c0 + len(rows)] = _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero)
-            continue
+        assert buffers is not None
         work_rows, result = buffers
         dst = out[c0 : c0 + len(rows)] if result is None else result[: len(rows)]
         _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero, dst=dst, work=work_rows[: len(rows)])
@@ -204,6 +207,16 @@ UNIT_TOLERANCE = 1e-6
 """Largest ``|norm - 1|`` a row given as unit-norm (``unit_rows=True``) may have, its norm computed in float64."""
 
 
+def lowest_square(x: np.ndarray) -> float:
+    """The lowest squared norm of the rows of ``x``, in float64 (1 without rows): the lowest inner product
+    of a row with its exact copy."""
+    low = 1.0
+    for c0 in range(0, len(x), _CHUNK):
+        rows = x[c0 : c0 + _CHUNK]
+        low = min(low, float(np.einsum("ij,ij->i", rows, rows, dtype=np.float64).min()))
+    return low
+
+
 def unit_problems(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Indexes of the rows of the FP32 matrix ``x`` whose float64 norm is off 1 by more than
     ``UNIT_TOLERANCE``, and of its all-zero rows (int64, in row order). The squares are summed in float64
@@ -226,14 +239,16 @@ def unit_problems(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def checked_unit(x: np.ndarray, *, ids: Sequence[Any] | None = None, zero_rows: str = "raise") -> np.ndarray:
     """Rows given as unit-norm (``unit_rows=True``), checked and returned with their bits unchanged.
 
-    ``x`` must already be FP32, C-contiguous and finite. A row whose norm, computed in float64, is off 1 by
-    more than ``UNIT_TOLERANCE`` raises ``ValueError`` naming it (its id when ``ids`` are given); this is
-    checked before all-zero rows, which follow ``zero_rows`` as in ``l2_normalize`` (``"raise"`` with the
-    same message, or ``"keep"``). ``x`` is never written to: it is returned itself when writeable, else as
-    a writeable copy with the same bits (so that ``torch.from_numpy`` on the GPU paths does not warn)."""
+    ``x`` must already be FP32, C-contiguous and finite; its shape is checked as in ``l2_normalize``. A row
+    whose norm, computed in float64, is off 1 by more than ``UNIT_TOLERANCE`` raises ``ValueError`` naming it
+    (its id when ``ids`` are given); this is checked before all-zero rows, which follow ``zero_rows`` as in
+    ``l2_normalize`` (``"raise"`` with the same message, or ``"keep"``). ``x`` is never written to: it is
+    returned itself when writeable, else as a writeable copy with the same bits (so that
+    ``torch.from_numpy`` on the GPU paths does not warn)."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
+    _check_matrix(x)
     off, zero = unit_problems(x)
     if off.size:
         msg = (

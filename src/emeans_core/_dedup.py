@@ -19,11 +19,13 @@ from emeans_core._blocks import CHECK_NAMES, components
 from emeans_core._dedup_core import KEPT, TIE_BREAKS, TOL, decode_ref, leader_dedup
 from emeans_core._vectors import (
     _CHUNK,
+    UNIT_TOLERANCE,
     ZERO_ROWS,
     as_matrix,
     checked_unit,
     clamp_k,
     l2_normalize,
+    lowest_square,
     product_error,
     unit_problems,
     where,
@@ -85,8 +87,9 @@ class DuplicateDrop:
 
     index: int
     score: float
-    """FP32 cosine similarity to the absorber; with ``grouping="components"``, the row's highest
-    similarity to any member of its group (groups are transitive)."""
+    """FP32 cosine similarity to the absorber (with ``unit_rows=True``, the inner product of the given rows);
+    with ``grouping="components"``, the row's highest similarity to any member of its group (groups are
+    transitive)."""
     kept_index: int | None = None
     """Index of the kept input document that absorbs it, or ``None`` for a reference or external match."""
     reference_id: str | None = None
@@ -117,7 +120,8 @@ class ExternalMatches:
     matched: np.ndarray
     """``(n,)`` booleans: whether row ``i`` duplicates external content."""
     scores: np.ndarray
-    """``(n,)`` FP32 cosine similarity to the matched entry (0 where unmatched)."""
+    """``(n,)`` FP32 cosine similarity to the matched entry (0 where unmatched); with ``unit_rows=True``, the
+    inner product of the given vectors."""
     ids: Sequence[str | None]
     """Id of the matched entry per row (``None`` where unmatched)."""
 
@@ -135,17 +139,22 @@ def match_external(
     Row ``i`` matches when its best similarity to ``candidates[i]`` (an ``(m_i, d)`` matrix, possibly
     empty: typically the vectors a vector store returned for that row) is at least ``threshold``,
     up to FP32 rounding (``threshold - 1e-6``, and similarities near it are computed again in float64, as
-    in ``dedup``). Ties go to the earlier candidate.
+    in ``dedup``). Ties go to the earlier candidate. Exact copies match at any ``threshold``, as in ``dedup``.
 
     Args:
         x: ``(n, d)`` finite rows (raw: they are normalised here); NaN or infinite values raise.
         candidates: One matrix of candidate vectors per row.
         candidate_ids: One id per candidate vector, per row.
-        threshold: Cosine similarity at or above which a row duplicates a candidate.
+        threshold: Cosine similarity at or above which a row duplicates a candidate, in [-1, 1].
         unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
             (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
-            their bits unchanged; similarities are then their inner products.
+            their bits unchanged; similarities are then their inner products, which can differ from cosines by
+            about 2e-6.
     """
+    threshold = float(threshold)  # a float16 scalar would absorb the margin
+    if not -1.0 <= threshold <= 1.0:
+        msg = f"threshold must be in [-1, 1], got {threshold}"
+        raise ValueError(msg)
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         raw = np.ascontiguousarray(x, dtype=np.float32)
     if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
@@ -159,7 +168,10 @@ def match_external(
     matched = np.zeros(n, dtype=bool)
     sims = np.zeros(n, dtype=np.float32)
     ids: list[str | None] = [None] * n
+    if n == 0:
+        return ExternalMatches(matched, sims, ids)
     unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
+    threshold = _copies_threshold(threshold, unit)
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
         with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
@@ -192,13 +204,24 @@ def match_external(
     return ExternalMatches(matched, sims, ids)
 
 
+def _copies_threshold(threshold: float, unit: np.ndarray) -> float:
+    """``threshold``, lowered (for the whole batch) if an exact copy of one of its rows would miss it. The inner
+    product of a row and its copy can be below ``threshold - TOL`` at 1: down to 1 - 2e-6 for rows given as
+    unit-norm, and 1 - 1.8e-6 (the lowest measured) for rows with one dominant value normalised here. Other thresholds
+    are kept."""
+    if threshold - TOL <= (1 - UNIT_TOLERANCE) ** 2 - 1e-7:  # no accepted row can miss it
+        return threshold
+    low = np.float32(lowest_square(unit))
+    return threshold if low >= np.float32(threshold - TOL) else float(np.nextafter(low, np.float32(0))) + TOL
+
+
 def _given_unit(x: np.ndarray, context: str) -> np.ndarray:
     """``checked_unit(x)``, its off-norm error prefixed with ``context``. The all-zero error is left as
     ``l2_normalize`` words it, so that it reads the same with or without ``unit_rows``."""
     try:
         return checked_unit(x)
     except ValueError as error:
-        if unit_problems(x)[0].size:
+        if x.ndim == 2 and unit_problems(x)[0].size:
             msg = f"{context}{error}"
             raise ValueError(msg) from error
         raise
@@ -287,7 +310,9 @@ def dedup(
 
     Args:
         x: ``(n, d)`` array-like of embeddings.
-        threshold: Cosine similarity at or above which two rows are duplicates.
+        threshold: Cosine similarity at or above which two rows are duplicates, with a margin of 1e-6 for
+            FP32 rounding. Above 0.999998 the margin grows, for the whole batch, if a row's exact copy would
+            miss it (up to about 2e-6 with ``unit_rows``), so exact copies match at any threshold.
         keep: Which row of a duplicate group survives: the first, or the longest (needs ``lengths``).
         lengths: Text length of each row, for ``keep="longest"``.
         num_clusters: Blocking clusters; ``None`` uses ``round(sqrt(n))``, and no clustering at all
@@ -349,9 +374,11 @@ def dedup(
         unit_rows: ``True``: the rows (and ``reference`` vectors) are already of unit norm. They are
             checked (norms computed in float64 must be within 1e-6 of 1, else ``ValueError`` naming the
             rows, before clustering) and used as given, their bits unchanged. Independent of
-            ``normalize``, which only chooses what clustering sees. Similarities are then inner products
-            of the given rows (they can differ from cosines by about 2e-6).
+            ``normalize``, which only chooses what clustering sees. Similarities are then inner
+            products of the given rows, which can differ from cosines by about 2e-6: between candidates that
+            close, the one of larger norm can win.
     """
+    threshold = float(threshold)  # a float16 scalar would absorb the margin
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
         raise ValueError(msg)
@@ -701,6 +728,8 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
         msg = "blocking must be a (labels, centroids) pair"
         raise ValueError(msg) from None
     labels = np.asarray(labels_in)
+    if shape[0] == 0 and labels.shape == (0,):  # an empty list is float64
+        labels = labels.astype(np.int64)
     centroids = np.ascontiguousarray(centroids_in, dtype=np.float32)
     n, d = shape
     if centroids.ndim != 2 or centroids.shape[1] != d or len(centroids) == 0:
@@ -805,8 +834,10 @@ def find_probes(
     The result equals the probes ``connected_pairs`` compares, bit for bit, on the same device
     (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
     applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
-    ``nearest_centroids``, a GPU lookup that fails or would need more memory than is free runs on the CPU
-    with a warning, as in ``connected_pairs``.
+    ``nearest_centroids``, a GPU lookup that fails runs on the CPU, as in ``connected_pairs``: with one warning
+    per process, and a log record at INFO level each time (near-tied clusters can then differ from a GPU
+    lookup's). One whose memory estimate exceeds the free GPU memory is still tried on the GPU, as
+    ``connected_pairs`` does with a GPU ``device``.
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
@@ -842,11 +873,14 @@ def find_probes(
         problem = _backend.gpu_problem(device)
         if problem is not None:
             raise RuntimeError(problem)
-    budget = check_budget(device, None, 1.0, False)
+    budget = check_budget(device, None, 1.0, False)  # the rule of connected_pairs(device=device)
+    info: dict[str, Any] = {}
     try:
         # Fresh int64 either way: a new array, or a view of the copy of the labels made by _check_blocking.
-        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, {}, precision, "find_probes")
+        return _find_probes(unit, given_labels, unit_c, neighbor_clusters, gpu, budget, info, precision, "find_probes")
     finally:
+        if "check_fallback_reason" in info:
+            _backend.logger.info("find_probes: %s; used the CPU", info["check_fallback_reason"])
         if gpu:  # a long-lived process must not keep the lookup's memory
             _backend.release_gpu_memory()
 
@@ -954,19 +988,28 @@ def _analyse(
     info["check_device"] = check
     info["grouping"] = s.grouping
     budget = _memory_budget(s)
+    threshold = _copies_threshold(s.threshold, unit)
 
     def run(
         xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray]:
         if s.grouping == "components":
             return components(
-                xs, rows, ps, s.threshold, ref_x=rx, ref_labels=rl, device=check, notes=info, budget=budget
+                xs,
+                rows,
+                ps,
+                threshold,
+                ref_x=rx,
+                ref_labels=rl,
+                device=check,
+                notes=info,
+                budget=budget,
             )
         return leader_dedup(
             xs,
             rows,
             ps,
-            s.threshold,
+            threshold,
             ref_x=rx,
             ref_labels=rl,
             block=s.block_size,

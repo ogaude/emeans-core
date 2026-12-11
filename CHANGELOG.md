@@ -7,13 +7,19 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-11
+
 ### Added
 
 - `unit_rows=False` keyword on `dedup` (rows and `reference` vectors), `connected_pairs` and
   `match_external` (rows and candidate vectors). `True` takes rows already of unit norm as given, after
   checking in float64 that each norm is within 1e-6 of 1 (`ValueError` naming the rows otherwise; all-zero
   rows follow the usual rules). Their bits are not changed, so their neighbour clusters are the caller's.
-  Similarities are then inner products of the given rows (they can differ from cosines by about 2e-6).
+  Similarities are then inner products of the given rows, which can differ from cosines by about 2e-6:
+  between candidates that close, the one of larger norm can be reported. In `dedup` and `match_external`,
+  rows from `l2_normalize` with its default arguments give the default's results bit for bit (in `dedup`, with
+  `normalize=True`). In `connected_pairs`, the similarities computed again in float64
+  near the threshold are cosines.
   Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them.
 - `find_probes(x, labels, centroids, neighbor_clusters=2, *, unit_rows=False, zero_rows="raise",
   device="cpu", precision="fp32")`: the clusters each row is compared in by
@@ -22,20 +28,37 @@ the minor version.
 ### Fixed
 
 - `match_external` converts its rows and candidate vectors to C-contiguous float32
-  (`np.ascontiguousarray`), as `dedup` and `connected_pairs` do, so a non-C-contiguous input (for example
-  Fortran-ordered, or a column slice) gives the same unit rows and results as its C-contiguous copy; before,
-  such input could differ in the last bits. Results for C-contiguous input are unchanged. Float64 values
+  (`np.ascontiguousarray`), as `dedup` and `connected_pairs` do, so a non-C-contiguous input gives the same
+  unit rows and results as its C-contiguous copy; before, Fortran-ordered arrays and their slices could differ in
+  the last bits. Results for C-contiguous input are unchanged. Float64 values
   beyond the float32 range are still rejected, now without numpy's cast-overflow `RuntimeWarning`.
+- `match_external([], [], [], threshold)` returns an empty result; it raised `IndexError`.
+- `dedup` and `match_external` find exact copies at any `threshold`. At one above 0.999998, rows with one
+  dominant value could miss theirs: normalising leaves their squared norm up to 1.8e-6 below 1 (the most measured), over the
+  margin of 1e-6. The margin now grows for the whole batch when a row's copy would miss it (up
+  to about 2e-6); the copy's score can then be below `threshold`. Other results are unchanged.
+- `l2_normalize`, and `prepare(x, normalize=True)` with it, gives non-C-contiguous input the same result as its C-contiguous copy. Fortran-ordered rows had
+  less accurate norms (off 1 by up to 1.4e-6 at 3,072 values per row, against 1.1e-7, on 4,000 Gaussian rows).
+  Results for C-contiguous input are unchanged.
+- `match_external` raises `ValueError` for a `threshold` outside [-1, 1] or NaN, as `dedup` does; before,
+  one up to about 1 + 1e-6 still matched exact copies, a higher one or NaN matched nothing, and one below -1 matched
+  every row with candidates. Clamp thresholds that rounding can take out of range.
+- `dedup` and `match_external` keep their margin of 1e-6 when `threshold` is a numpy float16 scalar; it was lost
+  in float16 rounding, so `np.float16(1.0)` missed exact copies.
 
 ### Documentation
 
 - `dedup`, `connected_pairs` and `match_external` normalise their rows themselves. `l2_normalize` in
   float32 arithmetic is not idempotent bit for bit: normalising unit rows again changes some values by up
-  to 2 ulp (3,951 of 19,200 with `"scaled"`, 2,816 with `"direct"`, for 600 Gaussian rows of 32 values;
-  float64 arithmetic gave the same bits). Rows normalised before can therefore get other clusters where two
+  to 4 ulp with `"scaled"` and 2 with `"direct"` (for 600 Gaussian rows of 32 values, 3,951 and 2,816 of 19,200;
+  float64 arithmetic gave the same bits from 128 values per row, and changed a few values by 1 ulp in shorter
+  rows). Rows normalised before can therefore get other clusters where two
   are near-tied: pass the raw rows, or `unit_rows=True` for rows already of unit norm. With `blocking`,
   neighbour clusters are found against the centroids divided by their norms, as `find_probes` returns them;
   API.md gives the exact `nearest_centroids` steps that reproduce them.
+- The figures of README.md, API.md and BENCHMARKS.md were measured again with 0.2.6. Corrected, among others: a
+  GPU fit is slower than a CPU fit at `n * k = 1.1e4` too (d=384), not only at 1e3, and `dedup`'s exact components
+  take 2.46 s on the CPU at 50,000 x 384 (5.7 s with 0.2.0). The figures that could not be measured here say so.
 
 ## [0.2.5] - 2026-12-09
 
@@ -461,7 +484,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/ogaude/emeans-core/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/ogaude/emeans-core/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/ogaude/emeans-core/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/ogaude/emeans-core/compare/v0.2.2...v0.2.3
