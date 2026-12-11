@@ -87,8 +87,9 @@ class DuplicateDrop:
 
     index: int
     score: float
-    """FP32 cosine similarity to the absorber; with ``grouping="components"``, the row's highest
-    similarity to any member of its group (groups are transitive)."""
+    """FP32 cosine similarity to the absorber (with ``unit_rows=True``, the inner product of the given rows);
+    with ``grouping="components"``, the row's highest similarity to any member of its group (groups are
+    transitive)."""
     kept_index: int | None = None
     """Index of the kept input document that absorbs it, or ``None`` for a reference or external match."""
     reference_id: str | None = None
@@ -119,7 +120,8 @@ class ExternalMatches:
     matched: np.ndarray
     """``(n,)`` booleans: whether row ``i`` duplicates external content."""
     scores: np.ndarray
-    """``(n,)`` FP32 cosine similarity to the matched entry (0 where unmatched)."""
+    """``(n,)`` FP32 cosine similarity to the matched entry (0 where unmatched); with ``unit_rows=True``, the
+    inner product of the given vectors."""
     ids: Sequence[str | None]
     """Id of the matched entry per row (``None`` where unmatched)."""
 
@@ -137,18 +139,21 @@ def match_external(
     Row ``i`` matches when its best similarity to ``candidates[i]`` (an ``(m_i, d)`` matrix, possibly
     empty: typically the vectors a vector store returned for that row) is at least ``threshold``,
     up to FP32 rounding (``threshold - 1e-6``, and similarities near it are computed again in float64, as
-    in ``dedup``). Ties go to the earlier candidate.
+    in ``dedup``). Ties go to the earlier candidate. Exact copies match at any ``threshold``, as in ``dedup``.
 
     Args:
         x: ``(n, d)`` finite rows (raw: they are normalised here); NaN or infinite values raise.
         candidates: One matrix of candidate vectors per row.
         candidate_ids: One id per candidate vector, per row.
-        threshold: Cosine similarity at or above which a row duplicates a candidate.
+        threshold: Cosine similarity at or above which a row duplicates a candidate, in [-1, 1].
         unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
             (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
             their bits unchanged; similarities are then their inner products, which can differ from cosines by
-            about 2e-6. Exact copies match at any ``threshold``, as in ``dedup``.
+            about 2e-6.
     """
+    if not -1.0 <= threshold <= 1.0:
+        msg = f"threshold must be in [-1, 1], got {threshold}"
+        raise ValueError(msg)
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         raw = np.ascontiguousarray(x, dtype=np.float32)
     if len(candidates) != len(raw) or len(candidate_ids) != len(raw):
@@ -165,8 +170,7 @@ def match_external(
     if n == 0:
         return ExternalMatches(matched, sims, ids)
     unit = l2_normalize(raw) if not unit_rows else _given_unit(raw, "match_external: ")
-    if unit_rows:
-        threshold = _copies_threshold(threshold, unit)
+    threshold = _copies_threshold(threshold, unit)
     cut, band = np.float32(threshold - TOL), product_error(unit.shape[1])
     for i, found in enumerate(candidates):
         with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
@@ -200,9 +204,10 @@ def match_external(
 
 
 def _copies_threshold(threshold: float, unit: np.ndarray) -> float:
-    """``threshold``, lowered if an exact copy of a row given as unit-norm would miss it: rows accepted by the
-    check can have an inner product with their copies of 1 - 2e-6, below ``threshold - TOL`` at 1. Other
-    thresholds are kept, so rows from ``l2_normalize`` are compared as they are without ``unit_rows``."""
+    """``threshold``, lowered (for the whole batch) if an exact copy of one of its rows would miss it. The inner
+    product of a row and its copy can be below ``threshold - TOL`` at 1: down to 1 - 2e-6 for rows given as
+    unit-norm, and 1 - 1.4e-6 (the lowest measured) for rows with one dominant value normalised here. Other thresholds
+    are kept."""
     if threshold - TOL <= (1 - UNIT_TOLERANCE) ** 2 - 1e-7:  # no accepted row can miss it
         return threshold
     low = np.float32(lowest_square(unit))
@@ -304,7 +309,9 @@ def dedup(
 
     Args:
         x: ``(n, d)`` array-like of embeddings.
-        threshold: Cosine similarity at or above which two rows are duplicates.
+        threshold: Cosine similarity at or above which two rows are duplicates, with a margin of 1e-6 for
+            FP32 rounding. Above 0.999998 the margin grows, for the whole batch, if a row's exact copy would
+            miss it (up to about 2e-6 with ``unit_rows``), so exact copies match at any threshold.
         keep: Which row of a duplicate group survives: the first, or the longest (needs ``lengths``).
         lengths: Text length of each row, for ``keep="longest"``.
         num_clusters: Blocking clusters; ``None`` uses ``round(sqrt(n))``, and no clustering at all
@@ -368,8 +375,7 @@ def dedup(
             rows, before clustering) and used as given, their bits unchanged. Independent of
             ``normalize``, which only chooses what clustering sees. Similarities are then inner
             products of the given rows, which can differ from cosines by about 2e-6: between candidates that
-            close, the one of larger norm can win. Exact copies match at any ``threshold``: at one within
-            about 1e-6 of 1, the tolerance of 1e-6 grows as needed, up to 2e-6.
+            close, the one of larger norm can win.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -980,7 +986,7 @@ def _analyse(
     info["check_device"] = check
     info["grouping"] = s.grouping
     budget = _memory_budget(s)
-    threshold = _copies_threshold(s.threshold, unit) if s.unit_rows else s.threshold
+    threshold = _copies_threshold(s.threshold, unit)
 
     def run(
         xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None

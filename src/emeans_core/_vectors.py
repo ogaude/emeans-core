@@ -99,18 +99,19 @@ def l2_normalize(
     zero with ``zero_rows="keep"`` (their similarity to every row is then 0).
 
     ``method="scaled"`` (default) divides each row by its largest absolute value, then by its norm: the
-    results of emeans-langchain 0.1.1, bit for bit. ``method="direct"`` (FP32 arithmetic only) multiplies
-    each row by one over its norm, whose squares are summed in float64: faster (about 1.1 to 1.2 times
-    at 500,000 x 768 and at 10,000) and closer to the exact result, but different in the last bits.
+    results of emeans-langchain 0.1.1, bit for bit (for C-contiguous input). ``method="direct"`` (FP32
+    arithmetic only) multiplies each row by one over its norm, whose squares are summed in float64: faster
+    (about 1.1 to 1.2 times at 500,000 x 768 and at 10,000) and closer to the exact result, but different
+    in the last bits.
     Rows with a norm below 2^-100 or above 2^100, or with NaN or infinite values, take the scaled path.
 
     ``dtype`` is the arithmetic's precision: ``np.float32`` (default) works on the FP32 input;
     ``np.float64`` reads the input as float64, computes in float64 and casts the result to FP32
-    (emeans-haystack's steps, bit for bit). ``ids`` (one per row) makes errors name document ids
+    (emeans-haystack's steps, bit for bit, for C-contiguous input). ``ids`` (one per row) makes errors name document ids
     instead of indexes.
 
-    Rows go a block at a time into one output array. For C-contiguous input a row's result does not
-    depend on the blocks; in other layouts, a row alone in its block can differ in the last bits."""
+    Rows go a block at a time into one output array, each block C-contiguous: a row's result does not
+    depend on the blocks, nor on the layout of ``x``."""
     if zero_rows not in ZERO_ROWS:
         msg = f"zero_rows must be one of {ZERO_ROWS}, got {zero_rows!r}"
         raise ValueError(msg)
@@ -129,16 +130,15 @@ def l2_normalize(
     _check_ids(ids, len(x))
     out = np.empty(x.shape, dtype=np.float32)
     zero: list[np.ndarray] = []
-    step = _CHUNK
-    if x.flags.c_contiguous and x.size:  # other layouts sum a row in an order that a one-row block would change
-        step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1]))
+    step = min(_CHUNK, max(1, _NORMALIZE_VALUES // x.shape[1])) if x.size else _CHUNK
     buffers = None
-    if method == "scaled" and x.size and x.flags.c_contiguous:  # other layouts keep numpy's own temporaries
+    if method == "scaled" and x.size:
         # Working arrays reused by every block; float64 work needs its own result array before the cast.
         shape = (min(step, len(x)), x.shape[1])
         buffers = (np.empty(shape, dtype=work), None if work == np.float32 else np.empty(shape, dtype=work))
     for c0 in range(0, len(x), step):
-        rows = x[c0 : c0 + step]
+        # Other layouts would sum a row's squares in another order, less accurately in long rows.
+        rows = np.ascontiguousarray(x[c0 : c0 + step])
         if method == "direct":
             # Squares summed in float64: no FP32 value overflows or underflows there.
             sq = np.einsum("ij,ij->i", rows, rows, dtype=np.float64)
@@ -151,9 +151,7 @@ def l2_normalize(
             rest = np.flatnonzero(~plain)  # zero, tiny, huge or non-finite rows
             out[c0 + rest] = _scaled(rows[rest], c0 + rest, zero_rows, zero)
             continue
-        if buffers is None:  # their layout decides the order of the sums
-            out[c0 : c0 + len(rows)] = _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero)
-            continue
+        assert buffers is not None
         work_rows, result = buffers
         dst = out[c0 : c0 + len(rows)] if result is None else result[: len(rows)]
         _scaled(rows, c0 + np.arange(len(rows)), zero_rows, zero, dst=dst, work=work_rows[: len(rows)])

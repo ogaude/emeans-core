@@ -17,9 +17,8 @@ the minor version.
   rows follow the usual rules). Their bits are not changed, so their neighbour clusters are the caller's.
   Similarities are then inner products of the given rows, which can differ from cosines by about 2e-6:
   between candidates that close, the one of larger norm can be reported. In `dedup` and `match_external`,
-  exact copies match at any `threshold` (above 0.999998, the tolerance of 1e-6 grows as needed, up to about
-  2e-6), and up to 0.999998 rows from `l2_normalize` with its default arguments give the default's results bit
-  for bit (in `dedup`, with `normalize=True`). In `connected_pairs`, the similarities computed again in float64
+  rows from `l2_normalize` with its default arguments give the default's results bit for bit (in `dedup`, with
+  `normalize=True`). In `connected_pairs`, the similarities computed again in float64
   near the threshold are cosines.
   Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them.
 - `find_probes(x, labels, centroids, neighbor_clusters=2, *, unit_rows=False, zero_rows="raise",
@@ -34,6 +33,15 @@ the minor version.
   the last bits. Results for C-contiguous input are unchanged. Float64 values
   beyond the float32 range are still rejected, now without numpy's cast-overflow `RuntimeWarning`.
 - `match_external([], [], [], threshold)` returns an empty result; it raised `IndexError`.
+- `dedup` and `match_external` find exact copies at any `threshold`. At one above 0.999998, rows with one
+  dominant value could miss theirs: normalising leaves their squared norm up to 1.4e-6 below 1 (the most measured), over the
+  margin of 1e-6. The margin now grows for the whole batch when a row's copy would miss it (with
+  `unit_rows=True`, up to about 2e-6). Other results are unchanged.
+- `l2_normalize` gives non-C-contiguous input the same result as its C-contiguous copy. Fortran-ordered rows had
+  less accurate norms (off 1 by up to 1.4e-6 at 3,072 values per row, against 1.1e-7, on 4,000 Gaussian rows).
+  Results for C-contiguous input are unchanged.
+- `match_external` raises `ValueError` for a `threshold` outside [-1, 1] or NaN, as `dedup` does; such a threshold
+  matched nothing above 1.
 
 ### Documentation
 

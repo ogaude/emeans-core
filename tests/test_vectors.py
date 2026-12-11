@@ -46,7 +46,8 @@ def test_small_blocks_are_bit_identical(shape: tuple[int, int], layout: str) -> 
         x = np.random.default_rng(0).standard_normal((n, 2 * d), dtype=np.float32)[:, ::2]
     else:
         x = np.asarray(np.random.default_rng(0).standard_normal(shape, dtype=np.float32), order=layout)
-    want = np.concatenate([_whole_matrix(x[c : c + _vectors._CHUNK]) for c in range(0, n, _vectors._CHUNK)])
+    rows = np.ascontiguousarray(x)  # every layout gives the C-contiguous copy's result
+    want = np.concatenate([_whole_matrix(rows[c : c + _vectors._CHUNK]) for c in range(0, n, _vectors._CHUNK)])
     assert np.array_equal(_vectors.l2_normalize(x), want)
 
 
@@ -151,3 +152,23 @@ def test_reused_buffers_give_numpys_own_results(dtype: type) -> None:
         [_vectors._scaled(x[c0 : c0 + step], np.arange(c0, c0 + step), "keep", []) for c0 in range(0, len(x), step)]
     ).astype(np.float32)
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
+
+@pytest.mark.parametrize(("method", "dtype"), [("scaled", np.float32), ("scaled", np.float64), ("direct", np.float32)])
+def test_result_does_not_depend_on_the_layout(method: str, dtype: type) -> None:
+    rng = np.random.default_rng(0)
+    for d in (1, 7, 64, 1536):
+        wide = rng.standard_normal((700, 2 * d)).astype(np.float32)
+        wide[3] = 0
+        wide[5] *= np.float32(1e-35)  # the direct method's scaled path
+        for x in (np.asfortranarray(wide[:, :d]), wide[:, ::2], wide[::-1, :d], np.asfortranarray(wide)[10:90, :d]):
+            before = x.copy()
+            want = _vectors.l2_normalize(np.ascontiguousarray(x), method=method, dtype=dtype, zero_rows="keep")
+            got = _vectors.l2_normalize(x, method=method, dtype=dtype, zero_rows="keep")
+            assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
+            assert np.array_equal(x, before)
+
+
+def test_fortran_ordered_long_rows_have_accurate_norms() -> None:
+    x = np.asfortranarray(np.random.default_rng(0).standard_normal((500, 3072)).astype(np.float32))
+    assert np.abs(np.linalg.norm(_vectors.l2_normalize(x).astype(np.float64), axis=1) - 1).max() < 4e-7
