@@ -25,6 +25,7 @@ from emeans_core._vectors import (
     clamp_k,
     exact_similarities,
     l2_normalize,
+    needs_norms,
     product_error,
     unit_problems,
     where,
@@ -145,8 +146,8 @@ def match_external(
         threshold: Cosine similarity at or above which a row duplicates a candidate.
         unit_rows: ``True``: the rows and the candidate vectors are already of unit norm. They are checked
             (norms computed in float64 must be within 1e-6 of 1, else ``ValueError``) and used as given,
-            their bits unchanged; similarities are then their inner products, and cosines near ``threshold``,
-            so identical vectors reach 1 there.
+            their bits unchanged. Vectors from ``l2_normalize`` give the default's results. Where a norm is off 1
+            by more than 4e-7, the similarities that can match are divided by the norms (scores are cosines).
     """
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         raw = np.ascontiguousarray(x, dtype=np.float32)
@@ -185,9 +186,11 @@ def match_external(
         context = f"match_external: row {i} candidate vectors: "
         cands = l2_normalize(vecs) if not unit_rows else _given_unit(vecs, context)
         s = cands @ unit[i]
-        near = np.flatnonzero(np.abs(s - cut) <= band)
+        # As cosines, every candidate that can match: cosines and inner products do not rank together.
+        cosine = unit_rows and (needs_norms(unit[i : i + 1]) or needs_norms(cands))
+        near = np.flatnonzero(s >= cut - band if cosine else np.abs(s - cut) <= band)
         if near.size:
-            s[near] = exact_similarities(cands[near], unit[i], cosine=unit_rows)
+            s[near] = exact_similarities(cands[near], unit[i], cosine=cosine)
         a = int(s.argmax())
         if s[a] >= cut:
             matched[i] = True
@@ -353,8 +356,9 @@ def dedup(
         unit_rows: ``True``: the rows (and ``reference`` vectors) are already of unit norm. They are
             checked (norms computed in float64 must be within 1e-6 of 1, else ``ValueError`` naming the
             rows, before clustering) and used as given, their bits unchanged. Independent of
-            ``normalize``, which only chooses what clustering sees. Similarities are then inner products
-            of the given rows (they can differ from cosines by about 2e-6).
+            ``normalize``, which only chooses what clustering sees. Rows from ``l2_normalize`` give
+            the default's results. If a norm is off 1 by more than 4e-7, the similarities that can match are
+            divided by the norms (scores are cosines).
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
@@ -705,6 +709,8 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
         msg = "blocking must be a (labels, centroids) pair"
         raise ValueError(msg) from None
     labels = np.asarray(labels_in)
+    if shape[0] == 0 and labels.shape == (0,):  # an empty list is float64
+        labels = labels.astype(np.int64)
     centroids = np.ascontiguousarray(centroids_in, dtype=np.float32)
     n, d = shape
     if centroids.ndim != 2 or centroids.shape[1] != d or len(centroids) == 0:
@@ -963,6 +969,7 @@ def _analyse(
     info["check_device"] = check
     info["grouping"] = s.grouping
     budget = _memory_budget(s)
+    cosine = s.unit_rows and (needs_norms(unit) or (ref_x is not None and needs_norms(ref_x)))
 
     def run(
         xs: np.ndarray, rows: np.ndarray, ps: np.ndarray, rx: np.ndarray | None, rl: np.ndarray | None
@@ -978,7 +985,7 @@ def _analyse(
                 device=check,
                 notes=info,
                 budget=budget,
-                cosine=s.unit_rows,
+                cosine=cosine,
             )
         return leader_dedup(
             xs,
@@ -992,7 +999,7 @@ def _analyse(
             notes=info,
             tie_break=s.tie_break,
             budget=budget,
-            cosine=s.unit_rows,
+            cosine=cosine,
         )
 
     try:

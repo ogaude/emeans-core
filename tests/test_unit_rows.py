@@ -641,30 +641,34 @@ def test_match_external_fortran_input(monkeypatch: pytest.MonkeyPatch) -> None:
 # --- documented recipe ---
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
 @pytest.mark.parametrize("centroid_dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("m", [1, 2])
-def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int) -> None:
+def test_documented_recipe_reproduces_find_probes(centroid_dtype: Any, m: int, order: Any) -> None:
     """API.md's ``nearest_centroids`` recipe gives ``find_probes``'s clusters exactly (CPU)."""
     from emeans_core import nearest_centroids
 
     rng = np.random.default_rng(40 + m)
     n, d, k = 3000, 48, 12
     x = np.asfortranarray(rng.standard_normal((n, d)))  # float64, Fortran-ordered
-    centroids = (rng.standard_normal((k, d)) * 3).astype(centroid_dtype)
+    centroids = (rng.standard_normal((k, d)) * 3).astype(centroid_dtype, order=order)
     centroids[5] = 0  # an all-zero centroid stays zero
+    x[7] = 0  # kept
     labels = rng.integers(0, k, n)
 
-    c32 = np.asarray(centroids, dtype=np.float32)
+    c32 = np.ascontiguousarray(centroids, dtype=np.float32)
     norms = np.linalg.norm(c32, axis=1, keepdims=True)
     uc = c32 / np.where(norms > 0, norms, 1)
-    u = l2_normalize(np.ascontiguousarray(x, dtype=np.float32))
+    used = _dedup.unit_centroids(_dedup._check_blocking((labels, centroids), x.shape)[1])
+    assert np.array_equal(uc.view(np.int32), used.view(np.int32))
+    u = l2_normalize(np.ascontiguousarray(x, dtype=np.float32), zero_rows="keep")
     near = nearest_centroids(u, uc, m + 1)
     expected = np.empty((n, m + 1), dtype=np.int64)
     for i in range(n):
         others = [c for c in near[i] if c != labels[i]][:m]
         expected[i] = [labels[i], *others, *[labels[i]] * (m - len(others))]
 
-    assert np.array_equal(find_probes(x, labels, centroids, m), expected)
+    assert np.array_equal(find_probes(x, labels, centroids, m, zero_rows="keep"), expected)
 
 
 def test_documented_recipe_needs_the_float32_cast() -> None:
@@ -703,12 +707,12 @@ def _edge_copies(n: int = 60, d: int = 64, off: float = -9e-7, copies: int = 2) 
     return x
 
 
-_DEVICES = ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(not _backend.gpu_usable(), reason="needs a GPU"))]
+_DEVICES = ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)]
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("grouping", ["leader", "components"])
-@pytest.mark.parametrize("off", [-9e-7, 9e-7])
+@pytest.mark.parametrize("off", [-9e-7, -3.9e-7, 3.9e-7, 9e-7])  # on both sides of FP32_NORM_ERROR
 @pytest.mark.parametrize("copies", [2, 40])  # 40: more than a candidate list holds, searched by _KeptSearch
 def test_dedup_drops_exact_copies_at_the_tolerance_edge(
     copies: int, off: float, grouping: Literal["leader", "components"], device: Literal["cpu", "gpu"]
@@ -828,3 +832,58 @@ def test_recipe_keeps_only_neighbor_clusters_others() -> None:
     assert any(len(row) > m for row in others)
     want = [[own, *row[:m]] for row, own in zip(others, labels.tolist(), strict=True)]
     assert find_probes(x, labels, centroids, m).tolist() == want
+
+
+def test_find_probes_empty_batch_with_list_labels() -> None:
+    centroids = _unit(5, 8)
+    assert find_probes(np.zeros((0, 8)), [], centroids).shape == (0, 3)
+    with pytest.raises(ValueError, match="centroids"):
+        find_probes(np.zeros((0, 8)), [], centroids[:, :4])
+
+
+# --- one scale for every score: cosines ---
+
+
+def _exact_and_near_copies(n: int = 30, d: int = 64, near: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rows of norm about ``1 - 9e-7``, and for each ``near`` near copies (cosine about ``1 - 5e-7``) of
+    norm about ``1 + 9e-7``: their inner products with the row are higher than its own copy's."""
+    rng = np.random.default_rng(11)
+    a = rng.standard_normal((n, d))
+    a /= np.linalg.norm(a, axis=1, keepdims=True)
+    o = rng.standard_normal((n, near, d))
+    o -= np.einsum("npd,nd->np", o, a)[:, :, None] * a[:, None, :]
+    o /= np.linalg.norm(o, axis=2, keepdims=True)
+    angle = np.sqrt(2 * 5e-7)
+    b = a[:, None, :] * np.cos(angle) + o * np.sin(angle)
+    rows = (a * (1 - 9e-7)).astype(np.float32)
+    others = (b * (1 + 9e-7)).astype(np.float32)
+    own = np.einsum("nd,nd->n", rows, rows, dtype=np.float64)
+    assert (np.einsum("npd,nd->np", others, rows, dtype=np.float64) > own[:, None]).all()
+    return rows, others, own
+
+
+@pytest.mark.parametrize("threshold", [0.9, 0.99999324, 1.0])
+def test_match_external_prefers_the_exact_copy(threshold: float) -> None:
+    rows, others, _ = _exact_and_near_copies()
+    candidates = [np.vstack([b, a[None]]) for a, b in zip(rows, others, strict=True)]
+    got = match_external(rows, candidates, [["near", "exact"]] * len(rows), threshold, unit_rows=True)
+    assert list(got.ids) == ["exact"] * len(rows)
+    assert (got.scores == 1.0).all()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("near", [1, 20])  # 20: more than a candidate list holds, searched by _KeptSearch
+@pytest.mark.parametrize("threshold", [0.9, 0.99999324, 1.0])
+def test_dedup_reports_the_exact_copy(threshold: float, near: int, device: Literal["cpu", "gpu"]) -> None:
+    rows, others, _ = _exact_and_near_copies(near=near)
+    vectors = np.vstack([*others, rows])
+    ids = ["near"] * (len(vectors) - len(rows)) + [f"exact{i}" for i in range(len(rows))]
+    reference = _dedup.ReferenceVectors(vectors=vectors, ids=ids)
+    for grouping in ("leader", "components"):
+        report = _dedup.dedup(
+            rows, threshold=threshold, reference=reference, exact=True, grouping=grouping, device=device, unit_rows=True
+        )
+        assert report.kept == []
+        assert min(drop.score for drop in report.drops) > 1 - 3e-7  # FP32 rounding; a near copy scores 1 - 5e-7
+        if grouping == "leader":  # components name the group's earliest reference row
+            assert [drop.reference_id for drop in report.drops] == [f"exact{i}" for i in range(len(rows))]

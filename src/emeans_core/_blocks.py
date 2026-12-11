@@ -19,7 +19,7 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 
 from emeans_core import _backend
-from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error
+from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error, row_norms
 
 KEPT = -1
 CHECK_NAMES = {"dedup": "the duplicate check", "connected_pairs": "the pair comparison"}
@@ -357,10 +357,13 @@ class _Groups:
 
     def __init__(self, x: np.ndarray, cut: np.float32, *, cosine: bool = False) -> None:
         self.x, self.cut, self.band, self.cosine = x, cut, product_error(x.shape[1]), cosine
+        self.norms = row_norms(x) if cosine else None  # every similarity is then divided by them
         self.forest = _Forest(len(x))
         self.row_max = np.full(len(x), -np.inf, dtype=np.float32)
 
     def add(self, i: np.ndarray, j: np.ndarray, s: np.ndarray) -> None:
+        if self.norms is not None:
+            s = s / (self.norms[i] * self.norms[j])
         near = s <= self.cut + self.band  # down to the scan's limit, which rounding can put just below the band
         if not near.any():
             self._join(i, j, s)

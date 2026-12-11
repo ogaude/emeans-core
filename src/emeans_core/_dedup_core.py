@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error
+from emeans_core._vectors import EXACT_VALUES, exact_similarities, product_error, row_norms
 
 if TYPE_CHECKING:
     from emeans_core._backend import MemoryBudget
@@ -70,13 +70,18 @@ class _Kept:
         self.codes[self.count : need] = codes
         self.count = need
 
-    def best(self, rows: np.ndarray, tile: int) -> tuple[np.ndarray, np.ndarray]:
-        """Best similarity and absorber code of each row against kept vectors, tile by tile."""
+    def best(self, rows: np.ndarray, tile: int, *, cosine: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        """Best similarity and absorber code of each row against kept vectors, tile by tile (divided by the
+        norms with ``cosine``)."""
+        own = row_norms(rows) if cosine else None
         best = np.full(len(rows), -np.inf, dtype=np.float32)
         code = np.full(len(rows), KEPT, dtype=np.int64)
         for t0 in range(0, self.count, tile):
             t1 = min(self.count, t0 + tile)
             sims = rows @ self.mat[t0:t1].T
+            if own is not None:
+                sims /= row_norms(self.mat[t0:t1])
+                sims /= own[:, None]
             arg = sims.argmax(axis=1)
             val = sims[np.arange(len(rows)), arg]
             better = val > best
@@ -133,8 +138,9 @@ def leader_dedup(
             one in the earliest probe column, then the earliest filed; ``"index"``, the earliest in
             keep order (reference rows first, by reference index). Which rows drop never changes.
         budget: GPU memory the check may need (``None``: not checked).
-        cosine: Divide the similarities computed again in float64 by the rows' norms: for rows given as
-            unit-norm, whose norms may be off 1 by up to ``UNIT_TOLERANCE``.
+        cosine: Divide the similarities of the pairs that can match by the rows' norms: for rows given as
+            unit-norm with norms off 1 by more than ``FP32_NORM_ERROR``. Candidates are then ranked and
+            scored as cosines, whatever their norms.
     """
     if tie_break not in TIE_BREAKS:
         msg = f"tie_break must be one of {TIE_BREAKS}, got {tie_break!r}"
@@ -301,7 +307,9 @@ def _by_row(
 
     index = _ClusterIndex(clusters, mem_rows, m_lo, m_hi, q_rows, q_col, q_lo, q_hi, pos)
     found: _Found | None = None
-    exact_lists = True  # False when the lists were ranked with reduced-precision GPU products
+    # False when the lists were cut to ``top`` by reduced-precision GPU products, or by products not yet
+    # divided by the norms.
+    exact_lists = not cosine
     if device == "gpu":
         from emeans_core import _backend
 
@@ -318,7 +326,7 @@ def _by_row(
             try:
                 gpu = _GpuSims(x)
                 found = _candidate_pass(x, kept, index, cut, gpu_block, tile, top, cosine, gpu)
-                exact_lists = not gpu.verify
+                exact_lists = exact_lists and not gpu.verify
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
                 host_memory = _backend.host_memory_message(error)
                 if host_memory is None:
@@ -468,13 +476,15 @@ class _KeptSearch:
         if j not in self.best_sim or store.count - self.snap > self.refresh:
             i = int(np.searchsorted(self.queue_pos, self.pos[j]))
             rows = self.queue[i : i + self.batch]
-            sims, codes = store.best(self.x[rows], self.tile)
+            sims, codes = store.best(self.x[rows], self.tile, cosine=self.cosine)
             self.best_sim = dict(zip(rows.tolist(), sims.tolist(), strict=True))
             self.best_code = dict(zip(rows.tolist(), codes.tolist(), strict=True))
             self.snap = store.count
         s, k_code = self.best_sim[j], self.best_code[j]
         if store.count > self.snap:
             sims = store.mat[self.snap : store.count] @ self.x[j]
+            if self.cosine:
+                sims /= row_norms(store.mat[self.snap : store.count]) * row_norms(self.x[j][None, :])
             k = int(np.argmax(sims))
             if float(sims[k]) > s:  # later rows win only when strictly better
                 s, k_code = float(sims[k]), int(store.codes[self.snap + k])
@@ -569,7 +579,7 @@ def _candidate_pass(
             else:
                 r, j, sv, total = _candidates(x[qi], pos[qi], mat, mem_key, limit, low, tile, top)
             if len(r):
-                every = gpu is not None and gpu.verify
+                every = cosine or (gpu is not None and gpu.verify)
                 r, j, sv = _verify(x, qi, r, j, sv, store, mem_input, cut, every=every, cosine=cosine)
             over = np.flatnonzero(total > top)
             if len(queries) > block and 4 * len(over) > len(qi):
@@ -601,8 +611,8 @@ def _verify(
     cosine: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute the similarities near ``cut`` again in float64 (``every`` one when torch may run
-    reduced-precision matrix products, such as TF32), as cosines with ``cosine``, and drop the pairs below
-    ``cut``."""
+    reduced-precision matrix products, such as TF32, or with ``cosine``, which divides them by the norms)
+    and drop the pairs below ``cut``."""
     near = np.arange(len(r)) if every else np.flatnonzero(np.abs(sv - cut) <= product_error(x.shape[1]))
     sv = sv.astype(np.float32)  # a copy
     chunk = max(1, EXACT_VALUES // x.shape[1])

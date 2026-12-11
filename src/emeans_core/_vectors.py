@@ -216,8 +216,28 @@ def exact_similarities(a: np.ndarray, b: np.ndarray, *, cosine: bool = False) ->
     return dot
 
 
+def row_norms(x: np.ndarray) -> np.ndarray:
+    """The rows' norms, computed in float64 a block of rows at a time and rounded to float32."""
+    out = np.empty(len(x), dtype=np.float32)
+    for c0 in range(0, len(x), _CHUNK):
+        rows = x[c0 : c0 + _CHUNK]
+        out[c0 : c0 + _CHUNK] = np.sqrt(np.einsum("ij,ij->i", rows, rows, dtype=np.float64))
+    return out
+
+
 UNIT_TOLERANCE = 1e-6
 """Largest ``|norm - 1|`` a row given as unit-norm (``unit_rows=True``) may have, its norm computed in float64."""
+
+
+FP32_NORM_ERROR = 4e-7
+"""Above the ``|norm - 1|`` that normalising in FP32 leaves (2.7e-7 at most, measured). Up to it, the inner
+product of two copies stays within ``dedup``'s tolerance of 1, and rows given as unit-norm are compared as
+rows normalised here are, with the same results bit for bit. Beyond it, similarities need the norms."""
+
+
+def needs_norms(x: np.ndarray) -> bool:
+    """Whether a row of ``x``, given as unit-norm, has a norm off 1 by more than ``FP32_NORM_ERROR``."""
+    return bool((np.abs(row_norms(x).astype(np.float64) - 1.0) > FP32_NORM_ERROR).any())
 
 
 def unit_problems(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

@@ -439,7 +439,8 @@ def connected_pairs(
         unit_rows: ``True``: the rows are already of unit norm. They are checked (norms computed in
             float64 must be within 1e-6 of 1, else ``ValueError``) and used as given, bits unchanged.
             Scores are then inner products of the given rows, which can differ from cosines by about 2e-6;
-            those computed again near ``threshold`` are cosines.
+            those computed again near ``threshold`` are cosines. So between pairs whose similarities are that
+            close, which one is ``highest`` or ``partner`` can depend on the norms; which pairs join does not.
     """
     if not -1.0 <= threshold <= 1.0:
         msg = f"threshold must be in [-1, 1], got {threshold}"
