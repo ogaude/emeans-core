@@ -52,8 +52,8 @@ result carries, so the benchmarks keep it (and silence the library's warning abo
 an AMD GPU).
 
 The `dedup-modes` workload times `dedup`'s exact and components modes at 20,000 and 50,000 rows;
-run it once with `--device cpu` in an environment without torch (importing torch first slows CPU
-work) and once with `--device cuda`.
+run it once with `--device cpu`, in a process that does not import torch (it may be installed; importing
+it before faiss slows CPU work), and once with `--device cuda`.
 
 The `selection` workload measures what GPU selection adds to a first GPU fit; it alternates fresh
 processes between this tree and an older one in the same environment:

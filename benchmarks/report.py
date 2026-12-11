@@ -66,7 +66,7 @@ Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
   exact rule 0.99 to 1.04 times), with less peak VRAM at 100,000 rows, except fp16 at
   1,000,000 x 1024: 9.1 s against 7.9 s, slower than in the earlier run. That cell was not repeated
   and the cause is unknown; training took about the same time.
-  CPU times are within 3%.
+  CPU times are within 4%.
 - Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU. The
   other dedup modes take 0.97 to 1.11 times as long on the CPU (0.97 to 1.06 for the medians of the three
   runs) and 0.77 to 1.07 times on the GPU.
