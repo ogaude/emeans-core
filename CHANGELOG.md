@@ -7,6 +7,8 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-12
+
 ### Changed
 
 - `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
@@ -499,7 +501,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.7...HEAD
+[0.2.7]: https://github.com/ogaude/emeans-core/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/ogaude/emeans-core/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/ogaude/emeans-core/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/ogaude/emeans-core/compare/v0.2.3...v0.2.4
