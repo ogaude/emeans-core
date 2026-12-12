@@ -237,6 +237,33 @@ def test_dedup_warns_once_per_call_of_a_fallback(
         assert len(levels) >= 3 and set(levels[1:]) == {"INFO"}
 
 
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("code", ["no_gpu", "no_gpu_backend"])
+def test_dedup_warns_of_a_failed_resplit_after_a_fit_without_gpu(
+    code: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first fit found no usable GPU, which says nothing of a GPU run that fails later in the call."""
+    x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    real = _backend.fit
+    fits: list[int] = []
+
+    def first_without_gpu(*args: Any, **kwargs: Any) -> _backend.FitOutput:
+        fits.append(1)
+        if len(fits) > 1:
+            return real(*args, **kwargs)
+        out = real(*args, **{**kwargs, "device": "cpu"})
+        out.info["fallback_code"], out.info["fallback_reason"] = code, "no usable GPU"
+        return out
+
+    monkeypatch.setattr(_backend, "fit", first_without_gpu)
+    with caplog.at_level(logging.INFO, logger="emeans_core"):
+        report = dedup(x, num_clusters=2, max_cluster_size=50, device="auto", gpu_threshold=0, cpu_fallback=True)
+    assert report.info["resplits"] >= 2
+    levels = [r.levelname for r in caplog.records if "falling back to the CPU backend" in r.getMessage()]
+    assert len(levels) >= 2 and levels[0] == "WARNING" and set(levels[1:]) == {"INFO"}
+
+
 def test_dedup_check_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_gpu_sims(self: object, x: np.ndarray) -> None:
         raise RuntimeError("HIP out of memory")

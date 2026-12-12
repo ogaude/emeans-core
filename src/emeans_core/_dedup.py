@@ -32,6 +32,8 @@ from emeans_core._vectors import (
 )
 
 _MAX_RESPLIT_ROUNDS = 4
+_GPU_RUN_FAILED = ("gpu_error", "gpu_memory")
+"""The ``fallback_code`` values ``fit`` warns of itself; the others (no usable GPU) come from the selection."""
 _SMALL_NORM = 1e-12
 """Centroid norm up to which ``unit_centroids`` scales first. The squares of values below about 1e-19 are
 subnormal in FP32; at this norm they are too small a part of the sum to matter."""
@@ -574,7 +576,7 @@ def _block(
     centroids_list = [centroids]
     total = len(centroids)
     frozen: set[int] = set()
-    warned = bool(info.get("fallback_code"))  # one warning per call: there can be a re-split per cluster
+    warned = info.get("fallback_code") in _GPU_RUN_FAILED  # one warning per call: there can be many re-splits
     splits = 0
     for round_ in range(_MAX_RESPLIT_ROUNDS):
         sizes = np.bincount(labels, minlength=total)
@@ -585,7 +587,7 @@ def _block(
             rows = np.flatnonzero(labels == c)
             sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
             sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warn_fallback=not warned)
-            warned = warned or bool(sub.info.get("fallback_code"))
+            warned = warned or sub.info.get("fallback_code") in _GPU_RUN_FAILED
             sub_sizes = np.bincount(sub.labels, minlength=sub_k)
             if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
                 frozen.add(int(c))
