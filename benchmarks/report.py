@@ -39,7 +39,8 @@ METHODOLOGY = """\
 - **Platform**: every JSONL line carries the sanitised manifest from `collect_env()` (OS, CPU,
   RAM, GPU, driver, ROCm/HIP, library versions, BLAS, git SHA, allowlisted environment
   variables). Hosts are identified by an alias only.
-- Duplicate decisions are always FP32 cosine similarities, whatever precision e-means trains in.
+- Duplicate decisions use FP32 cosine similarities, computed again in float64 near the threshold, whatever
+  precision e-means trains in.
 """
 
 
@@ -58,7 +59,8 @@ GPU runs alternated. **Their tables show the last of the three runs**, not the m
 slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
 in the dedup modes, up to 39% in its GPU fits (10,000 x 1024), and up to about twice it in the threads
 table (OpenMP, 100 rows). The cause was not found. README.md gives medians, with ranges for the dedup modes; all
-runs are in the files. The synthetic dedup workloads and the seeding table were run once.
+runs are in the files. The synthetic dedup workloads and the seeding table were run once, except the
+GPU fp32 cells with 1 neighbour, run twice (the second run is shown).
 
 Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
 
@@ -555,6 +557,8 @@ def render(records: list[dict[str, Any]]) -> str:
         "python benchmarks/run.py --alias <your-host-alias> --device cpu all",
         "# on a GPU machine (ROCm or CUDA torch installed):",
         "python benchmarks/run.py --alias <alias> --device cuda --precisions fp32,bf16,fp16 dedup-synth backend",
+        "# the recall table (slow on a CPU):",
+        "python benchmarks/run.py --alias <alias> --device cuda --neighbors 0,1,2 --exact-baseline dedup-synth",
         "python benchmarks/run.py --alias <alias> --device cpu dedup-modes  # then --device cuda on a GPU machine",
         "git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree",
         "python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection",

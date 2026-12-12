@@ -81,7 +81,8 @@ SMALL_NEPOCHS = 20.0
 """Epochs used by ``nepochs=None`` when ``n * k <= KMEANS_PP_MAX_WORK``."""
 
 DEFAULT_GPU_THRESHOLD = 1e6
-"""With ``device="auto"``, a GPU is used only when ``n * k`` reaches this value. Measured on an RX
+"""With ``device="auto"``, a GPU is used only when the work (``n * k``, or ``n * n`` when every pair is
+compared) reaches this value. Measured on an RX
 9060 XT against a 10-core CPU (BENCHMARKS.md, backend section), warm process, CPU and GPU fits of
 the GPU run: the GPU's speed-up over the CPU was 0.27 to 0.53x at ``n * k = 1e3`` (the GPU slower),
 0.84 to 2.08x at 1.1e4 (the GPU slower at d=384), 6.02 to 8.20x at 1e6 and 17.5 to 28.9x at 1.1e7 to

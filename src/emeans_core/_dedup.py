@@ -330,7 +330,8 @@ def dedup(
         device: Where e-means trains: ``"cpu"``, ``"auto"``, or a GPU: ``"gpu"`` (any GPU torch sees),
             ``"rocm"`` (an AMD GPU) or ``"cuda"`` (any GPU in 0.2; deprecated on an AMD GPU, where it
             warns once, and NVIDIA only from 0.3).
-        precision: Training precision on a GPU (CPU is always FP32). Duplicate decisions are always FP32.
+        precision: Training precision on a GPU (CPU is always FP32). Duplicate decisions use FP32
+            similarities, computed again in float64 near ``threshold``.
         nepochs: e-means passes over the data, can be fractional; ``None``: 20 when ``n * k <= 1e7``, else 5.
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
             (k-means++ when ``n * k <= 1e7``).
@@ -338,7 +339,8 @@ def dedup(
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
         gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
             ``n * k``, or ``n * n`` with ``exact=True``.
-        block_size: Rows compared per matrix product; bounds peak memory, not results.
+        block_size: Rows compared per matrix product; bounds peak memory, not which rows drop
+            (scores can differ in their last bits).
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that

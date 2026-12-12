@@ -35,7 +35,8 @@ class BlockSimilarities:
     """Cosine similarities of padded index blocks of ``x``, FP32 at and above ``threshold - margin``.
 
     Args:
-        x: ``(n, d)`` rows (unit norm for cosine similarities); copied to FP32.
+        x: ``(n, d)`` rows (unit norm for cosine similarities), converted to FP32. A C-contiguous
+            float32 array is used without a copy: do not modify it while the object is in use.
         threshold: The similarity callers test against; GPU cells at or above
             ``threshold - margin`` are made exact when products may run in reduced precision.
         device: ``"cpu"`` (numpy) or a GPU device, ``"gpu"``, ``"rocm"`` or ``"cuda"`` (torch;
