@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.6). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.7). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -255,6 +255,9 @@ Within 0.2, these releases can change results at default settings:
   (Fortran-ordered arrays, slices) the result of its C-contiguous copy, which can change its last bits.
   `dedup` and `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and
   `match_external` rejects a `threshold` outside [-1, 1].
+- **0.2.7**: `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters for centroids you
+  give (`blocking`, or `find_probes`'s `centroids`) whose norm is above about 1.8e19 or at most 1e-12. Other
+  centroids give the same results as before.
 
 **From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
 an AMD GPU warns once (use `"gpu"`), NaN or infinite rows raise `ValueError` in `fit`, `nearest_centroids`
