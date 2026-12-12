@@ -264,6 +264,31 @@ def test_dedup_warns_of_a_failed_resplit_after_a_fit_without_gpu(
     assert len(levels) >= 2 and levels[0] == "WARNING" and set(levels[1:]) == {"INFO"}
 
 
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("memory_first", [True, False])
+def test_dedup_warns_once_per_call_of_each_kind_of_failure(
+    memory_first: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A refusal for memory does not hide a later crash of the GPU, nor the other way round."""
+    x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
+    runs: list[int] = []
+
+    def fails(*args: object, **kwargs: object) -> None:
+        runs.append(1)
+        if (len(runs) == 1) == memory_first:
+            raise _backend._GpuMemoryRefused("GPU memory estimate exceeds ...; used the CPU", 9)
+        _broken_gpu()
+
+    monkeypatch.setattr(_backend, "_fit_gpu", fails)
+    with caplog.at_level(logging.INFO, logger="emeans_core"):
+        dedup(x, num_clusters=2, max_cluster_size=50, device="auto", gpu_threshold=0, cpu_fallback=True)
+    kinds = {"memory": "GPU memory estimate exceeds", "crash": "GPU e-means failed"}
+    levels = {k: [r.levelname for r in caplog.records if text in r.getMessage()] for k, text in kinds.items()}
+    first, later = ("memory", "crash") if memory_first else ("crash", "memory")
+    assert levels[first] == ["WARNING"]
+    assert len(levels[later]) >= 2 and levels[later][0] == "WARNING" and set(levels[later][1:]) == {"INFO"}
+
+
 def test_dedup_check_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_gpu_sims(self: object, x: np.ndarray) -> None:
         raise RuntimeError("HIP out of memory")

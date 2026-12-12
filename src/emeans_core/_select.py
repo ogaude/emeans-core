@@ -70,10 +70,11 @@ class Backend:
         return "cpu" if self.assignment_backend is None else "gpu"
 
     def supported_precisions(self, *, spherical: bool = True, probe: bool = False) -> tuple[str, ...]:
-        """The training precisions this backend can run, in the order fp32, bf16, fp16, bf16-centered.
+        """The training precisions to choose from with this backend, in the order fp32, bf16, fp16, bf16-centered.
 
         CPU: ``("fp32",)``. A GPU rung with ``assignment_backend="native"`` (``native``,
-        ``native-stock``): ``("fp32",)``, the FP32 fallback by contract. With emeans-rocm as the
+        ``native-stock``): ``("fp32",)`` by choice, as the FP32 fallback; ``fit`` does not enforce it and
+        trains there in another precision if asked. With emeans-rocm as the
         engine, its ``supported()`` answers from device facts and installed software, without running
         a kernel. With stock faiss, which has no such function, the answer is a static table (fp32
         and fp16, bf16 when torch reports BF16 support, ``"bf16-centered"`` with BF16

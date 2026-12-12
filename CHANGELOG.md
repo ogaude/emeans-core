@@ -12,24 +12,27 @@ the minor version.
 ### Changed
 
 - `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
-  It did so for the first one in a process only; later ones showed in `info` alone, after a CPU run that can
-  take much longer than the GPU's. `dedup` warns once per call for its clustering, however many clusters it
-  splits again. A duplicate check or neighbour-cluster lookup that moves to the CPU, and the message when no
-  GPU is usable, still warn once per process.
+  It did so for the first of each kind in a process only; later ones showed in `info` alone, after a CPU run
+  that can take much longer than the GPU's. In its clustering, `dedup` warns once per call for each of the two
+  kinds, however many clusters it splits again. A duplicate check or neighbour-cluster lookup that moves to the
+  CPU still warns once per process for each function and kind of failure, and the message when no GPU is usable
+  still comes once per process.
 - README.md, API.md, BENCHMARKS.md and docstrings were checked against the code, and wrong or unclear statements
   corrected; no behaviour changes. Among them: the order of exactly equal scores in `nearest_centroids` is not
-  fixed, `BlockSimilarities` uses a C-contiguous float32 `x` without copying it, and the leader rule compares
-  most pairs on ordinary data.
+  fixed, `BlockSimilarities` uses a C-contiguous float32 `x` without copying it, the leader rule compares most
+  pairs on ordinary data, and a duplicate check redone on the CPU drops the same rows but can give scores that
+  differ in their last bits.
 
 ### Fixed
 
 - `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters when the centroids given
   (`blocking`, or `find_probes`'s `centroids`) have extreme norms. Dividing them by a float32 norm overflowed
   above 1.8e19 and lost precision from about 1e-21 down, without an error: multiplying 20 centroids by 1e19
-  changed the clusters of 1,993 of 2,000 rows, by 1e-23 of 1,781. Centroids whose norm overflows or is at
+  changed the clusters of 1,993 of 2,000 rows, and by 1e-23, those of 1,781. Centroids whose norm overflows or is at
   most 1e-12 are now scaled first; the others keep their bits, and their results. `dedup(normalize=False)`
   scales the centroids of its own clustering the same way, so its drops can change when the raw rows have
-  norms of about 1e-21 or less.
+  norms of about 1e-21 or less. From there up to 1e-12, only last bits change, which matters only where two
+  clusters are nearly tied.
 
 ## [0.2.6] - 2026-12-11
 

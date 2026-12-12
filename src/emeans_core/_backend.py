@@ -20,7 +20,7 @@ import threading
 import time
 import types
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
 
@@ -82,9 +82,9 @@ SMALL_NEPOCHS = 20.0
 
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when the work (``n * k``, or ``n * n`` when every pair is
-compared) reaches this value. Measured on an RX
-9060 XT against a 10-core CPU (BENCHMARKS.md, backend section), warm process, CPU and GPU fits of
-the GPU run: the GPU's speed-up over the CPU was 0.27 to 0.53x at ``n * k = 1e3`` (the GPU slower),
+compared) reaches this value. Measured on an RX 9060 XT against a 10-core CPU (BENCHMARKS.md, backend
+section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.27 to
+0.53x at ``n * k = 1e3`` (the GPU slower),
 0.84 to 2.08x at 1.1e4 (the GPU slower at d=384), 6.02 to 8.20x at 1e6 and 17.5 to 28.9x at 1.1e7 to
 3.2e7 (the largest measured), over three runs on 2026-12-11, of which the table shows the last. The first
 GPU fit in a process takes 1.8 to 2.0 s (torch import, HIP start-up, GPU selection);
@@ -615,7 +615,7 @@ def fit(
     labels: str = "fp32",
     _init_centroids: np.ndarray | None = None,
     _checked: bool = False,
-    _warn_fallback: bool = True,
+    _warned_fallbacks: Collection[str | None] = (),
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
 
@@ -654,9 +654,9 @@ def fit(
     strict or not: stock faiss, and, before emeans-rocm 0.2.12, ``precision="bf16-centered"`` and
     ``max_points_per_centroid`` subsets. ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``. ``_checked`` (private):
-    the caller (``dedup``) already rejected NaN and infinite values. ``_warn_fallback`` (private):
-    ``False`` logs a GPU run redone on the CPU at INFO level, for a caller that warned already. ``x`` with
-    NaN or infinite values raises ``ValueError``.
+    the caller (``dedup``) already rejected NaN and infinite values. ``_warned_fallbacks`` (private):
+    the ``fallback_code`` values the caller has had a warning of; a GPU run redone on the CPU for one of them
+    is logged at INFO level. ``x`` with NaN or infinite values raises ``ValueError``.
     """
     check_precision(precision)
     check_device(device)
@@ -746,7 +746,10 @@ def fit(
         "train_labels": labels == "train",
     }
     if chosen == "gpu":
-        fallback_level = logging.WARNING if _warn_fallback else logging.INFO
+
+        def level(code: str) -> int:
+            return logging.INFO if code in _warned_fallbacks else logging.WARNING
+
         try:
             out = _fit_gpu(
                 x,
@@ -765,13 +768,13 @@ def fit(
             raise failed.error from None
         except _GpuMemoryRefused as refused:
             # Logged every time, before the CPU run: it can take minutes where the GPU takes seconds.
-            logger.log(fallback_level, "%s", refused.reason)
+            logger.log(level("gpu_memory"), "%s", refused.reason)
             fallback = ("gpu_memory", refused.reason)
             memory_estimate = refused.estimate
         except Exception as error:
             if not allow_cpu:
                 raise
-            logger.log(fallback_level, "GPU e-means failed (%s); falling back to the CPU backend", error)
+            logger.log(level("gpu_error"), "GPU e-means failed (%s); falling back to the CPU backend", error)
             fallback = (
                 "gpu_error",
                 f"GPU e-means failed on rung {backend.name!r} ({type(error).__name__}: {error}); used the CPU",

@@ -8,7 +8,7 @@ now saying "dedup", and a check that ``lengths`` has one entry per row.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -32,8 +32,6 @@ from emeans_core._vectors import (
 )
 
 _MAX_RESPLIT_ROUNDS = 4
-_GPU_RUN_FAILED = ("gpu_error", "gpu_memory")
-"""The ``fallback_code`` values ``fit`` warns of itself; the others (no usable GPU) come from the selection."""
 _SMALL_NORM = 1e-12
 """Centroid norm up to which ``unit_centroids`` scales first. The squares of values below about 1e-19 are
 subnormal in FP32; at this norm they are too small a part of the sum to matter."""
@@ -339,14 +337,15 @@ def dedup(
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
         gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
             ``n * k``, or ``n * n`` with ``exact=True``.
-        block_size: Rows compared per matrix product; bounds peak memory, not which rows drop
-            (scores can differ in their last bits).
+        block_size: Rows compared per matrix product; bounds peak memory, not which rows drop.
+            Scores can differ in their last bits, and with them which of two equally similar kept rows is
+            reported.
         cpu_fallback: Whether clustering may run on the CPU when the GPU is missing or fails
             (``None``: only with ``device="auto"``); see ``fit``. With ``exact=True`` or
             ``blocking=``, whether a GPU ``device`` may run the check on the CPU when no GPU of that
             kind is usable. Also whether a check over the memory budget goes to the CPU. A GPU duplicate
-            check that fails once started is redone on the CPU (same FP32 answer, as in 0.1), unless
-            the host ran out of memory (``MemoryError``),
+            check that fails once started is redone on the CPU (the same rows drop; scores can differ in
+            their last bits), unless the host ran out of memory (``MemoryError``), and
             reported in ``info["check_fallback_code"]`` and ``info["check_fallback_reason"]``. Fallbacks are
             reported in ``info``.
         unused_threshold: e-means' revival threshold (``None``: 0.1, or 0 when ``d <= 2``).
@@ -517,7 +516,7 @@ def dedup(
 # ---------------------------------------------------------------------------- blocking
 
 
-def _fit(s: _Settings, data: np.ndarray, k: int, seed: int, warn_fallback: bool = True) -> _backend.FitOutput:
+def _fit(s: _Settings, data: np.ndarray, k: int, seed: int, warned: Collection[str | None] = ()) -> _backend.FitOutput:
     return _backend.fit(
         data,
         k,
@@ -535,7 +534,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int, warn_fallback: bool 
         gpu_memory_fraction=s.gpu_memory_fraction,
         gpu_memory_strict=s.gpu_memory_strict,
         _checked=True,  # dedup rejected NaN and infinite rows already
-        _warn_fallback=warn_fallback,
+        _warned_fallbacks=warned,
     )
 
 
@@ -578,7 +577,7 @@ def _block(
     centroids_list = [centroids]
     total = len(centroids)
     frozen: set[int] = set()
-    warned = info.get("fallback_code") in _GPU_RUN_FAILED  # one warning per call: there can be many re-splits
+    warned = {info.get("fallback_code")}  # one warning per kind of failure and call: there can be many re-splits
     splits = 0
     for round_ in range(_MAX_RESPLIT_ROUNDS):
         sizes = np.bincount(labels, minlength=total)
@@ -588,8 +587,8 @@ def _block(
         for c in big:
             rows = np.flatnonzero(labels == c)
             sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
-            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warn_fallback=not warned)
-            warned = warned or sub.info.get("fallback_code") in _GPU_RUN_FAILED
+            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warned)
+            warned.add(sub.info.get("fallback_code"))
             sub_sizes = np.bincount(sub.labels, minlength=sub_k)
             if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
                 frozen.add(int(c))
