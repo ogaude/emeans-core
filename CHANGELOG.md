@@ -7,6 +7,14 @@ the minor version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters when the centroids given
+  (`blocking`, or `find_probes`'s `centroids`) have extreme norms. Dividing them by a float32 norm overflowed
+  above 1.8e19 and lost precision from about 1e-21 down, without an error: multiplying 20 centroids by 1e19
+  changed the clusters of 1,993 of 2,000 rows, by 1e-23 of 1,781. Centroids whose norm overflows or is at
+  most 1e-12 are now scaled first; the others keep their bits, and their results.
+
 ## [0.2.6] - 2026-12-11
 
 ### Added

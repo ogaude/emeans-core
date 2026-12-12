@@ -32,6 +32,9 @@ from emeans_core._vectors import (
 )
 
 _MAX_RESPLIT_ROUNDS = 4
+_SMALL_NORM = 1e-12
+"""Centroid norm up to which ``unit_centroids`` scales first. The squares of values below about 1e-19 are
+subnormal in FP32; at this norm they are too small a part of the sum to matter."""
 
 
 @dataclass
@@ -754,9 +757,16 @@ def _probes(
 
 
 def unit_centroids(space: np.ndarray) -> np.ndarray:
-    """The centroids divided by their norms (all-zero ones stay zero)."""
-    norms = np.linalg.norm(space, axis=1, keepdims=True)
-    return np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    """The FP32 centroids divided by their norms (all-zero ones stay zero). Those whose squares overflow or
+    lose their precision in FP32 go through ``l2_normalize``; the others keep the bits of the plain division,
+    which the ``nearest_centroids`` recipe of API.md reproduces."""
+    with np.errstate(over="ignore"):  # an infinite norm is handled below
+        norms = np.linalg.norm(space, axis=1, keepdims=True)
+    unit = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    extreme = np.flatnonzero((norms[:, 0] <= _SMALL_NORM) | np.isinf(norms[:, 0]))
+    if extreme.size:
+        unit[extreme] = l2_normalize(space[extreme], zero_rows="keep")
+    return unit
 
 
 def _find_probes(
