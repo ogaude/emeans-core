@@ -13,8 +13,13 @@ the minor version.
 
 - `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
   It did so for the first one in a process only; later ones showed in `info` alone, after a CPU run that can
-  take much longer than the GPU's. `dedup` warns once per call, however many clusters it splits again. The
-  message when no GPU is usable still comes once per process.
+  take much longer than the GPU's. `dedup` warns once per call for its clustering, however many clusters it
+  splits again. A duplicate check or neighbour-cluster lookup that moves to the CPU, and the message when no
+  GPU is usable, still warn once per process.
+- README.md, API.md, BENCHMARKS.md and docstrings were checked against the code, and wrong or unclear statements
+  corrected; no behaviour changes. Among them: the order of exactly equal scores in `nearest_centroids` is not
+  fixed, `BlockSimilarities` uses a C-contiguous float32 `x` without copying it, and the leader rule compares
+  most pairs on ordinary data.
 
 ### Fixed
 
@@ -22,7 +27,9 @@ the minor version.
   (`blocking`, or `find_probes`'s `centroids`) have extreme norms. Dividing them by a float32 norm overflowed
   above 1.8e19 and lost precision from about 1e-21 down, without an error: multiplying 20 centroids by 1e19
   changed the clusters of 1,993 of 2,000 rows, by 1e-23 of 1,781. Centroids whose norm overflows or is at
-  most 1e-12 are now scaled first; the others keep their bits, and their results.
+  most 1e-12 are now scaled first; the others keep their bits, and their results. `dedup(normalize=False)`
+  scales the centroids of its own clustering the same way, so its drops can change when the raw rows have
+  norms of about 1e-21 or less.
 
 ## [0.2.6] - 2026-12-11
 
@@ -129,7 +136,7 @@ the minor version.
   docs give for graph replay. It failed with replay on (a 404 MB peak against a 381 MB estimate),
   with emeans-rocm 0.2.12 to 0.2.16; the library is unchanged.
 
-## [0.2.4] - 2026-12-08
+## [0.2.4] - 2026-12-09
 
 ### Added
 
