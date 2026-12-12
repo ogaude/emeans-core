@@ -87,7 +87,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `seed` | `1234` | e-means seed |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
-| `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not which rows drop; scores can differ in their last bits (leader grouping only) |
+| `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
 | `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
@@ -113,11 +113,13 @@ faster at that size than starting a GPU. A GPU device is still checked for it: w
 GPU of that kind it raises unless `cpu_fallback=True`, and with `cpu_fallback=True` nothing is
 reported, since the check was going to run on the CPU anyway (in 0.1 the device was ignored). A single cluster
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
-started, or whose neighbour-cluster lookup fails, is done on the CPU (same FP32 answer; from 0.2.4, the host running
+started, or whose neighbour-cluster lookup fails, is done on the CPU (after a failed check the same rows drop, but scores can
+differ in their last bits, and with them which of two equally similar kept rows is reported; after a failed lookup, nearly
+tied neighbour clusters can differ too; from 0.2.4, the host running
 out of memory during the check raises `MemoryError` instead, once the GPU memory is released), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
 reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
-measured on ROCm). A
+measured on ROCm, 112 MiB when the clustering ran there too). A
 given `backend` takes precedence over `device`: with `exact=True` or `blocking=`, its kind
 decides where the check runs; clustering runs check where clustering ran; small inputs and a single
 small cluster stay on the CPU whatever the backend, and the small-input check of a GPU `device` is
@@ -133,7 +135,7 @@ that is not `ReferenceVectors`, or an `external` that is not `ExternalMatches`; 
 rows, or rows off unit norm with `unit_rows=True`, in `x` or the references (naming rows or `ids`); `ids`, `lengths`, `types` or `external` of
 the wrong length; reference vectors and `ids` of different lengths; reference `types` and `ids` of
 different lengths (checked when `types` is given); `types` without reference types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
-a GPU device when no GPU of that kind is usable, or no GPU rung passes its probe, and
+a GPU device when no GPU of that kind is usable, or, when clustering runs, no GPU rung passes its probe, and
 `cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
@@ -342,7 +344,7 @@ whatever `precision` training used (see `labels`).
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend`. When given, `gpu_threshold` is ignored and `device` only sets the default of `cpu_fallback` |
-| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or, unless `labels="train"`, labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, a limit not re-checked for 0.2.6 or later) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
+| `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or, unless `labels="train"`, labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, a limit that was not re-checked for this release) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 | `labels` | `"fp32"` | New in 0.2.2. `"fp32"`: an FP32 assignment of every row to the final centroids. `"train"`: no such pass; the labels of the last training pass, with `scores` `None`. They were taken while the centroids still moved, in the training precision, so some rows are not with their nearest final centroid: meant for choosing which rows to compare, when the pairs are checked afterwards. Needs `nepochs >= 1` and training on every row |
 
@@ -392,7 +394,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 | `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
-| `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, from 0.2.7 a warning on the `emeans_core` logger also says why before each CPU run (in `dedup`, the first one of each call; its other re-splits log at INFO level) |
+| `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, from 0.2.7 a warning on the `emeans_core` logger also says why before each CPU run (in `dedup`, the first one of each code in a call; its other re-splits log at INFO level) |
 
 ### `GpuMemoryError`
 
@@ -493,8 +495,9 @@ The backend chosen for a run (a frozen dataclass).
 
 `kind` (property): `"cpu"` or `"gpu"`.
 
-`supported_precisions(*, spherical=True, probe=False)`: the training precisions this backend can
-run, in the order fp32, bf16, fp16, bf16-centered. The CPU and native rungs: `("fp32",)`. With
+`supported_precisions(*, spherical=True, probe=False)`: the training precisions to choose from with
+this backend, in the order fp32, bf16, fp16, bf16-centered. The CPU: `("fp32",)`. Native rungs: `("fp32",)` too, by
+choice, as the FP32 fallback; `fit` does not enforce it and trains there in another precision if asked. With
 emeans-rocm, its `supported()` answers from device facts without running a kernel; with stock
 faiss, a static table (fp32 and fp16, bf16 when torch reports BF16 support, `"bf16-centered"` with BF16
 support and `spherical=False` only). `probe=True` also trains a small probe per precision, in the mode asked

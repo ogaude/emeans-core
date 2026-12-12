@@ -249,6 +249,7 @@ Within 0.2, these releases can change the results of an unchanged call:
   its training can go to the CPU, where 0.2.0 trained it on the GPU.
 - **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
   dimensions) in float64. Scores with `grouping="components"` can differ in their last bits.
+  `dedup(types=...)` no longer compares rows whose type names differ only by trailing NUL characters.
 - **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters rank by float64 products, so a row whose
   nearest clusters are within rounding of each other can get another of them.
 - **0.2.6**: `l2_normalize`, `prepare(x, normalize=True)` and `match_external` give non-C-contiguous input
@@ -256,14 +257,14 @@ Within 0.2, these releases can change the results of an unchanged call:
   `dedup` and `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and
   `match_external` rejects a `threshold` outside [-1, 1].
 - **0.2.7**: `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters for centroids
-  whose norm is above about 1.8e19 or at most 1e-12: those you give (`blocking`, or `find_probes`'s
-  `centroids`), or `dedup`'s own with `normalize=False` on rows that small. Other centroids give the same
-  results as before.
+  whose norm is above about 1.8e19 or below about 1e-20: those you give (`blocking`, or `find_probes`'s
+  `centroids`), or `dedup`'s own with `normalize=False` on rows that small. From there up to 1e-12, only
+  nearly tied clusters can change. Other centroids give the same results as before.
 
 **From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
 an AMD GPU warns once (use `"gpu"`), NaN or infinite values raise `ValueError` in the rows of `fit` and
-`nearest_centroids` and in the candidate vectors of `match_external`, and a GPU `device` without a usable GPU raises for small `dedup` inputs too. The
-[0.2.0 section of the
+`nearest_centroids` and in the candidate vectors of `match_external`, and a GPU `device` without a
+usable GPU raises for small `dedup` inputs too. The [0.2.0 section of the
 CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md#020---2026-12-06) has the full
 list.
 
@@ -386,16 +387,18 @@ list.
   for a GPU `device` (the error propagates). `cpu_fallback=False` makes a failing GPU run raise
   under `"auto"`; `cpu_fallback=True` lets a GPU `device` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
-  `info["fallback_code"]` and `info["fallback_reason"]`. A GPU run that failed or was over the memory budget is
-  also logged as a warning each time (from 0.2.7), before the CPU run, which can take much longer (once per call in `dedup`).
+  `info["fallback_code"]` and `info["fallback_reason"]`. From 0.2.7, when a GPU run
+  that failed or was over the memory budget is redone on the CPU, a warning is logged each time (in `dedup`,
+  once per call for each of the two) before the CPU run, which can take much longer.
 - In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for the duplicate
   check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a check over
   the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU
-  memory, a driver error) is redone on the CPU, which gives the same FP32 answer, as in 0.1 (when the host
-  itself runs out of memory, `MemoryError` is raised instead, from 0.2.4): one warning per process, and
+  memory, a driver error) is redone on the CPU, which drops the same rows; scores can differ in their last
+  bits, and with them which of two equally similar kept rows is reported. (When the host itself runs out of
+  memory, `MemoryError` is raised instead, from 0.2.4.) Each kind of failure warns once per process, and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
-  same way.
+  same way; nearly tied neighbour clusters can then differ.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
@@ -408,7 +411,7 @@ list.
     `limit_bytes`).
   - Free memory includes what torch's allocator holds for the process but does not use. A cap set
     with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, which
-    can report it (a version limit not re-checked for 0.2.6 or later).
+    can report it (a version limit that was not re-checked for this release).
   - The estimate bounds the memory the run allocates, and torch reserves more than that. emeans-rocm
     advises leaving 25% above its estimate, which is `gpu_memory_fraction=0.8`, or 50% with its graph
     replay, which is `0.66`. Graph replay is opt-in on AMD GPUs (`EMEANS_ROCM_GRAPH_REPLAY=1`) and the
@@ -442,12 +445,14 @@ list.
     which ranks by float64 products at about the same cost. It is meant for blocking. A chunk of rows, sized
     for about 1 GB on the GPU in float16 (about 2 GB when scored in FP32), is scored in FP32 when its rows or
     the centroids could exceed the float16 range, with one warning per process.
-- `Backend.supported_precisions()` says which precisions a backend can train in, so an
+- `Backend.supported_precisions()` lists the training precisions to choose from with a backend, so an
   integration can choose one itself (for example bf16 when it is listed, fp32 otherwise). The CPU
-  and the `native` rungs answer `("fp32",)`. With emeans-rocm the answer comes from its
+  answers `("fp32",)`. So do the `native` rungs, by choice, as the FP32 fallback: `fit` does not enforce it, and
+  trains there in another precision if asked. With emeans-rocm the answer comes from its
   `supported()`, which reads device facts without running a kernel; with stock faiss it is a
-  static table (fp32 and fp16; with BF16 support in torch also bf16, and bf16-centered with `spherical=False`). `probe=True` also trains a
-  small model per precision (cached per process) and keeps those that pass.
+  static table (fp32 and fp16; with BF16 support in torch also bf16, and bf16-centered with
+  `spherical=False`). `probe=True` also trains a small model per precision (cached per process) and keeps those
+  that pass.
 - `init="auto"` seeds with k-means++ when `n × k <= 1e7`, and with e-means' seeded sample of rows
   otherwise; `nepochs=None` means 20 epochs for those small problems and 5 otherwise (e-means'
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
@@ -517,7 +522,9 @@ rung failing and the next one is tried. When torch sees no GPU although one seem
 torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it, missing device
 permissions, a broken torch install) is detected from the device nodes and torch's build information,
 logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
-`backend_info()["gpu_problem"]`.
+`backend_info()["gpu_problem"]`. With `device="auto"`, `dedup(exact=True)`, `dedup(blocking=...)` and
+`connected_pairs` use the CPU without logging it: `info["check_device"]` says where they ran, and
+`backend_info()["gpu_problem"]` why.
 
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
 run on an RX 9060 XT in the GPU tests.
