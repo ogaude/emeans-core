@@ -32,6 +32,11 @@ from emeans_core._vectors import (
 )
 
 _MAX_RESPLIT_ROUNDS = 4
+_GPU_RUN_FAILED = ("gpu_error", "gpu_memory")
+"""The ``fallback_code`` values ``fit`` warns of itself; the others (no usable GPU) come from the selection."""
+_SMALL_NORM = 1e-12
+"""Centroid norm up to which ``unit_centroids`` scales first. The squares of values below about 1e-19 are
+subnormal in FP32; at this norm they are too small a part of the sum to matter."""
 
 
 @dataclass
@@ -510,7 +515,7 @@ def dedup(
 # ---------------------------------------------------------------------------- blocking
 
 
-def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutput:
+def _fit(s: _Settings, data: np.ndarray, k: int, seed: int, warn_fallback: bool = True) -> _backend.FitOutput:
     return _backend.fit(
         data,
         k,
@@ -528,6 +533,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         gpu_memory_fraction=s.gpu_memory_fraction,
         gpu_memory_strict=s.gpu_memory_strict,
         _checked=True,  # dedup rejected NaN and infinite rows already
+        _warn_fallback=warn_fallback,
     )
 
 
@@ -570,6 +576,7 @@ def _block(
     centroids_list = [centroids]
     total = len(centroids)
     frozen: set[int] = set()
+    warned = info.get("fallback_code") in _GPU_RUN_FAILED  # one warning per call: there can be many re-splits
     splits = 0
     for round_ in range(_MAX_RESPLIT_ROUNDS):
         sizes = np.bincount(labels, minlength=total)
@@ -579,7 +586,8 @@ def _block(
         for c in big:
             rows = np.flatnonzero(labels == c)
             sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
-            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c))
+            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warn_fallback=not warned)
+            warned = warned or sub.info.get("fallback_code") in _GPU_RUN_FAILED
             sub_sizes = np.bincount(sub.labels, minlength=sub_k)
             if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
                 frozen.add(int(c))
@@ -754,9 +762,16 @@ def _probes(
 
 
 def unit_centroids(space: np.ndarray) -> np.ndarray:
-    """The centroids divided by their norms (all-zero ones stay zero)."""
-    norms = np.linalg.norm(space, axis=1, keepdims=True)
-    return np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    """The FP32 centroids divided by their norms (all-zero ones stay zero). Those whose squares overflow or
+    lose their precision in FP32 go through ``l2_normalize``; the others keep the bits of the plain division,
+    which the ``nearest_centroids`` recipe of API.md reproduces."""
+    with np.errstate(over="ignore"):  # an infinite norm is handled below
+        norms = np.linalg.norm(space, axis=1, keepdims=True)
+    unit = np.ascontiguousarray(space / np.where(norms > 0, norms, 1), dtype=np.float32)
+    extreme = np.flatnonzero((norms[:, 0] <= _SMALL_NORM) | np.isinf(norms[:, 0]))
+    if extreme.size:
+        unit[extreme] = l2_normalize(space[extreme], zero_rows="keep")
+    return unit
 
 
 def _find_probes(

@@ -7,6 +7,21 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
+  It did so for the first one in a process only; later ones showed in `info` alone, after a CPU run that can
+  take much longer than the GPU's. `dedup` warns once per call, however many clusters it splits again. The
+  message when no GPU is usable still comes once per process.
+
+### Fixed
+
+- `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters when the centroids given
+  (`blocking`, or `find_probes`'s `centroids`) have extreme norms. Dividing them by a float32 norm overflowed
+  above 1.8e19 and lost precision from about 1e-21 down, without an error: multiplying 20 centroids by 1e19
+  changed the clusters of 1,993 of 2,000 rows, by 1e-23 of 1,781. Centroids whose norm overflows or is at
+  most 1e-12 are now scaled first; the others keep their bits, and their results.
+
 ## [0.2.6] - 2026-12-11
 
 ### Added

@@ -614,6 +614,7 @@ def fit(
     labels: str = "fp32",
     _init_centroids: np.ndarray | None = None,
     _checked: bool = False,
+    _warn_fallback: bool = True,
 ) -> FitOutput:
     """Train e-means on ``x`` (float32, already normalised when ``spherical``) and label every row.
 
@@ -638,21 +639,23 @@ def fit(
     run raising, or (a GPU ``device``) no usable GPU of that kind. ``None`` means ``True`` only for
     ``device="auto"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
     whatever ``cpu_fallback`` is. Every fallback is reported in ``info["fallback_code"]`` and
-    ``info["fallback_reason"]``. ``unused_threshold``: e-means' revival threshold, ``None`` for the
-    default (0.1, or 0 when ``d <= 2``), 0 turns revival off. ``max_points_per_centroid``: train on
-    a random subset of ``max_points_per_centroid * k`` rows when ``n`` is larger (labels still cover
-    every row; ``info["n_train"]`` says how many rows trained). ``gpu_memory_fraction``: when the
-    GPU engine can estimate the memory training needs (emeans-rocm's ``memory_estimate``), a run
-    whose estimate exceeds this fraction of the free GPU memory goes to the CPU if ``cpu_fallback``
-    allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway, or raises
+    ``info["fallback_reason"]``; one from a GPU run that failed or was over the memory budget is also logged
+    as a warning before each CPU run, which can take much longer. ``unused_threshold``: e-means' revival
+    threshold, ``None`` for the default (0.1, or 0 when ``d <= 2``), 0 turns revival off.
+    ``max_points_per_centroid``: train on a random subset of ``max_points_per_centroid * k`` rows when ``n`` is
+    larger (labels still cover every row; ``info["n_train"]`` says how many rows trained).
+    ``gpu_memory_fraction``: when the GPU engine can estimate the memory training needs (emeans-rocm's
+    ``memory_estimate``), a run whose estimate exceeds this fraction of the free GPU memory goes to the CPU
+    if ``cpu_fallback`` allows it (``fallback_code="gpu_memory"``), and otherwise trains on the GPU anyway, or raises
     ``GpuMemoryError`` before the upload with ``gpu_memory_strict=True``; the estimate, which also
     covers fitting the ``"bf16-centered"`` centre and (not with ``labels="train"``) labelling, is in
     ``info["memory_estimate_bytes"]``. Without an estimate (``None`` there) nothing is checked,
     strict or not: stock faiss, and, before emeans-rocm 0.2.12, ``precision="bf16-centered"`` and
     ``max_points_per_centroid`` subsets. ``_init_centroids`` (private, for
     benchmarks): fixed ``(k, d)`` starting centroids, overriding ``init``. ``_checked`` (private):
-    the caller (``dedup``) already rejected NaN and infinite values. ``x`` with NaN or infinite
-    values raises ``ValueError``.
+    the caller (``dedup``) already rejected NaN and infinite values. ``_warn_fallback`` (private):
+    ``False`` logs a GPU run redone on the CPU at INFO level, for a caller that warned already. ``x`` with
+    NaN or infinite values raises ``ValueError``.
     """
     check_precision(precision)
     check_device(device)
@@ -742,6 +745,7 @@ def fit(
         "train_labels": labels == "train",
     }
     if chosen == "gpu":
+        fallback_level = logging.WARNING if _warn_fallback else logging.INFO
         try:
             out = _fit_gpu(
                 x,
@@ -759,13 +763,14 @@ def fit(
         except _SeedingFailed as failed:
             raise failed.error from None
         except _GpuMemoryRefused as refused:
-            warn_once("gpu-memory", "%s", refused.reason)  # details of later refusals: info["fallback_reason"]
+            # Logged every time, before the CPU run: it can take minutes where the GPU takes seconds.
+            logger.log(fallback_level, "%s", refused.reason)
             fallback = ("gpu_memory", refused.reason)
             memory_estimate = refused.estimate
         except Exception as error:
             if not allow_cpu:
                 raise
-            warn_once("gpu-fallback", "GPU e-means failed (%s); falling back to the CPU backend", error)
+            logger.log(fallback_level, "GPU e-means failed (%s); falling back to the CPU backend", error)
             fallback = (
                 "gpu_error",
                 f"GPU e-means failed on rung {backend.name!r} ({type(error).__name__}: {error}); used the CPU",

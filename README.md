@@ -381,7 +381,8 @@ list.
   for a GPU `device` (the error propagates). `cpu_fallback=False` makes a failing GPU run raise
   under `"auto"`; `cpu_fallback=True` lets a GPU `device` fall back. Under `"auto"`, a run without a usable
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
-  `info["fallback_code"]` and `info["fallback_reason"]`.
+  `info["fallback_code"]` and `info["fallback_reason"]`. A GPU run that failed or was over the memory budget is
+  also logged as a warning each time, before the CPU run, which can take much longer (once per call in `dedup`).
 - In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for the duplicate
   check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a check over
   the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU
@@ -395,8 +396,8 @@ list.
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
   `info["memory_estimate_bytes"]`.
   - Over `gpu_memory_fraction` (default 1.0) of the free GPU memory, the run goes to the CPU when
-    `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with one warning per
-    process; `info["fallback_reason"]` has each run's details). Otherwise it trains on
+    `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a warning before
+    the CPU run; `info["fallback_reason"]` has the same details). Otherwise it trains on
     the GPU anyway (logged at info level), or, with `gpu_memory_strict=True` (new in 0.2.1), raises
     `GpuMemoryError` before the upload, with the estimate and the budget (`estimate_bytes`,
     `limit_bytes`).

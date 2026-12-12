@@ -990,3 +990,54 @@ def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monke
     assert report.info["check_device"] == device
     assert len(used) == 1
     assert np.array_equal(used[0], find_probes(x, labels, centroids))
+
+
+# --- centroids of extreme norms ---
+
+_EXTREME = [1e-40, 1e-30, 1e-23, 1e-22, 1e-13, 1e18, 1e19, 1e30, 5e37]
+
+
+def _scaled_centroids(factor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rows, labels, centroids, and the same centroids times ``factor``: their directions are the same."""
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((2000, 64)).astype(np.float32)
+    centroids = rng.standard_normal((20, 64)).astype(np.float32)
+    scaled = (centroids.astype(np.float64) * factor).astype(np.float32)
+    assert np.isfinite(scaled).all() and scaled.any(axis=1).all()
+    return x, rng.integers(0, 20, 2000), centroids, scaled
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("factor", _EXTREME)
+def test_centroid_norms_do_not_change_the_clusters(factor: float, device: Literal["cpu", "gpu"]) -> None:
+    x, labels, centroids, scaled = _scaled_centroids(factor)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # numpy's overflow warnings
+        got = find_probes(x, labels, scaled, 2, device=device)
+        pairs = connected_pairs(x, 0.3, blocking=(labels, scaled), device=device, list_pairs_up_to=None)
+        report = _dedup.dedup(x, threshold=0.3, blocking=(labels, scaled), device=device)
+    assert np.array_equal(got, find_probes(x, labels, centroids, 2, device=device))
+    _same_groups(pairs, connected_pairs(x, 0.3, blocking=(labels, centroids), device=device, list_pairs_up_to=None))
+    assert pairs.pair_count > 0
+    want = _dedup.dedup(x, threshold=0.3, blocking=(labels, centroids), device=device)
+    assert report.kept == want.kept
+    assert report.drops == want.drops
+    assert report.drops
+
+
+def test_unit_centroids_changes_only_extreme_norms() -> None:
+    """Ordinary centroids keep the bits of the plain division, also next to extreme and all-zero ones."""
+    rng = np.random.default_rng(3)
+    for d in (16, 768):
+        for scale in (1e-9, 1.0, 1e15):
+            c = (rng.standard_normal((50, d)) * scale).astype(np.float32)
+            plain = c / np.linalg.norm(c, axis=1, keepdims=True)
+            assert np.array_equal(_dedup.unit_centroids(c).view(np.int32), plain.view(np.int32))
+            mixed = c.copy()
+            mixed[1], mixed[2], mixed[3] = 0, 1e30, 1e-30
+            got = _dedup.unit_centroids(mixed)
+            assert got.dtype == np.float32 and got.flags.c_contiguous
+            others = np.r_[0, 4:50]
+            assert np.array_equal(got[others].view(np.int32), plain[others].view(np.int32))
+            assert not got[1].any()
+            assert np.allclose(got[2:4], 1 / np.sqrt(d), rtol=1e-6, atol=0)
