@@ -391,7 +391,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 | `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
-| `fallback_reason` | A sentence explaining `fallback_code`, or `None` |
+| `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, a warning on the `emeans_core` logger also says why before each CPU run (in `dedup`, the first one of each call; its other re-splits log at INFO level) |
 
 ### `GpuMemoryError`
 

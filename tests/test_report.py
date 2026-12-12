@@ -194,6 +194,49 @@ def test_dedup_resplit_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> 
     assert report.info["fallback_code"] == "gpu_error"
 
 
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("code", ["gpu_error", "gpu_memory"])
+def test_every_fallback_warns_before_the_cpu_run(
+    code: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        if code == "gpu_memory":
+            raise _backend._GpuMemoryRefused("GPU memory estimate exceeds ...; used the CPU", 9)
+        _broken_gpu()
+
+    told_before: list[int] = []
+    cpu = _backend._fit_cpu
+
+    def cpu_run(*args: Any, **kwargs: Any) -> _backend.FitOutput:
+        told_before.append(sum(r.levelno == logging.WARNING for r in caplog.records))
+        return cpu(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "_fit_gpu", fail)
+    monkeypatch.setattr(_backend, "_fit_cpu", cpu_run)
+    with caplog.at_level(logging.INFO, logger="emeans_core"):
+        for _ in range(3):
+            out = fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0)
+            assert out.info["fallback_code"] == code
+    assert told_before == [1, 2, 3]
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_dedup_warns_once_per_call_of_a_fallback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each re-split falls back too; those after the first are logged at INFO level."""
+    x, _ = near_duplicates(600, 0.3, dim=16, noise=0.1, seed=0)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="emeans_core"):
+            report = dedup(x, num_clusters=2, max_cluster_size=50, device="auto", gpu_threshold=0, cpu_fallback=True)
+        assert report.info["resplits"] >= 2
+        levels = [r.levelname for r in caplog.records if "falling back to the CPU backend" in r.getMessage()]
+        assert levels[0] == "WARNING"
+        assert len(levels) >= 3 and set(levels[1:]) == {"INFO"}
+
+
 def test_dedup_check_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_gpu_sims(self: object, x: np.ndarray) -> None:
         raise RuntimeError("HIP out of memory")

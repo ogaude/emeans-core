@@ -7,6 +7,13 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
+  It did so for the first one in a process only; later ones showed in `info` alone, after a CPU run that can
+  take much longer than the GPU's. `dedup` warns once per call, however many clusters it splits again. The
+  message when no GPU is usable still comes once per process.
+
 ### Fixed
 
 - `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters when the centroids given

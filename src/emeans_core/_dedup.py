@@ -513,7 +513,7 @@ def dedup(
 # ---------------------------------------------------------------------------- blocking
 
 
-def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutput:
+def _fit(s: _Settings, data: np.ndarray, k: int, seed: int, warn_fallback: bool = True) -> _backend.FitOutput:
     return _backend.fit(
         data,
         k,
@@ -531,6 +531,7 @@ def _fit(s: _Settings, data: np.ndarray, k: int, seed: int) -> _backend.FitOutpu
         gpu_memory_fraction=s.gpu_memory_fraction,
         gpu_memory_strict=s.gpu_memory_strict,
         _checked=True,  # dedup rejected NaN and infinite rows already
+        _warn_fallback=warn_fallback,
     )
 
 
@@ -573,6 +574,7 @@ def _block(
     centroids_list = [centroids]
     total = len(centroids)
     frozen: set[int] = set()
+    warned = bool(info.get("fallback_code"))  # one warning per call: there can be a re-split per cluster
     splits = 0
     for round_ in range(_MAX_RESPLIT_ROUNDS):
         sizes = np.bincount(labels, minlength=total)
@@ -582,7 +584,8 @@ def _block(
         for c in big:
             rows = np.flatnonzero(labels == c)
             sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
-            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c))
+            sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warn_fallback=not warned)
+            warned = warned or bool(sub.info.get("fallback_code"))
             sub_sizes = np.bincount(sub.labels, minlength=sub_k)
             if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
                 frozen.add(int(c))
