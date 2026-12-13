@@ -24,6 +24,11 @@ the minor version.
   for `fit` and these checks together. Before, only `info["check_device"]` told. Machines without a GPU get the two
   `info` keys and no warning. The rows that drop, groups and scores are the same.
 
+### Documentation
+
+- README.md gives the time k-means++ seeding takes, which runs on the CPU also for a fit on the GPU, and says when
+  `init="sample"` is worth trying.
+
 ## [0.2.7] - 2026-12-13
 
 ### Changed
