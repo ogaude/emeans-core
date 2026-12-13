@@ -36,6 +36,10 @@ def test_fit_offers_gpu_seeding_from_the_threshold_up(monkeypatch: pytest.Monkey
     x = blobs(10, 10)
     assert not _offered(monkeypatch, x, 10)  # n * k = 1000
     monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_WORK", 1000)
+    assert not _offered(monkeypatch, x, 10)  # 100 rows
+    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_ROWS", 101)
+    assert not _offered(monkeypatch, x, 10)
+    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_ROWS", 100)
     assert _offered(monkeypatch, x, 10)
     assert not _offered(monkeypatch, x, 9)
     assert not _offered(monkeypatch, x, 10, deterministic=True)
@@ -99,6 +103,34 @@ def test_gpu_seeding_picks_the_cpu_rows(per_cluster: int, clusters: int, k: int)
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_gpu_seeding_ignores_the_callers_autocast(dtype: str) -> None:
+    import torch
+
+    x = np.random.default_rng(0).normal(size=(5000, 64)).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    for seed in range(3):
+        plain = _backend.kmeans_plusplus_gpu(torch, x, 50, seed)
+        with torch.autocast("cuda", dtype=getattr(torch, dtype)):
+            assert np.array_equal(_backend.kmeans_plusplus_gpu(torch, x, 50, seed), plain)
+
+
+@pytest.mark.gpu
+def test_gpu_seeding_reads_nothing_back_per_centre() -> None:
+    """A wait for the GPU at each centre doubles the time of the seeding."""
+    import torch
+
+    x = blobs(20, 50, dim=64)
+    _backend.kmeans_plusplus_gpu(torch, x, 2, 0)
+    reads: list[int] = []
+    for k in (2, 50):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            _backend.kmeans_plusplus_gpu(torch, x, k, 0)
+        reads.append(sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense"))
+    assert reads[0] == reads[1]
+
+
+@pytest.mark.gpu
 def test_gpu_seeding_with_fewer_distinct_rows_than_clusters() -> None:
     """Exact distances: once every distinct row is a centre, the remaining picks are the CPU's too."""
     import torch
@@ -127,6 +159,7 @@ def test_gpu_seeding_repeats_and_fits_its_memory_estimate() -> None:
 @pytest.mark.gpu
 def test_a_gpu_fit_seeds_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     x = blobs(100, 100, dim=64)
+    assert fit(x[:4999], 300, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # too few rows
     out = fit(x, 100, spherical=True, device="gpu")
     assert (out.backend, out.info["init"], out.info["seeding_device"]) == ("gpu", "k-means++", "gpu")
     assert fit(x, 99, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # below 1e6

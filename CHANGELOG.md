@@ -19,9 +19,9 @@ the minor version.
 
 ### Changed
 
-- A fit on the GPU computes its k-means++ seeding on the GPU when `n * k >= 1e6`, instead of on the CPU. Measured
-  on an RX 9060 XT with Triton in fp32, 20 epochs: 100,000 rows in 100 clusters (d=768) 1.58 s to 0.44 s, 10,000
-  rows in 1,000 clusters 0.92 s to 0.46 s. **The clusters of such a fit can differ slightly from 0.2.7 for the same
+- A fit on the GPU computes its k-means++ seeding on the GPU when `n * k >= 1e6` and there are at least 5,000 rows, instead of on the CPU. Measured
+  on an RX 9060 XT with Triton in fp32, 20 epochs: 100,000 rows in 100 clusters (d=768) 1.56 s to 0.43 s, 10,000
+  rows in 1,000 clusters 0.89 s to 0.36 s. **The clusters of such a fit can differ slightly from 0.2.7 for the same
   `seed`**: the GPU rounds differently and sometimes picks other starting rows, of the same quality. The CPU still
   seeds CPU fits, smaller fits, fits with `deterministic=True`, and fits whose seeding does not fit in GPU memory or
   fails there.

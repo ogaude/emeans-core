@@ -71,8 +71,13 @@ KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
 KMEANS_PP_GPU_MIN_WORK = 1e6
-"""A GPU fit computes its k-means++ seeding on the GPU when ``n * k`` is at least this value: below, the CPU
-takes a few milliseconds, as little as the GPU."""
+"""A GPU fit computes its k-means++ seeding on the GPU when ``n * k`` is at least this value and ``n`` at least
+``KMEANS_PP_GPU_MIN_ROWS``: below, the CPU takes a few milliseconds, as little as the GPU."""
+
+KMEANS_PP_GPU_MIN_ROWS = 5000
+"""Each centre costs the GPU about 0.1 ms however few the rows, which the CPU can beat below this many. Measured
+on an RX 9060 XT and a 10-core CPU with 128 to 1024 dimensions: from here on the GPU was the faster one at every
+size (1.1 to 7 times); with 1,000 to 3,162 rows it took 0.5 to 2.6 times as long as the CPU."""
 
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
@@ -563,7 +568,8 @@ def kmeans_plusplus_gpu(torch: Any, x: np.ndarray, k: int, seed: int) -> np.ndar
     trials = 2 + int(np.log(k))
     rows = sq = closest = uniforms = picks = potentials = cumulative = candidates = dist = sums = best = None
     try:
-        with torch.no_grad():
+        # A caller's autocast would compute the products in BF16 or FP16.
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
             sq = torch.from_numpy(np.einsum("ij,ij->i", x, x, dtype=np.float64)).to("cuda")
             rows = torch.from_numpy(x).to("cuda")
             first = int(rng.integers(n))
@@ -572,15 +578,18 @@ def kmeans_plusplus_gpu(torch: Any, x: np.ndarray, k: int, seed: int) -> np.ndar
             potentials = torch.empty(k, dtype=torch.float64, device="cuda")
             closest = (sq + sq[first] - 2.0 * (rows @ rows[first]).double()).clamp_(min=0.0)
             potentials[0] = closest.sum()
-            for c in range(1, k):  # nothing is read back inside the loop
+            # Nothing is read back inside the loop: an index on the GPU goes through index_select, since
+            # tensor[index] waits for a 0-dim one.
+            for c in range(1, k):
                 cumulative = torch.cumsum(closest, 0)
                 candidates = torch.searchsorted(cumulative, uniforms[c - 1] * cumulative[-1]).clamp_(max=n - 1)
                 dist = (rows[candidates] @ rows.T).double().mul_(-2.0).add_(sq).add_(sq[candidates][:, None])
                 dist = torch.minimum(dist.clamp_(min=0.0), closest)
                 sums = dist.sum(dim=1)
-                best = torch.argmin(sums)
-                picks[c], potentials[c] = candidates[best], sums[best]
-                closest = dist[best].clone()  # not a view, which would keep every candidate's distances
+                best = torch.argmin(sums, dim=0, keepdim=True)
+                picks[c : c + 1] = candidates.index_select(0, best)
+                potentials[c : c + 1] = sums.index_select(0, best)
+                closest = dist.index_select(0, best)[0]
             chosen, left = picks.cpu().numpy(), potentials.cpu().numpy()
     finally:
         # an error's traceback would keep them on the GPU
@@ -735,8 +744,8 @@ def fit(
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. A GPU run computes the k-means++ seeding on the GPU
-    when ``n * k >= KMEANS_PP_GPU_MIN_WORK``, it fits in memory and ``deterministic`` is off, and otherwise on the
-    CPU (``info["seeding_device"]``); the two can pick different rows. ``nepochs=None`` means 20 epochs for
+    when ``n * k >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, it fits in
+    memory and ``deterministic`` is off, and otherwise on the CPU (``info["seeding_device"]``); the two can pick different rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
@@ -860,7 +869,7 @@ def fit(
             seeds = kmeanspp = _KmeansPlusPlusSeeds(x, k, seed)
         else:
             seeds = lambda: None  # noqa: E731
-    gpu_seeding = kmeanspp is not None and not deterministic and float(n) * float(k) >= KMEANS_PP_GPU_MIN_WORK
+    gpu_seeding = not deterministic and n >= KMEANS_PP_GPU_MIN_ROWS and float(n) * float(k) >= KMEANS_PP_GPU_MIN_WORK
     options: dict[str, Any] = {
         "spherical": spherical,
         "seed": seed,
