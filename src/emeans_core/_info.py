@@ -9,6 +9,14 @@ import numpy as np
 from emeans_core import _backend, _select
 
 
+def _is_empty(x: Any) -> bool:
+    """Whether ``x`` has no rows, without converting a sequence of rows to an array."""
+    try:
+        return len(x) == 0
+    except TypeError:  # a scalar or an iterator: rejected with the rows
+        return False
+
+
 def nearest_centroids(
     x: np.ndarray,
     centroids: np.ndarray,
@@ -29,7 +37,8 @@ def nearest_centroids(
     ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: much faster on
     large inputs, but rows whose nearest centroids are near-ties can get them in another order or
     get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
-    centroids must be finite and of the same dimension (``ValueError`` otherwise).
+    centroids must be finite and of the same dimension (``ValueError`` otherwise). Without rows, the result is
+    empty.
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
@@ -52,6 +61,8 @@ def nearest_centroids(
         problem = _backend.gpu_problem(device)
         if problem is not None:
             raise RuntimeError(problem)
+    if _is_empty(x):  # whatever its dimension: ``as_matrix([])`` has shape (0, 0)
+        return np.empty((0, max(1, min(m, len(centroids)))), dtype=np.int64)
     return _backend.nearest_centroids(
         x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision, check=True
     )

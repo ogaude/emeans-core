@@ -442,7 +442,8 @@ float16 range (judged from their norms), with one warning per process. `x` may b
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
 a GPU device and `"ip"`, empty or non-2-D centroids, NaN or infinite values in `x` or the centroids, or rows
 whose dimension differs from the centroids'; `RuntimeError` for a GPU device (with `"ip"`) when no GPU of that kind is
-usable.
+usable. Without rows (`as_matrix([])` included), the result is empty, of shape `(0, m')` (from 0.2.8; before, rows of
+another dimension raised an `AssertionError` on the CPU).
 
 ### `make_assigner`
 
@@ -606,7 +607,8 @@ result (largest difference 1.7e-8 against 2.2e-8, norms within 5.9e-8 of 1 again
 NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit, for C-contiguous input). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
-zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows, `ids` of the wrong length, an unknown
+zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows (an array without any value is returned empty,
+with its shape), `ids` of the wrong length, an unknown
 `zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
 Non-C-contiguous input gives the same result as its C-contiguous copy (from 0.2.6).
 Does not check for NaN or infinite values. In float32 arithmetic (`dtype=np.float32`, either method) it is
@@ -698,7 +700,8 @@ collect_env(alias=None, *, include_gpu=True, project=None, project_file=None, ex
 
 The sanitised platform manifest benchmark results carry (home directory, user and host name
 replaced). `alias` names the host (default: `EMEANS_HOST_ALIAS`, else `"unnamed"`);
-`include_gpu` queries torch for GPU facts; `project` (a distribution name such as
+`include_gpu` queries torch for GPU facts (from 0.2.8, a GPU that torch sees but cannot start is given as not available,
+with the type of the error in `reason`; `backend_info()["gpu_problem"]` has its message); `project` (a distribution name such as
 `"emeans-langchain"`) records its version and source commit, found through `project_file` (a
 module at `<root>/src/<package>/`; give both or neither, else `ValueError`); `extra_packages`
 records further versions. The manifest also records an allowlist of environment variables

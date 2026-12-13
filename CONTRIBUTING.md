@@ -21,10 +21,12 @@ already had on the CPU (keys added since are checked by their own tests). Those 
 the stored baseline (`tests/parity/`) is strict only under its versions on a machine with the same
 fingerprint (`*.machine.json`), and a difference elsewhere skips the test. To compare strictly on any
 machine, record a baseline from emeans-langchain 0.1.1 in a separate environment and point the test
-at it:
+at it. Both environments must have the same Python, numpy and faiss-cpu: the versions below are those `uv.lock`
+gives for Python 3.12 and later.
 
 ```bash
-uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install "emeans-langchain==0.1.1"
+uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install \
+  "emeans-langchain==0.1.1" "numpy==2.5.5" "faiss-cpu==1.16.0"
 /tmp/lc-0.1.1/bin/python tests/parity/baseline.py record /tmp/lc-0.1.1.npz
 EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz uv run pytest tests/test_parity.py
 ```

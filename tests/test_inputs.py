@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
 
-from emeans_core import EmbeddingCache, dedup, fit, make_assigner, match_external, nearest_centroids, prepare
+from emeans_core import (
+    EmbeddingCache,
+    as_matrix,
+    dedup,
+    fit,
+    l2_normalize,
+    make_assigner,
+    match_external,
+    nearest_centroids,
+    prepare,
+)
 from tests.conftest import blobs
 
 
@@ -332,3 +343,36 @@ def test_a_missing_reference_embedding_is_named(missing: object, as_list: bool) 
 def test_empty_vectors_are_named() -> None:
     with pytest.raises(ValueError, match=r"non-empty rows, got shape \(3, 0\)"):
         dedup([[], [], []], device="cpu")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("metric", ["ip", "l2"])
+def test_nearest_centroids_without_rows_is_empty(device: Any, metric: Any) -> None:
+    centroids = np.eye(3, 4, dtype=np.float32)
+    for x in (as_matrix([]), np.zeros((0, 4), np.float32), np.zeros((0, 7)), []):
+        for m, columns in ((1, 1), (2, 2), (9, 3), (0, 1)):
+            got = nearest_centroids(x, centroids, m, metric=metric, device=device)  # type: ignore[arg-type]
+            assert (got.shape, got.dtype) == ((0, columns), np.int64)
+    with pytest.raises(ValueError, match="centroids must not be empty"):
+        nearest_centroids(as_matrix([]), centroids[:0])
+
+
+def test_l2_normalize_returns_input_without_values_empty() -> None:
+    for shape in ((0,), (0, 0), (0, 4), (0, 3, 4)):
+        got = l2_normalize(np.zeros(shape))
+        assert (got.shape, got.dtype) == (shape, np.float32)
+
+
+def test_nearest_centroids_does_not_convert_a_list_to_see_whether_it_is_empty() -> None:
+    conversions: list[int] = []
+
+    class Rows(list):  # type: ignore[type-arg]
+        def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+            conversions.append(1)
+            return np.array(list(self), dtype=dtype)
+
+    x = np.eye(3, 4, dtype=np.float32)
+    assert nearest_centroids(Rows(x), x)[:, 0].tolist() == [0, 1, 2]  # type: ignore[arg-type]
+    assert len(conversions) == 1
+    with pytest.raises(ValueError, match="2-D matrix of rows"):
+        nearest_centroids(np.float32(1), x)  # type: ignore[arg-type]

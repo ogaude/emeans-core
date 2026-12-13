@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import importlib.machinery
 import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -110,3 +112,24 @@ print(json.dumps(env._gpu()))
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     gpu = json.loads(out.stdout.strip().splitlines()[-1])
     assert not str(gpu.get("reason", "")).startswith("torch import failed")
+
+
+@pytest.mark.parametrize("broken", ["is_available", "get_device_properties", "device_count"])
+def test_the_manifest_survives_a_gpu_that_does_not_start(monkeypatch: pytest.MonkeyPatch, broken: str) -> None:
+    def fail(*args: object) -> None:
+        raise RuntimeError('HIP error\n  File "/srv/secret-project/run.py", line 11, in secret_step')
+
+    cuda = types.SimpleNamespace(
+        is_available=lambda: True, get_device_properties=lambda index: None, device_count=lambda: 1
+    )
+    setattr(cuda, broken, fail)
+    torch = types.ModuleType("torch")
+    torch.__spec__ = importlib.machinery.ModuleSpec("torch", None)
+    torch.cuda, torch.version = cuda, types.SimpleNamespace(hip="10.1", cuda=None)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    manifest = env.collect_env()
+    gpu = manifest["gpu"]
+    assert gpu["available"] is False
+    assert gpu["reason"] == "torch could not start the GPU: RuntimeError"
+    assert "secret" not in json.dumps(manifest)  # torch's messages can quote the application's source
+    assert gpu["torch_hip"] == "10.1"
