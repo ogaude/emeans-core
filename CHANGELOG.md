@@ -27,8 +27,8 @@ the minor version.
   `"no_gpu"` and `info["check_fallback_reason"]` says why. When a GPU seems present but cannot be used (hidden, not
   started by PyTorch, a PyTorch build for something else), the reason is also logged as a warning, once per process
   for `fit` and these checks together. Before, only `info["check_device"]` told. Machines without a GPU get the two
-  `info` keys and no warning: code that takes any `check_fallback_code` as a problem should ignore `"no_gpu"`. The
-  rows that drop, groups and scores are the same.
+  `info` keys and no warning: code that takes any `check_fallback_code` as a problem can ignore `"no_gpu"` there, but
+  not on a machine meant to have a GPU. The rows that drop, groups and scores are the same.
 
 ### Documentation
 

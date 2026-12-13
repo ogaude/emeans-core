@@ -267,8 +267,9 @@ Within 0.2, these releases can change the results of an unchanged call:
   rows drop, but scores can differ in their last bits.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large exact or blocked checks with
-`device="auto"` now have `info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem
-should ignore that one.
+`device="auto"` now have `info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem can
+ignore this one with `device="auto"` on machines meant to have no GPU. Elsewhere it can mean a GPU that is hidden or
+does not start: `info["check_fallback_reason"]` says which.
 
 **From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
 an AMD GPU warns once (use `"gpu"`), NaN or infinite values raise `ValueError` in the rows of `fit` and
