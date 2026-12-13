@@ -269,6 +269,13 @@ def no_gpu_detail(env: EnvInfo) -> str:
     return "no GPU visible to PyTorch"
 
 
+def warn_unusable_gpu(env: EnvInfo) -> None:
+    """Warn, once per process, that the CPU runs because of ``env.mismatch_reason``; without one (no GPU,
+    or no torch) there is nothing to repair and nothing is logged."""
+    if env.mismatch_reason is not None:
+        _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
+
+
 def vendor_problem(device: str, env: EnvInfo) -> str | None:
     """For a GPU ``device`` and an ``env`` with a usable GPU: ``None`` when the GPU is of the kind
     asked for, otherwise why not. ``"cuda"`` on an AMD GPU is still accepted, with a one-time
@@ -601,8 +608,8 @@ def select_backend(
         if gpu:
             msg = f"device={device!r} was requested but no usable GPU: {detail}"  # as no_gpu_message
             raise RuntimeError(msg)
-        if warn and _warn_cpu and env.mismatch_reason is not None:
-            _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
+        if warn and _warn_cpu:
+            warn_unusable_gpu(env)
         return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"{detail}; used the CPU")
     reasons: list[str] = []
     failed: dict[str, str] = {}

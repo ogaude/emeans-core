@@ -106,7 +106,9 @@ See the README's "How the duplicate check works" for recall and cost.
 
 Where the check runs: after clustering, on the device clustering used. With `exact=True` or
 `blocking=` (no clustering), on the GPU with a GPU device, a GPU `backend`, or `device="auto"`
-when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `gpu_threshold`.
+when a GPU is usable and the work (`n * n`, or `n * k` for `blocking`) reaches `gpu_threshold`. When the
+work reaches it and no GPU is usable, the CPU runs the check, reported from 0.2.8 as `"no_gpu"` in
+`info["check_fallback_code"]`, with one warning per process when a GPU seems present but cannot be used.
 An input compared exactly only because it is small (at most `max_cluster_size` rows, without
 `exact=True`), or a single cluster of at most `max_cluster_size` rows, is compared on the CPU,
 faster at that size than starting a GPU. A GPU device is still checked for it: without a usable
@@ -171,7 +173,7 @@ What a check keeps and drops (a dataclass).
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
+| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind; from 0.2.8 also `device="auto"` with `exact=True`, `blocking=` or `connected_pairs`, when the work reaches `gpu_threshold` and no GPU is usable), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
 | `check_fallback_reason` | with `check_fallback_code` | A sentence explaining it |
 
 ### `DuplicateDrop`

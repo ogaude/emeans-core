@@ -530,9 +530,11 @@ rung failing and the next one is tried. When torch sees no GPU although one seem
 torch build for the other vendor or a CPU-only build, `*_VISIBLE_DEVICES` hiding it, missing device
 permissions, a broken torch install) is detected from the device nodes and torch's build information,
 logged once, and given in `fallback_reason`, in the error a GPU `device` raises and in
-`backend_info()["gpu_problem"]`. With `device="auto"`, `dedup(exact=True)`, `dedup(blocking=...)` and
-`connected_pairs` use the CPU without logging it (only a torch install that fails to load is logged):
-`info["check_device"]` says where they ran, and `backend_info()["gpu_problem"]` why.
+`backend_info()["gpu_problem"]`. From 0.2.8, `dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs` do
+the same with `device="auto"`: when the work reaches `gpu_threshold` and no GPU is usable, the CPU runs the check,
+that reason is logged (once, shared with `fit`), and `info["check_fallback_code"]` is `"no_gpu"`, with the reason in
+`info["check_fallback_reason"]`. On a machine without a GPU they report it too, and log nothing. Before, only
+`info["check_device"]` told.
 
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
 run on an RX 9060 XT in the GPU tests.

@@ -338,6 +338,21 @@ def no_gpu_message(device: str = "gpu") -> str:
     return f"device={device!r} was requested but no usable GPU: {detail}"
 
 
+def no_gpu_reason() -> str:
+    """Why ``device="auto"`` found no usable GPU for a check, for its report. Logs the selection's warning too
+    when it has one, so that ``fit`` and the checks of a process warn once between them."""
+    from emeans_core._select import detect_environment, warn_unusable_gpu
+
+    with contextlib.suppress(Exception):  # a check must not break the caller
+        warn_unusable_gpu(detect_environment())
+    return fallback_detail(no_gpu_message())
+
+
+def fallback_detail(problem: str) -> str:
+    """The reason in a ``gpu_problem`` sentence, without the ``device`` it names."""
+    return problem.split(" was requested but ", 1)[-1]
+
+
 def gpu_problem(device: str) -> str | None:
     """For a GPU ``device`` (``"gpu"``, ``"cuda"``, ``"rocm"``): ``None`` when a GPU of that kind is
     usable, otherwise the error sentence. ``"cuda"`` on an AMD GPU warns once (deprecated)."""
