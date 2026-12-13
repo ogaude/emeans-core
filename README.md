@@ -399,7 +399,8 @@ list.
   the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU
   memory, a driver error) is redone on the CPU, which drops the same rows; scores can differ in their last
   bits, and with them which of two equally similar kept rows is reported. (When the host itself runs out of
-  memory, `MemoryError` is raised instead, from 0.2.4.) Each kind of failure warns once per process, and
+  memory, `MemoryError` is raised instead, from 0.2.4.) Each kind of failure warns once per process
+  (from 0.2.7, running out of GPU memory no longer hides the warning of another error), and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
   same way; nearly tied neighbour clusters can then differ.
