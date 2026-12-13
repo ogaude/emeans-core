@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 import pickle
@@ -16,7 +17,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from emeans_core import GpuMemoryError, _backend, _dedup_core, _select, dedup, fit
+from emeans_core import GpuMemoryError, _backend, _blocks, _dedup_core, _select, connected_pairs, dedup, fit
 from tests.conftest import blobs, near_duplicates
 
 
@@ -287,6 +288,89 @@ def test_dedup_warns_once_per_call_of_each_kind_of_failure(
     first, later = ("memory", "crash") if memory_first else ("crash", "memory")
     assert levels[first] == ["WARNING"]
     assert len(levels[later]) >= 2 and levels[later][0] == "WARNING" and set(levels[later][1:]) == {"INFO"}
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_dedup_reports_the_fallback_of_a_resplit_without_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Identical rows cannot be split: the run that tried is reported all the same."""
+    x = np.repeat(blobs(1, 1), 600, axis=0)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    report = dedup(x, num_clusters=1, max_cluster_size=100, device="gpu", gpu_threshold=0, cpu_fallback=True)
+    assert report.kept == [0]
+    assert report.info["resplits"] == 0
+    assert report.backend == "cpu"
+    assert report.info["check_device"] == "cpu"
+    assert report.info["fallback_code"] == "gpu_error"
+    assert "HIP error" in report.info["fallback_reason"]
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_dedup_reports_a_later_resplit_without_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first fit ran without a fallback; the only re-split falls back and makes no progress."""
+    x = np.concatenate([np.repeat(row[None], 300, axis=0) for row in np.eye(2, 16, dtype=np.float32)])
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    real = _backend.fit
+    fits: list[int] = []
+
+    def first_on_cpu(*args: Any, **kwargs: Any) -> _backend.FitOutput:
+        fits.append(1)
+        return real(*args, **({**kwargs, "device": "cpu"} if len(fits) == 1 else kwargs))
+
+    monkeypatch.setattr(_backend, "fit", first_on_cpu)
+    report = dedup(x, num_clusters=2, max_cluster_size=100, device="auto", gpu_threshold=0)
+    assert len(report.kept) == 2
+    assert report.info["resplits"] == 0
+    assert report.info["fallback_code"] == "gpu_error"
+
+
+@pytest.mark.gpu
+def test_dedup_checks_a_pile_on_the_gpu_that_clustered_it() -> None:
+    x = np.repeat(blobs(1, 1), 600, axis=0)
+    report = dedup(x, num_clusters=1, max_cluster_size=100, device="gpu")
+    assert (report.backend, report.info["check_device"]) == ("gpu", "gpu")
+    assert report.info["fallback_code"] is None
+    assert report.kept == dedup(x, num_clusters=1, max_cluster_size=100, device="cpu").kept == [0]
+
+
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("step", ["leader", "components", "lookup"])
+def test_each_kind_of_check_failure_warns_once(
+    step: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Running out of GPU memory does not hide a later driver error of the same step."""
+    x = blobs(4, 30)
+    errors = iter(["HIP out of memory", "driver lost", "HIP out of memory", "driver lost"])
+
+    def fails(*args: object, **kwargs: object) -> None:
+        raise RuntimeError(next(errors))
+
+    run: Any = functools.partial(dedup, x, exact=True, grouping=step, device="gpu")
+    if step == "leader":
+        monkeypatch.setattr(_dedup_core._GpuSims, "__init__", fails)
+    elif step == "components":
+        monkeypatch.setattr(_blocks, "BlockSimilarities", _failing_on_gpu(_blocks.BlockSimilarities, fails))
+    else:
+        labels = np.repeat(np.arange(4), 30)
+        blocking = (labels, np.stack([x[labels == c].mean(axis=0) for c in range(4)]))
+        run = functools.partial(connected_pairs, x, 0.9, blocking=blocking, device="gpu")
+        monkeypatch.setattr(_backend, "nearest_centroids", _failing_on_gpu(_backend.nearest_centroids, fails))
+    monkeypatch.setattr(_backend, "gpu_problem", lambda device: None)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    codes = []
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        for _ in range(4):
+            codes.append(run().info["check_fallback_code"])
+    assert codes == ["gpu_memory", "gpu_error"] * 2
+    told = [r.getMessage() for r in caplog.records if "using the CPU" in r.getMessage()]
+    assert len(told) == 2 and "out of memory" in told[0] and "driver lost" in told[1]
+
+
+def _failing_on_gpu(real: Any, fails: Any) -> Any:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return fails() if "gpu" in (kwargs.get("device"), kwargs.get("backend")) else real(*args, **kwargs)
+
+    return call
 
 
 def test_dedup_check_fallback_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:

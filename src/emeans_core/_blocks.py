@@ -341,9 +341,12 @@ def scan_pairs(
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same groups
                 host_memory = _backend.host_memory_message(error)
                 if host_memory is None:
-                    _backend.warn_once(f"gpu-components:{op}", "GPU pair check failed (%s); using the CPU", error)
+                    code = _backend.check_error_code(error)
+                    _backend.warn_once(
+                        f"gpu-components:{op}:{code}", "GPU pair check failed (%s); using the CPU", error
+                    )
                     if notes is not None:
-                        notes["check_fallback_code"] = _backend.check_error_code(error)
+                        notes["check_fallback_code"] = code
                         notes["check_fallback_reason"] = f"GPU pair check failed ({type(error).__name__}: {error})"
             _backend.release_gpu_memory()  # outside the except block, whose traceback holds the check's tensors
             if host_memory is not None:  # the CPU needs as much
