@@ -477,9 +477,10 @@ list.
   | 100,000 × 100 | 11.5 s | 10.2 s | 1.58 s | 0.215 s |
 
   What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
-  0.2%). On synthetic, well separated clusters with `k` equal to their number (1,024 to 100,000 rows, d=384, 30
-  seeds), `"sample"` ended 0.6% to 17% higher on average, and at `k` twice that number about the same. So keep the
-  default when the data has distinct groups and `k` is close to their number; for repeated GPU fits of embeddings
+  0.2%). On synthetic, well separated clusters (1,024 to 100,000 rows, d=384, 30 seeds), `"sample"` ended 0.6% to
+  17% higher on average with `k` equal to their number, 0.5% to 2.2% higher with half as many, and about the same
+  with twice as many. So use k-means++ when the data has distinct groups and `k` is at most about their number: it
+  is the default up to `n × k = 1e7`, above that pass `init="k-means++"`. For repeated GPU fits of embeddings
   without such groups, try `init="sample"` and compare.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
