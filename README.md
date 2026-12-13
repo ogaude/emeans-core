@@ -465,6 +465,22 @@ list.
   otherwise; `nepochs=None` means 20 epochs for those small problems and 5 otherwise (e-means'
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
   compares these defaults with plain e-means.
+- k-means++ seeding runs on the CPU, also when the fit runs on the GPU, where it can take most of the time.
+  `init="sample"` skips it. Median of 10 fits with 0.2.7 (fp32, 20 epochs, text embeddings with d=768, 10-core
+  CPU, RX 9060 XT with Triton, warm process):
+
+  | Rows × clusters | CPU, k-means++ | CPU, `"sample"` | GPU, k-means++ | GPU, `"sample"` |
+  |---|---|---|---|---|
+  | 1,000 × 32 | 0.108 s | 0.104 s | 0.040 s | 0.036 s |
+  | 10,000 × 100 | 1.19 s | 1.10 s | 0.151 s | 0.050 s |
+  | 10,000 × 1,000 | 2.93 s | 2.08 s | 0.935 s | 0.104 s |
+  | 100,000 × 100 | 11.5 s | 10.2 s | 1.58 s | 0.215 s |
+
+  What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
+  0.2%). On synthetic, well separated clusters with `k` equal to their number (1,024 to 100,000 rows, d=384, 30
+  seeds), `"sample"` ended 0.6% to 17% higher on average, and at `k` twice that number about the same. So keep the
+  default when the data has distinct groups and `k` is close to their number; for repeated GPU fits of embeddings
+  without such groups, try `init="sample"` and compare.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
