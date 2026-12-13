@@ -490,6 +490,14 @@ def _gib(size: float) -> str:
 _BACKEND_DETAIL = {"native": "gpu-pytorch", "triton": "gpu-triton", "cute": "gpu-cute"}
 
 
+def _note_estimate(error: BaseException, estimate: int | None) -> None:
+    """Add the memory estimate of a GPU run to the error it raised, as a note: the traceback shows it, and the
+    error's type and message stay as they were. ``GpuMemoryError`` already has it."""
+    if estimate is not None and not isinstance(error, GpuMemoryError):
+        with contextlib.suppress(Exception):  # an error that takes no note is raised without one
+            error.add_note(f"emeans-core estimated that this GPU run needs {_gib(estimate)} ({estimate} bytes)")
+
+
 def _number(value: Any, cast: Callable[[Any], Any]) -> Any:
     """``cast(value)``, or ``None`` when missing or not convertible: a renamed engine field must never
     discard a finished run."""
@@ -800,6 +808,7 @@ def fit(
             memory_estimate = refused.estimate
         except Exception as error:
             if not allow_cpu:
+                _note_estimate(error, attempt.get("memory_estimate"))
                 raise
             if warn_cpu:
                 logger.log(level("gpu_error"), "GPU e-means failed (%s); falling back to the CPU backend", error)

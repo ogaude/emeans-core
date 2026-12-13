@@ -1105,3 +1105,35 @@ def test_real_gpu_fit_keeps_fp32_assignment_scores(spherical: bool, precision: s
     x = blobs(8, 400, dim=32, spread=0.2)
     out = fit(x, 8, spherical=spherical, device="gpu", precision=precision)
     _check_scores(out, x, spherical, atol=1e-4)  # FP32 even when training ran in bf16
+
+
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("device", ["auto", "gpu"])
+@pytest.mark.parametrize("estimate", [3 << 30, None])
+def test_a_gpu_error_is_raised_with_the_memory_estimate(
+    device: str, estimate: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller's error, untouched but for a note, when the CPU may not take over."""
+    error = RuntimeError("HIP out of memory")
+
+    def fit_gpu(*args: Any, attempt: dict[str, Any], **kwargs: Any) -> None:
+        attempt["memory_estimate"] = estimate
+        raise error
+
+    monkeypatch.setattr(_backend, "_fit_gpu", fit_gpu)
+    with pytest.raises(RuntimeError) as raised:
+        fit(blobs(2, 3), 2, spherical=True, device=device, gpu_threshold=0, cpu_fallback=False)
+    assert raised.value is error
+    assert (error.args, error.__cause__) == (("HIP out of memory",), None)
+    note = f"emeans-core estimated that this GPU run needs 3.00 GiB ({3 << 30} bytes)"
+    assert getattr(error, "__notes__", []) == ([note] if estimate else [])
+
+
+def test_the_memory_estimate_note_never_hides_the_error() -> None:
+    refused = GpuMemoryError("over the budget", 2, 1)
+    _backend._note_estimate(refused, 2)  # it has estimate_bytes
+    assert not hasattr(refused, "__notes__")
+    odd = RuntimeError("odd")
+    odd.__notes__ = "not a list"  # type: ignore[assignment]
+    _backend._note_estimate(odd, 2)  # add_note raises TypeError
+    assert odd.__notes__ == "not a list"
