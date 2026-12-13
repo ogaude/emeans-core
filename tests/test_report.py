@@ -286,31 +286,24 @@ def test_on_cpu_fallback_can_refuse_the_cpu_run(code: str, monkeypatch: pytest.M
     assert raised.value.__context__ is None
 
 
-def test_on_cpu_fallback_is_only_called_for_a_gpu_run_redone_on_the_cpu(
-    fake_gpu: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("fake_gpu")
+def test_on_cpu_fallback_is_not_called_without_a_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     told: list[Any] = []
-    options: dict[str, Any] = {
-        "spherical": True,
-        "gpu_threshold": 0,
-        "on_cpu_fallback": lambda *args: told.append(args),
-    }
+    options: dict[str, Any] = {"spherical": True, "on_cpu_fallback": lambda *args: told.append(args)}
     x = blobs(2, 3)
+    assert fit(x, 2, device="cpu", **options).info["fallback_code"] is None
+    assert fit(x, 2, device="auto", **options).info["fallback_code"] is None  # below the threshold
     monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
-    with pytest.raises(RuntimeError, match="HIP error"):
-        fit(x, 2, cpu_fallback=False, **options)
+    with pytest.raises(RuntimeError, match="HIP error"):  # the CPU is not allowed
+        fit(x, 2, gpu_threshold=0, cpu_fallback=False, **options)
     monkeypatch.setattr(_backend, "_fit_gpu", _failing_fit_gpu("gpu_error", []))
 
     def bad_seeds(*args: Any) -> None:
         raise _backend._SeedingFailed(ValueError("bad seed"))
 
     monkeypatch.setattr(_backend, "kmeans_plusplus", bad_seeds)
-    with pytest.raises(ValueError, match="bad seed"):
-        fit(x, 2, init="k-means++", **options)
-    fit(x, 2, device="cpu", init="sample", **options)
-    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
-    monkeypatch.setattr(_select, "detect_environment", lambda: dataclasses.replace(FAKE_ENV, gpu_available=False))
-    assert fit(x, 2, init="sample", **options).info["fallback_code"] == "no_gpu"
+    with pytest.raises(ValueError, match="bad seed"):  # not a GPU problem
+        fit(x, 2, gpu_threshold=0, init="k-means++", **options)
     assert told == []
 
 
@@ -346,57 +339,29 @@ def test_on_cpu_fallback_on_a_real_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     assert told == [("gpu_error", before)]  # nothing of the failed run is left on the GPU
 
 
+NO_GPU = dataclasses.replace(FAKE_ENV, gpu_available=False)
+
+
 @pytest.mark.usefixtures("fake_gpu")
 @pytest.mark.parametrize("device", ["auto", "gpu"])
-def test_on_cpu_fallback_is_called_for_a_gpu_that_fails_its_probe(
-    device: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("code", "env", "warning"),
+    [
+        ("no_gpu_backend", FAKE_ENV, "no GPU backend usable: "),  # the probe fails, for example on a full GPU
+        ("no_gpu", dataclasses.replace(NO_GPU, mismatch_reason="the GPU does not start"), "the GPU does not start"),
+        ("no_gpu", NO_GPU, None),
+        ("no_gpu", dataclasses.replace(NO_GPU, torch_importable=False), None),
+    ],
+)
+def test_on_cpu_fallback_is_called_when_no_gpu_can_be_used(
+    code: str,
+    env: _select.EnvInfo,
+    warning: str | None,
+    device: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A full GPU fails the probe of the selection, before any GPU run: a slow CPU run must not slip through."""
-    failed = _select.ProbeResult(False, None, "out of GPU memory")
-    monkeypatch.setattr(_select, "_run_probe", lambda *args: failed)
-    told: list[tuple[str, ...]] = []
-    x = blobs(2, 3)
-    options: dict[str, Any] = {"spherical": True, "device": device, "gpu_threshold": 0, "cpu_fallback": True}
-    with caplog.at_level(logging.WARNING, logger="emeans_core"):
-        for _ in range(2):
-            info = fit(x, 2, on_cpu_fallback=lambda *args: told.append(args), **options).info
-            assert info["fallback_code"] == "no_gpu_backend"
-            assert told.pop() == (info["fallback_code"], info["fallback_reason"])
-            assert not told
-        assert caplog.records == []  # instead of the selection's warning
-        fit(x, 2, **options)
-    assert ["no GPU backend usable" in r.getMessage() for r in caplog.records] == [True]  # as before without it
-
-    def refuse(code: str, reason: str) -> None:
-        raise LookupError(code)
-
-    monkeypatch.setattr(_backend, "_fit_cpu", lambda *args, **kwargs: pytest.fail("the CPU run started"))
-    with pytest.raises(LookupError, match="no_gpu_backend"):
-        fit(x, 2, on_cpu_fallback=refuse, **options)
-
-
-@pytest.mark.parametrize("device", ["auto", "gpu"])
-@pytest.mark.parametrize("cause", ["start-up", "hidden", "broken torch"])
-def test_on_cpu_fallback_is_called_for_a_gpu_that_pytorch_cannot_use(
-    cause: str, device: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The code is that of a machine without a GPU (``no_gpu``), but there is one: the selection warns."""
-
-    def current_device() -> int:
-        raise RuntimeError("driver lost")
-
-    version = types.SimpleNamespace(hip="7.2", cuda=None)
-    torch = types.SimpleNamespace(
-        __version__="2.14.0", version=version, cuda=types.SimpleNamespace(current_device=current_device)
-    )
-    monkeypatch.setattr(_select, "_device_nodes", lambda: (True, False))
-    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
-    if cause == "broken torch":
-        env = _select.EnvInfo(False, False, False, False, mismatch_reason="PyTorch is installed but ...")
-    else:
-        env = _select._torch_environment(torch, cause == "start-up", False)
-    assert env.gpu_available is False and env.mismatch_reason is not None
-    monkeypatch.setattr(_backend, "gpu_available", lambda: cause == "start-up")
+    monkeypatch.setattr(_select, "_run_probe", lambda *args: _select.ProbeResult(False, None, "out of GPU memory"))
     monkeypatch.setattr(_select, "detect_environment", lambda: env)
     told: list[tuple[str, ...]] = []
     x = blobs(2, 3)
@@ -404,33 +369,32 @@ def test_on_cpu_fallback_is_called_for_a_gpu_that_pytorch_cannot_use(
     with caplog.at_level(logging.WARNING, logger="emeans_core"):
         for _ in range(2):
             info = fit(x, 2, on_cpu_fallback=lambda *args: told.append(args), **options).info
-            assert info["fallback_code"] == "no_gpu"
+            assert info["fallback_code"] == code
             assert told.pop() == (info["fallback_code"], info["fallback_reason"])
-            assert env.mismatch_reason in info["fallback_reason"]
             assert not told
-        fit(x, 2, device="auto", spherical=True, on_cpu_fallback=lambda *args: told.append(args))
-        assert told == []  # below the threshold: never meant for a GPU
-        assert caplog.records == []
-        fit(x, 2, **options)
-    assert [r.getMessage() for r in caplog.records] == [f"{env.mismatch_reason}; using the CPU backend"]
+        assert caplog.records == []  # instead of the selection's warning
+        fit(x, 2, **options)  # logged as before without the function
+    assert [(warning or "") in r.getMessage() for r in caplog.records] == ([True] if warning else [])
+
+    def refuse(code: str, reason: str) -> None:
+        raise LookupError(code)
+
+    monkeypatch.setattr(_backend, "_fit_cpu", lambda *args, **kwargs: pytest.fail("the CPU run started"))
+    with pytest.raises(LookupError, match=code):
+        fit(x, 2, on_cpu_fallback=refuse, **options)
 
 
 @pytest.mark.usefixtures("fake_gpu")
-def test_on_cpu_fallback_is_not_called_for_the_code_of_a_given_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_select, "_run_probe", lambda *args: _select.ProbeResult(False, None, "out of GPU memory"))
-    given = _select.select_backend(n=6, k=2, gpu_threshold=0)
+def test_on_cpu_fallback_is_called_for_another_kind_of_gpu_and_a_given_backend() -> None:
     told: list[Any] = []
-    out = fit(blobs(2, 3), 2, spherical=True, backend=given, on_cpu_fallback=lambda *args: told.append(args))
-    assert out.info["fallback_code"] == "no_gpu_backend"
-    assert told == []
-
-
-@pytest.mark.usefixtures("fake_gpu")
-def test_on_cpu_fallback_is_not_called_for_a_gpu_of_another_kind() -> None:
-    told: list[Any] = []
-    options: dict[str, Any] = {"spherical": True, "cpu_fallback": True, "on_cpu_fallback": lambda *a: told.append(a)}
-    assert fit(blobs(2, 3), 2, device="rocm", **options).info["fallback_code"] == "no_gpu"  # the fake GPU is NVIDIA
-    assert told == []
+    options: dict[str, Any] = {"spherical": True, "on_cpu_fallback": lambda *args: told.append(args)}
+    x = blobs(2, 3)
+    info = fit(x, 2, device="rocm", cpu_fallback=True, **options).info  # the fake GPU is NVIDIA
+    assert info["fallback_code"] == "no_gpu"
+    assert told.pop() == (info["fallback_code"], info["fallback_reason"])
+    given = _select.Backend("cpu", "cpu", fallback_code="no_gpu_backend", fallback_reason="chosen before")
+    assert fit(x, 2, backend=given, **options).info["fallback_code"] == "no_gpu_backend"
+    assert told == [("no_gpu_backend", "chosen before")]
 
 
 def test_on_cpu_fallback_must_be_callable() -> None:

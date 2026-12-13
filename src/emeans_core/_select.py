@@ -568,7 +568,7 @@ def select_backend(
     gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
     rungs: Sequence[GpuRung] | None = None,
     warn: bool = True,
-    _cpu_warnings: list[str] | None = None,
+    _warn_cpu: bool = True,
 ) -> Backend:
     """Pick the backend for a run of ``n`` rows into ``k`` clusters.
 
@@ -583,8 +583,8 @@ def select_backend(
     rung failing (out of memory is not cached). With a GPU device, both raise ``RuntimeError``, as does
     a GPU of another kind than ``"rocm"`` asks for (errors
     from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
-    warnings, for a caller that already logged them in the same run. ``_cpu_warnings`` (private): a list
-    that takes the warning of a CPU choice instead of the log, each time: ``fit`` tells its ``on_cpu_fallback``.
+    warnings, for a caller that already logged them in the same run. ``_warn_cpu=False`` (private) silences
+    only those of a CPU choice, which ``fit`` gives to its ``on_cpu_fallback``.
     """
     _backend.check_device(device)
     if device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold):
@@ -601,8 +601,8 @@ def select_backend(
         if gpu:
             msg = f"device={device!r} was requested but no usable GPU: {detail}"  # as no_gpu_message
             raise RuntimeError(msg)
-        if warn and env.mismatch_reason is not None:
-            _warn_of_cpu("env:", env.mismatch_reason, _cpu_warnings)
+        if warn and _warn_cpu and env.mismatch_reason is not None:
+            _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
         return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"{detail}; used the CPU")
     reasons: list[str] = []
     failed: dict[str, str] = {}
@@ -630,16 +630,9 @@ def select_backend(
         msg = f"device={device!r} was requested but no GPU backend is usable: {detail}"
         raise RuntimeError(msg)
     text = f"no GPU backend usable: {detail}"
-    if warn:
-        _warn_of_cpu("select:", text, _cpu_warnings)
+    if warn and _warn_cpu:
+        _backend.warn_once("select:" + text, "%s; using the CPU backend", text)
     return Backend("cpu", "cpu", fallback_code="no_gpu_backend", fallback_reason=f"{text}; used the CPU")
-
-
-def _warn_of_cpu(key: str, text: str, held: list[str] | None) -> None:
-    if held is None:
-        _backend.warn_once(key + text, "%s; using the CPU backend", text)
-    else:
-        held.append(text)
 
 
 def _install_hint(rung: GpuRung, env: EnvInfo, failed: dict[str, str]) -> str | None:
