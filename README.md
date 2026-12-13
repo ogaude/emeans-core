@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.7). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.8). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -243,6 +243,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.5` | `l2_normalize(method="direct")` |
 | `>=0.2.6` | `unit_rows`, `find_probes` |
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
+| `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -264,6 +265,10 @@ Within 0.2, these releases can change the results of an unchanged call:
   With `num_clusters=1`, when the single cluster cannot be split (a pile of identical rows), `dedup` reports
   the clustering run that tried, and after a GPU run checks the rows on the GPU instead of the CPU: the same
   rows drop, but scores can differ in their last bits.
+
+**0.2.8** changes no result, but a report: on a machine without a usable GPU, large exact or blocked checks with
+`device="auto"` now have `info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem
+should ignore that one.
 
 **From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
 an AMD GPU warns once (use `"gpu"`), NaN or infinite values raise `ValueError` in the rows of `fit` and
