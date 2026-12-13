@@ -70,6 +70,10 @@ _LOOKUP_CHUNK = 16384
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
+KMEANS_PP_GPU_MIN_WORK = 1e6
+"""A GPU fit computes its k-means++ seeding on the GPU when ``n * k`` is at least this value: below, the CPU
+takes a few milliseconds, as little as the GPU."""
+
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in six
@@ -420,6 +424,7 @@ INFO_KEYS: tuple[str, ...] = (
     "engine",
     "assignment_backend",
     "init",
+    "seeding_device",
     "nepochs",
     "batch_size",
     "alpha0",
@@ -543,6 +548,93 @@ def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
     return centers
 
 
+def _seeding_bytes(n: int, d: int, k: int) -> int:
+    """GPU memory ``kmeans_plusplus_gpu`` needs: the FP32 rows, per row and candidate the FP32 product and up to
+    four FP64 values, per row five more, and the BLAS workspace."""
+    trials = 2 + int(np.log(k))
+    return 4 * n * d + n * (36 * trials + 40) + _LABEL_FIXED_BYTES_OTHER
+
+
+def kmeans_plusplus_gpu(torch: Any, x: np.ndarray, k: int, seed: int) -> np.ndarray:
+    """``kmeans_plusplus`` on the GPU, with the same random draws. The GPU rounds products and sums
+    differently, so a candidate row, or the best of two nearly equal ones, can differ from the CPU's."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    trials = 2 + int(np.log(k))
+    rows = sq = closest = uniforms = picks = potentials = cumulative = candidates = dist = sums = best = None
+    try:
+        with torch.no_grad():
+            sq = torch.from_numpy(np.einsum("ij,ij->i", x, x, dtype=np.float64)).to("cuda")
+            rows = torch.from_numpy(x).to("cuda")
+            first = int(rng.integers(n))
+            uniforms = torch.from_numpy(rng.random((k - 1, trials))).to("cuda")
+            picks = torch.full((k,), first, dtype=torch.int64, device="cuda")
+            potentials = torch.empty(k, dtype=torch.float64, device="cuda")
+            closest = (sq + sq[first] - 2.0 * (rows @ rows[first]).double()).clamp_(min=0.0)
+            potentials[0] = closest.sum()
+            for c in range(1, k):  # nothing is read back inside the loop
+                cumulative = torch.cumsum(closest, 0)
+                candidates = torch.searchsorted(cumulative, uniforms[c - 1] * cumulative[-1]).clamp_(max=n - 1)
+                dist = (rows[candidates] @ rows.T).double().mul_(-2.0).add_(sq).add_(sq[candidates][:, None])
+                dist = torch.minimum(dist.clamp_(min=0.0), closest)
+                sums = dist.sum(dim=1)
+                best = torch.argmin(sums)
+                picks[c], potentials[c] = candidates[best], sums[best]
+                closest = dist[best].clone()  # not a view, which would keep every candidate's distances
+            chosen, left = picks.cpu().numpy(), potentials.cpu().numpy()
+    finally:
+        # an error's traceback would keep them on the GPU
+        del rows, sq, closest, uniforms, picks, potentials, cumulative, candidates, dist, sums, best
+        release_gpu_memory()
+    covered = np.flatnonzero(left[:-1] <= 0.0)
+    if len(covered):  # every row coincides with a centre from there on: the rows the CPU would take
+        start = int(covered[0]) + 1
+        rng = np.random.default_rng(seed)
+        rng.integers(n)
+        rng.random((start - 1, trials))
+        for c in range(start, k):
+            chosen[c] = rng.integers(n, size=trials)[0]
+    seeds: np.ndarray = x[chosen]
+    return seeds
+
+
+class _KmeansPlusPlusSeeds:
+    """The k-means++ seeds of one ``fit``, computed once: a CPU fallback reuses those of the GPU run that failed."""
+
+    def __init__(self, x: np.ndarray, k: int, seed: int) -> None:
+        self._args = (x, k, seed)
+        self._seeds: np.ndarray | None = None
+        self.device: str | None = None
+        """Where they were computed, once they are."""
+
+    def __call__(self) -> np.ndarray:
+        if self._seeds is None:
+            self._seeds = kmeans_plusplus(*self._args)
+            self.device = "cpu"
+        return self._seeds
+
+    def on_gpu(self, torch: Any, memory_fraction: float, training_bytes: int | None) -> None:
+        """Compute them on the GPU when it has room, so that ``__call__`` returns those. Otherwise, and when it
+        fails, nothing is kept and ``__call__`` uses the CPU: seeding never fails a GPU fit."""
+        x, k, seed = self._args
+        try:
+            if fp32_matmul_reduced(torch):
+                logger.debug("k-means++ seeding on the CPU: PyTorch is set to reduced-precision matrix products")
+                return
+            # The BLAS workspace stays allocated after the seeding: training must still fit next to it.
+            need = max(_seeding_bytes(len(x), x.shape[1], k), (training_bytes or 0) + _LABEL_FIXED_BYTES_OTHER)
+            room = memory_fraction * _free_gpu_bytes(torch)
+            if need > room:
+                logger.info(
+                    "k-means++ seeding on the CPU: it needs %s of GPU memory, %s allowed", _gib(need), _gib(room)
+                )
+                return
+            self._seeds = kmeans_plusplus_gpu(torch, x, k, seed)
+            self.device = "gpu"
+        except Exception as error:
+            logger.info("k-means++ seeding on the GPU failed (%s: %s); using the CPU", type(error).__name__, error)
+
+
 def resolve_init(init: str, n: int, k: int) -> str:
     if init not in INITS:
         msg = f"init must be one of {INITS}, got {init!r}"
@@ -642,7 +734,9 @@ def fit(
     last pass over every row: ``nepochs`` below 1, or a ``max_points_per_centroid`` subset smaller than
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
-    otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
+    otherwise with e-means' own seeded sample of ``k`` rows. A GPU run computes the k-means++ seeding on the GPU
+    when ``n * k >= KMEANS_PP_GPU_MIN_WORK``, it fits in memory and ``deterministic`` is off, and otherwise on the
+    CPU (``info["seeding_device"]``); the two can pick different rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
@@ -752,6 +846,7 @@ def fit(
         nepochs = SMALL_NEPOCHS if small else 5.0
     x = np.ascontiguousarray(x, dtype=np.float32)
     seeds: Callable[[], np.ndarray | None]  # called after the GPU memory check: k-means++ can be slow
+    kmeanspp: _KmeansPlusPlusSeeds | None = None
     if _init_centroids is not None:
         given = np.ascontiguousarray(_init_centroids, dtype=np.float32)
         if given.shape != (k, d) or not np.isfinite(given).all():
@@ -761,8 +856,11 @@ def fit(
         seeds = lambda: given  # noqa: E731
     else:
         init_label = resolve_init(init, n, k)
-        # cached: a CPU fallback reuses the seeds of the GPU run that failed
-        seeds = functools.cache(lambda: kmeans_plusplus(x, k, seed) if init_label == "k-means++" else None)
+        if init_label == "k-means++":
+            seeds = kmeanspp = _KmeansPlusPlusSeeds(x, k, seed)
+        else:
+            seeds = lambda: None  # noqa: E731
+    gpu_seeding = kmeanspp is not None and not deterministic and float(n) * float(k) >= KMEANS_PP_GPU_MIN_WORK
     options: dict[str, Any] = {
         "spherical": spherical,
         "seed": seed,
@@ -788,6 +886,7 @@ def fit(
                 memory_strict=bool(gpu_memory_strict),
                 attempt=attempt,
                 seeds=seeds,
+                seed_on_gpu=kmeanspp.on_gpu if kmeanspp is not None and gpu_seeding else None,
                 **options,
             )
         except _SeedingFailed as failed:
@@ -810,6 +909,7 @@ def fit(
             memory_estimate = attempt.get("memory_estimate")
         else:
             out.info["init"] = init_label
+            out.info["seeding_device"] = None if kmeanspp is None else kmeanspp.device
             out.info["labels"] = labels
             out.info["rung"] = backend.name
             out.info["selection_note"] = backend.fallback_reason
@@ -824,6 +924,7 @@ def fit(
         )
     out = _fit_cpu(x, k, init_centroids=seeds(), **options)
     out.info["init"] = init_label
+    out.info["seeding_device"] = None if kmeanspp is None else kmeanspp.device
     out.info["labels"] = labels
     out.info["memory_estimate_bytes"] = memory_estimate
     if fallback is not None:
@@ -957,6 +1058,7 @@ def _fit_gpu(
     nepochs: float,
     deterministic: bool,
     seeds: Callable[[], np.ndarray | None] | None = None,
+    seed_on_gpu: Callable[[Any, float, int | None], None] | None = None,
     unused_threshold: float,
     max_points_per_centroid: int | None = None,
     assignment_backend: str | None = None,
@@ -1021,6 +1123,8 @@ def _fit_gpu(
         estimate = check()
         if attempt is not None:  # what the CPU fallback reports if training then fails
             attempt["memory_estimate"] = estimate
+        if seed_on_gpu is not None:
+            seed_on_gpu(torch, memory_budget[0], estimate)
         try:
             init_centroids = None if seeds is None else seeds()
         except Exception as error:

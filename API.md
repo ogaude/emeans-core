@@ -85,7 +85,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `nepochs` | `None` | e-means passes, a positive number, can be fractional (see `fit`); `None`: 20 when `n * k <= 1e7`, else 5 |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
 | `seed` | `1234` | e-means seed |
-| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
+| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training, and (from 0.2.8) compute k-means++ seeding on the CPU |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
 | `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
 | `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
@@ -339,7 +339,7 @@ whatever `precision` training used (see `labels`).
 | `device` | `"auto"` | `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a GPU device: `"gpu"`, `"rocm"`, `"cuda"` |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"` (a BF16 cast centred on the first 100,000 rows). Falls back to FP32 with a warning on the CPU, and where the GPU path cannot run it (e.g. `"bf16-centered"` with `spherical=True` without emeans-rocm, or values beyond the fp16 range) |
 | `nepochs` | `None` | e-means passes, a positive number; `None`: 20 when `n * k <= 1e7`, else 5. A fractional value runs its partial pass before the last one, which covers every training row (2.5: full, half, full); below 1, the only pass is partial. `info["recipe"]["epoch_rows"]` lists the rows of each pass |
-| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
+| `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training, and (from 0.2.8) compute k-means++ seeding on the CPU |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU only when `n * k` reaches it |
 | `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`) |
 | `cpu_fallback` | `None` | Whether a GPU problem may send the run to the CPU instead of raising: the GPU run raising, a memory refusal, or (a GPU device) no usable GPU of that kind, such as an NVIDIA GPU with `"rocm"`. `None`: `True` only for `"auto"` (so `False` for a GPU device, and for `"cpu"` with a GPU `backend`). Under `"auto"`, a run without a usable GPU runs on the CPU whatever this is |
@@ -386,6 +386,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
 | `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
 | `init` | `"k-means++"` or `"sample"` |
+| `seeding_device` | New in 0.2.8. Where the k-means++ seeding ran: `"gpu"` (a GPU run with `n * k >= 1e6`, without `deterministic=True`, when it fits in GPU memory) or `"cpu"`; `None` without k-means++. `"gpu"` on a CPU run means that the GPU run failed after it, and its seeds were reused |
 | `nepochs`, `batch_size`, `alpha0`, `n_splits`, `imbalance` | e-means' recipe and final statistics |
 | `recipe` | e-means' full recipe (a dict) |
 | `unused_threshold` | The revival threshold used |
@@ -396,7 +397,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `rung` | GPU runs: the rung of the GPU ladder that ran (e.g. `"rocm-triton"`, `"native"`) |
 | `selection_note` | GPU runs: set when the stock faiss engine ran because the emeans-rocm rungs failed, or a native rung ran because `rocm-triton` failed its probe on ROCm; else `None` |
 | `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
-| `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
+| `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`). Not the k-means++ seeding, which uses the GPU only when it fits (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
 | `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, from 0.2.7 a warning on the `emeans_core` logger also says why before each CPU run, unless `fit` has an `on_cpu_fallback` (in `dedup`, the first one of each code in a call; its other re-splits log at INFO level) |
 

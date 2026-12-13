@@ -334,7 +334,8 @@ def dedup(
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
             (k-means++ when ``n * k <= 1e7``).
         seed: e-means seed.
-        deterministic: On a GPU, request PyTorch deterministic algorithms while training.
+        deterministic: On a GPU, request PyTorch deterministic algorithms while training, and compute k-means++
+            seeding on the CPU.
         gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
             ``n * k``, or ``n * n`` with ``exact=True``.
         block_size: Rows compared per matrix product; bounds peak memory, not which rows drop.

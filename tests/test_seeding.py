@@ -1,0 +1,141 @@
+"""k-means++ seeding on the GPU: when it is used, what it falls back to, and that it seeds as the CPU does."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import numpy as np
+import pytest
+
+from emeans_core import _backend, dedup, fit
+from tests.conftest import blobs
+
+
+def _ready(monkeypatch: pytest.MonkeyPatch, *, free: int = 1 << 40, reduced: bool = False) -> None:
+    monkeypatch.setattr(_backend, "fp32_matmul_reduced", lambda torch: reduced)
+    monkeypatch.setattr(_backend, "_free_gpu_bytes", lambda torch: free)
+
+
+def _offered(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, k: int, **options: Any) -> bool:
+    """Whether ``fit`` lets its GPU run seed on the GPU."""
+    offers: list[bool] = []
+
+    def fit_gpu(*args: Any, seed_on_gpu: Any, **kwargs: Any) -> None:
+        offers.append(seed_on_gpu is not None)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(_backend, "_fit_gpu", fit_gpu)
+    with pytest.raises(RuntimeError, match="stop here"):
+        fit(x, k, spherical=True, device="gpu", **options)
+    return offers == [True]
+
+
+@pytest.mark.usefixtures("fake_gpu")
+def test_fit_offers_gpu_seeding_from_the_threshold_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = blobs(10, 10)
+    assert not _offered(monkeypatch, x, 10)  # n * k = 1000
+    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_WORK", 1000)
+    assert _offered(monkeypatch, x, 10)
+    assert not _offered(monkeypatch, x, 9)
+    assert not _offered(monkeypatch, x, 10, deterministic=True)
+    assert not _offered(monkeypatch, x, 10, init="sample")
+    assert not _offered(monkeypatch, x, 10, _init_centroids=x[:10])
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [("no room", "it needs"), ("no room to train", "it needs"), ("fails", "HIP out of memory"), ("tf32", "reduced")],
+)
+def test_the_cpu_seeds_when_the_gpu_cannot(
+    case: str, message: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    x = blobs(10, 10)
+    need = _backend._seeding_bytes(len(x), x.shape[1], 10)
+    _ready(monkeypatch, free=need - 1 if case == "no room" else 2 * need, reduced=case == "tf32")
+
+    def on_gpu(*args: Any) -> np.ndarray:
+        assert case == "fails"
+        raise RuntimeError("HIP out of memory")
+
+    monkeypatch.setattr(_backend, "kmeans_plusplus_gpu", on_gpu)
+    seeds = _backend._KmeansPlusPlusSeeds(x, 10, 3)
+    with caplog.at_level(logging.DEBUG, logger="emeans_core"):
+        seeds.on_gpu(None, 1.0, 2 * need if case == "no room to train" else None)
+    assert seeds.device is None
+    assert np.array_equal(seeds(), _backend.kmeans_plusplus(x, 10, 3))
+    assert seeds.device == "cpu"
+    assert message in caplog.text
+    assert max(r.levelno for r in caplog.records) <= logging.INFO
+
+
+def test_gpu_seeds_are_kept_for_a_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = blobs(10, 10)
+    _ready(monkeypatch, free=_backend._seeding_bytes(len(x), x.shape[1], 10))  # just enough
+    monkeypatch.setattr(_backend, "kmeans_plusplus_gpu", lambda torch, x, k, seed: x[:k])
+    monkeypatch.setattr(_backend, "kmeans_plusplus", lambda *args: pytest.fail("seeded twice"))
+    seeds = _backend._KmeansPlusPlusSeeds(x, 10, 3)
+    seeds.on_gpu(None, 1.0, None)
+    assert seeds.device == "gpu"
+    assert np.array_equal(seeds(), x[:10])
+
+
+def test_the_cpu_report_says_where_the_seeding_ran() -> None:
+    x = blobs(10, 10)
+    assert fit(x, 10, spherical=True, device="cpu").info["seeding_device"] == "cpu"
+    assert fit(x, 10, spherical=True, device="cpu", init="sample").info["seeding_device"] is None
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("per_cluster", "clusters", "k"), [(50, 20, 1), (50, 20, 2), (50, 20, 20), (20, 50, 100)])
+def test_gpu_seeding_picks_the_cpu_rows(per_cluster: int, clusters: int, k: int) -> None:
+    import torch
+
+    x = blobs(clusters, per_cluster, dim=64)
+    for seed in range(3):
+        got = _backend.kmeans_plusplus_gpu(torch, x, k, seed)
+        assert got.dtype == np.float32 and got.flags.c_contiguous
+        assert np.array_equal(got, _backend.kmeans_plusplus(x, k, seed))
+
+
+@pytest.mark.gpu
+def test_gpu_seeding_with_fewer_distinct_rows_than_clusters() -> None:
+    """Exact distances: once every distinct row is a centre, the remaining picks are the CPU's too."""
+    import torch
+
+    x = np.ascontiguousarray(np.tile(np.eye(8, 16, dtype=np.float32), (50, 1)))
+    for seed in range(5):
+        got = _backend.kmeans_plusplus_gpu(torch, x, 30, seed)
+        assert len(np.unique(got, axis=0)) == 8
+        assert np.array_equal(got, _backend.kmeans_plusplus(x, 30, seed))
+
+
+@pytest.mark.gpu
+def test_gpu_seeding_repeats_and_fits_its_memory_estimate() -> None:
+    import torch
+
+    x = np.random.default_rng(0).normal(size=(20_000, 64)).astype(np.float32)
+    first = _backend.kmeans_plusplus_gpu(torch, x, 60, 1)  # the BLAS workspace torch keeps is not counted below
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    assert np.array_equal(first, _backend.kmeans_plusplus_gpu(torch, x, 60, 1))
+    peak = torch.cuda.max_memory_allocated() - before
+    assert peak <= _backend._seeding_bytes(20_000, 64, 60) - _backend._LABEL_FIXED_BYTES_OTHER
+    assert torch.cuda.memory_allocated() == before
+
+
+@pytest.mark.gpu
+def test_a_gpu_fit_seeds_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = blobs(100, 100, dim=64)
+    out = fit(x, 100, spherical=True, device="gpu")
+    assert (out.backend, out.info["init"], out.info["seeding_device"]) == ("gpu", "k-means++", "gpu")
+    assert fit(x, 99, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # below 1e6
+    assert fit(x, 100, spherical=True, device="cpu").info["seeding_device"] == "cpu"
+    assert dedup(x, num_clusters=100, device="gpu").backend == "gpu"
+
+    def broken(*args: Any) -> None:
+        raise RuntimeError("HIP out of memory")
+
+    monkeypatch.setattr(_backend, "kmeans_plusplus_gpu", broken)
+    out = fit(x, 100, spherical=True, device="gpu")  # the CPU may not train, but it seeds
+    assert (out.backend, out.info["seeding_device"], out.info["fallback_code"]) == ("gpu", "cpu", None)

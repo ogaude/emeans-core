@@ -340,7 +340,9 @@ def backend(records: list[dict[str, Any]]) -> list[str]:
         "e-means fit alone (`_backend.fit`, fp32, spherical, `k = round(sqrt(n))`, default `init` and "
         '`nepochs`), warm process. This is what the `device="auto"` threshold (`n * k >= 1e6`) is '
         "chosen from. Up to `n * k = 1e7` the defaults seed with k-means++ and run 20 epochs, above it "
-        "e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000.",
+        "e-means' sampled seeds and 5 epochs: hence the faster fits at 50,000 rows than at 20,000. "
+        "From 0.2.8, GPU fits seed with k-means++ on the GPU from `n * k = 1e6`: the GPU times of rows measured with "
+        "an earlier version, seeded on the CPU, are higher than they would be now.",
         "",
     ]
     note_at = len(out)
