@@ -364,7 +364,8 @@ def dedup(
         ids: One id per row; errors then name ids instead of row indexes.
         exact: Compare every pair, whatever the size (no clustering; ``n * n`` similarities, in
             blocks). The check runs on the GPU with a GPU ``device``, a GPU ``backend``, or
-            ``device="auto"`` when torch sees a GPU and ``n * n >= gpu_threshold``.
+            ``device="auto"`` when ``n * n >= gpu_threshold`` and a GPU is usable; when none is, the CPU
+            runs it and ``info["check_fallback_code"]`` is ``"no_gpu"``.
         cluster_size: Target rows per blocking cluster: ``num_clusters = round(n / cluster_size)``
             (at least 1). Not with ``num_clusters``.
         blocking: Precomputed ``(labels, centroids)``: each row's cluster id in ``[0, k)`` and the
@@ -700,7 +701,8 @@ def choose_check_device(
 ) -> None:
     """Set ``info["check_device"]``: where the duplicate check runs when no clustering chose a
     device (exact or given blocking). A GPU ``device`` without a usable GPU of that kind raises, as in ``fit``,
-    unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why)."""
+    unless ``cpu_fallback=True`` (then the CPU runs it and ``check_fallback_reason`` says why). With ``"auto"``,
+    work at or above ``gpu_threshold`` without a usable GPU is reported the same way."""
     if device in _backend.GPU_DEVICES:
         problem = _backend.gpu_problem(device)
         if problem is None:
@@ -712,9 +714,14 @@ def choose_check_device(
         _backend.warn_once(f"no-gpu:{op}", "%s; %s runs on the CPU", msg, CHECK_NAMES[op])
         info["check_device"] = "cpu"
         info["check_fallback_code"] = "no_gpu"
-        info["check_fallback_reason"] = msg.split(" was requested but ", 1)[-1]
-    elif device == "auto" and work >= gpu_threshold and _backend.gpu_usable():
-        info["check_device"] = "gpu"
+        info["check_fallback_reason"] = _backend.fallback_detail(msg)
+    elif device == "auto" and work >= gpu_threshold:
+        if _backend.gpu_usable():
+            info["check_device"] = "gpu"
+            return
+        info["check_device"] = "cpu"
+        info["check_fallback_code"] = "no_gpu"
+        info["check_fallback_reason"] = _backend.no_gpu_reason()
     else:
         info["check_device"] = "cpu"
 

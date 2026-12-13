@@ -15,6 +15,15 @@ the minor version.
   without a GPU included. If it raises, the CPU run does not start and `fit` raises that error. Without it,
   nothing changes.
 
+### Changed
+
+- `dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs` with `device="auto"` say when they use the CPU
+  because no GPU is usable, as `fit` does: when the work reaches `gpu_threshold`, `info["check_fallback_code"]` is
+  `"no_gpu"` and `info["check_fallback_reason"]` says why. When a GPU seems present but cannot be used (hidden, not
+  started by PyTorch, a PyTorch build for something else), the reason is also logged as a warning, once per process
+  for `fit` and these checks together. Before, only `info["check_device"]` told. Machines without a GPU get the two
+  `info` keys and no warning. The rows that drop, groups and scores are the same.
+
 ## [0.2.7] - 2026-12-13
 
 ### Changed

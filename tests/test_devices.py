@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import logging
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import numpy as np
 import pytest
 
-from emeans_core import BlockSimilarities, _backend, _select, dedup, fit, nearest_centroids, select_backend
+from emeans_core import (
+    BlockSimilarities,
+    _backend,
+    _select,
+    connected_pairs,
+    dedup,
+    fit,
+    nearest_centroids,
+    select_backend,
+)
 from tests.conftest import FAKE_ENV, blobs
 
 ROCM_ENV = _select.EnvInfo(
@@ -156,3 +169,71 @@ def test_the_deprecation_raises_every_time_under_error(monkeypatch: pytest.Monke
         for _ in range(2):
             with pytest.raises(FutureWarning):
                 select_backend(device="cuda", n=10, k=2, rungs=RUNGS)
+
+
+_HIDDEN = "PyTorch sees no GPU; HIP_VISIBLE_DEVICES='' hides it"
+
+
+def _checks(x: np.ndarray) -> dict[str, Callable[..., Any]]:
+    """The checks that choose their own device, each of work 60 * 60 or 60 * 3."""
+    blocking = (np.repeat(np.arange(3), 20), x[::20])
+    return {
+        "exact": functools.partial(dedup, x, exact=True),
+        "blocking": functools.partial(dedup, x, blocking=blocking),
+        "pairs": functools.partial(connected_pairs, x, 0.9),
+        "pairs, blocking": functools.partial(connected_pairs, x, 0.9, blocking=blocking),
+    }
+
+
+@pytest.mark.parametrize("reason", [_HIDDEN, None])
+@pytest.mark.parametrize("check", ["exact", "blocking", "pairs", "pairs, blocking"])
+def test_auto_checks_say_that_no_gpu_is_usable(
+    check: str, reason: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Reported each time from the threshold up, as ``fit`` does; logged once, when there is a reason."""
+    _env(monkeypatch, _select.EnvInfo(True, False, False, False, mismatch_reason=reason))
+    x = blobs(3, 20)
+    run = _checks(x)[check]
+    work = 180 if "blocking" in check else 3600
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        below = run(gpu_threshold=work + 1).info
+        on_cpu = run(gpu_threshold=0, device="cpu").info
+        assert "check_fallback_code" not in below and "check_fallback_reason" not in below
+        assert "check_fallback_code" not in on_cpu
+        assert caplog.records == []
+        for _ in range(2):
+            info = run(gpu_threshold=work).info
+            assert (info["check_device"], info["check_fallback_code"]) == ("cpu", "no_gpu")
+            assert info["check_fallback_reason"] == f"no usable GPU: {reason or 'no GPU visible to PyTorch'}"
+        fitted = fit(x, 3, spherical=True, gpu_threshold=0).info
+    assert fitted["fallback_code"] == "no_gpu"
+    told = [r.getMessage() for r in caplog.records]
+    assert told == ([f"{reason}; using the CPU backend"] if reason else [])  # once for the checks and ``fit``
+
+
+def test_auto_checks_report_the_same_result_as_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, _select.EnvInfo(False, False, False, False))
+    for run in _checks(blobs(3, 20)).values():
+        auto, cpu = run(gpu_threshold=0), run(device="cpu")
+        assert auto.info.pop("check_fallback_code") == "no_gpu"
+        assert auto.info.pop("check_fallback_reason")
+        for field in dataclasses.fields(auto):
+            np.testing.assert_equal(getattr(auto, field.name), getattr(cpu, field.name))
+
+
+def test_a_given_backend_is_not_a_fallback_of_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, _select.EnvInfo(True, False, False, False, mismatch_reason=_HIDDEN))
+    given = _select.select_backend(n=60, k=60, gpu_threshold=0)
+    info = dedup(blobs(3, 20), exact=True, gpu_threshold=0, backend=given).info
+    assert info["check_device"] == "cpu" and "check_fallback_code" not in info
+
+
+def test_auto_checks_survive_a_failing_gpu_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode() -> _select.EnvInfo:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_select, "detect_environment", explode)
+    info = connected_pairs(blobs(3, 20), 0.9, gpu_threshold=0).info
+    assert (info["check_device"], info["check_fallback_code"]) == ("cpu", "no_gpu")
+    assert info["check_fallback_reason"] == "no usable GPU: no GPU visible to PyTorch"
