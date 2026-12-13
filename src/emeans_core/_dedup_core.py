@@ -317,9 +317,12 @@ def _by_row(
             except Exception as error:  # out of memory, broken driver...: the CPU gives the same answer
                 host_memory = _backend.host_memory_message(error)
                 if host_memory is None:
-                    _backend.warn_once("gpu-dedup", "GPU duplicate check failed (%s); using the CPU", error)
+                    error_code = _backend.check_error_code(error)
+                    _backend.warn_once(
+                        f"gpu-dedup:{error_code}", "GPU duplicate check failed (%s); using the CPU", error
+                    )
                     if notes is not None:
-                        notes["check_fallback_code"] = _backend.check_error_code(error)
+                        notes["check_fallback_code"] = error_code
                         notes["check_fallback_reason"] = f"GPU duplicate check failed ({type(error).__name__}: {error})"
             gpu = None  # the resolution pass runs on the CPU: free the uploaded rows before it
             if found is None:  # outside the except block, whose traceback holds the check's tensors

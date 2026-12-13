@@ -306,8 +306,8 @@ stay zero), so the same arguments give the probes `connected_pairs` uses, bit fo
 | `precision` | `"fp32"` | `"fp16"` (a GPU device only) finds the clusters in float16, as `connected_pairs`'s `neighbor_precision` |
 
 Unlike `nearest_centroids`, a GPU lookup that fails runs on the CPU, as it does in `connected_pairs`: with
-one warning per process, and a record at INFO level in the `emeans_core` log each time. Near-tied clusters can
-then differ from those of a GPU lookup. A lookup whose memory estimate exceeds the free GPU memory is still tried on
+one warning per process for each kind of failure, and a record at INFO level in the `emeans_core` log each time.
+Near-tied clusters can then differ from those of a GPU lookup. A lookup whose memory estimate exceeds the free GPU memory is still tried on
 the GPU, as `connected_pairs` does with a GPU `device` and the default `cpu_fallback`. GPU memory is released afterwards.
 An empty `(0, d)` `x` gives a `(0, m + 1)` result.
 

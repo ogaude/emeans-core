@@ -14,9 +14,10 @@ the minor version.
 - `fit` logs a warning before every CPU run that replaces a GPU run that failed or was over the memory budget.
   It did so for the first of each kind in a process only; later ones showed in `info` alone, after a CPU run
   that can take much longer than the GPU's. In its clustering, `dedup` warns once per call for each of the two
-  kinds, however many clusters it splits again. A duplicate check or neighbour-cluster lookup that moves to the
-  CPU still warns once per process for each function and kind of failure, and the message when no GPU is usable
-  still comes once per process.
+  kinds, however many clusters it splits again. The message when no GPU is usable still comes once per process.
+- A GPU duplicate check or neighbour-cluster lookup that fails and moves to the CPU warns once per process for
+  each function and kind of failure. Running out of GPU memory and any other error shared one warning, so the
+  second of them showed in `info["check_fallback_code"]` alone.
 - README.md, API.md, BENCHMARKS.md and docstrings were checked against the code, and wrong or unclear statements
   corrected; no behaviour changes. Among them: the order of exactly equal scores in `nearest_centroids` is not
   fixed, `BlockSimilarities` uses a C-contiguous float32 `x` without copying it, the leader rule compares most
@@ -27,12 +28,17 @@ the minor version.
 
 - `dedup`, `connected_pairs` and `find_probes` find the right neighbour clusters when the centroids given
   (`blocking`, or `find_probes`'s `centroids`) have extreme norms. Dividing them by a float32 norm overflowed
-  above 1.8e19 and lost precision from about 1e-21 down, without an error: multiplying 20 centroids by 1e19
+  above 1.8e19 and lost precision from about 1e-20 down, without an error: multiplying 20 centroids by 1e19
   changed the clusters of 1,993 of 2,000 rows, and by 1e-23, those of 1,781. Centroids whose norm overflows or is at
   most 1e-12 are now scaled first; the others keep their bits, and their results. `dedup(normalize=False)`
   scales the centroids of its own clustering the same way, so its drops can change when the raw rows have
-  norms of about 1e-21 or less. From there up to 1e-12, only last bits change, which matters only where two
-  clusters are nearly tied.
+  norms of about 1e-20 or less, or a little more: a centroid's norm is usually below that of its rows. From
+  there up to 1e-12, only last bits change, which matters only where two clusters are nearly tied.
+- `dedup` reports the clustering of a cluster it could not split further, such as a pile of identical rows.
+  When that run fell back to the CPU, `info["fallback_code"]` and `info["fallback_reason"]` did not say so, and
+  with a single starting cluster (`num_clusters=1`) the report had `backend="none"` and no clustering report.
+  In that last case the duplicate check now follows the clustering's device, as documented: after a GPU run it
+  runs on the GPU, where it used the CPU. The same rows drop; scores can differ in their last bits.
 
 ## [0.2.6] - 2026-12-11
 

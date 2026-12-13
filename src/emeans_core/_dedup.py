@@ -589,15 +589,15 @@ def _block(
             sub_k = min(len(rows), math.ceil(2 * len(rows) / s.max_cluster_size))
             sub = _fit(s, data[rows], sub_k, s.seed + 7919 * (round_ + 1) + int(c), warned)
             warned.add(sub.info.get("fallback_code"))
+            if backend == "none":  # num_clusters=1 but the batch was too large: clustering did run
+                backend, info = sub.backend, {**dict(sub.info), **info}
+            elif sub.info.get("fallback_code") and not info.get("fallback_code"):  # a re-split fell back
+                info["fallback_code"], info["fallback_reason"] = sub.info["fallback_code"], sub.info["fallback_reason"]
             sub_sizes = np.bincount(sub.labels, minlength=sub_k)
             if int(np.max(sub_sizes)) >= len(rows):  # no progress (e.g. identical vectors): compare in tiles
                 frozen.add(int(c))
                 continue
             splits += 1
-            if backend == "none":  # num_clusters=1 but the batch was too large: clustering did run
-                backend, info = sub.backend, {**dict(sub.info), **info}
-            elif sub.info.get("fallback_code") and not info.get("fallback_code"):  # a re-split fell back
-                info["fallback_code"], info["fallback_reason"] = sub.info["fallback_code"], sub.info["fallback_reason"]
             # sub-cluster 0 keeps id c; the others get new ids
             new_ids = np.concatenate([[c], np.arange(total, total + sub_k - 1)])
             labels[rows] = new_ids[sub.labels]
@@ -812,9 +812,10 @@ def _find_probes(
             what = "GPU neighbour-cluster lookup failed"
             if _backend.host_memory_message(error) is not None:
                 what = "the host ran out of memory during the GPU neighbour-cluster lookup"
-            _backend.warn_once(f"gpu-probes:{op}", "%s (%s); using the CPU", what, error)
+            code = _backend.check_error_code(error)
+            _backend.warn_once(f"gpu-probes:{op}:{code}", "%s (%s); using the CPU", what, error)
             info["check_device"] = "cpu"
-            info["check_fallback_code"] = _backend.check_error_code(error)
+            info["check_fallback_code"] = code
             info["check_fallback_reason"] = f"{what} ({type(error).__name__}: {error})"
         if near is None:  # outside the except block, whose traceback holds the lookup's tensors
             _backend.release_gpu_memory()
@@ -851,9 +852,9 @@ def find_probes(
     (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
     applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
     ``nearest_centroids``, a GPU lookup that fails runs on the CPU, as in ``connected_pairs``: with one warning
-    per process, and a log record at INFO level each time (near-tied clusters can then differ from a GPU
-    lookup's). One whose memory estimate exceeds the free GPU memory is still tried on the GPU, as
-    ``connected_pairs`` does with a GPU ``device``.
+    per process for each kind of failure, and a log record at INFO level each time (near-tied clusters can
+    then differ from a GPU lookup's). One whose memory estimate exceeds the free GPU memory is still tried on the GPU,
+    as ``connected_pairs`` does with a GPU ``device``.
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
