@@ -7,7 +7,7 @@ the minor version.
 
 ## [Unreleased]
 
-## [0.2.7] - 2026-12-12
+## [0.2.7] - 2026-12-13
 
 ### Changed
 
