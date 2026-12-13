@@ -117,7 +117,7 @@ print(json.dumps(env._gpu()))
 @pytest.mark.parametrize("broken", ["is_available", "get_device_properties", "device_count"])
 def test_the_manifest_survives_a_gpu_that_does_not_start(monkeypatch: pytest.MonkeyPatch, broken: str) -> None:
     def fail(*args: object) -> None:
-        raise RuntimeError("HIP error: no such device")
+        raise RuntimeError('HIP error\n  File "/srv/secret-project/run.py", line 11, in secret_step')
 
     cuda = types.SimpleNamespace(
         is_available=lambda: True, get_device_properties=lambda index: None, device_count=lambda: 1
@@ -127,7 +127,9 @@ def test_the_manifest_survives_a_gpu_that_does_not_start(monkeypatch: pytest.Mon
     torch.__spec__ = importlib.machinery.ModuleSpec("torch", None)
     torch.cuda, torch.version = cuda, types.SimpleNamespace(hip="10.1", cuda=None)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", torch)
-    gpu = env.collect_env()["gpu"]
+    manifest = env.collect_env()
+    gpu = manifest["gpu"]
     assert gpu["available"] is False
-    assert gpu["reason"] == "torch could not start the GPU: RuntimeError: HIP error: no such device"
+    assert gpu["reason"] == "torch could not start the GPU: RuntimeError"
+    assert "secret" not in json.dumps(manifest)  # torch's messages can quote the application's source
     assert gpu["torch_hip"] == "10.1"

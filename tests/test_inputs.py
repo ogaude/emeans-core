@@ -361,3 +361,18 @@ def test_l2_normalize_returns_input_without_values_empty() -> None:
     for shape in ((0,), (0, 0), (0, 4), (0, 3, 4)):
         got = l2_normalize(np.zeros(shape))
         assert (got.shape, got.dtype) == (shape, np.float32)
+
+
+def test_nearest_centroids_does_not_convert_a_list_to_see_whether_it_is_empty() -> None:
+    conversions: list[int] = []
+
+    class Rows(list):  # type: ignore[type-arg]
+        def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+            conversions.append(1)
+            return np.array(list(self), dtype=dtype)
+
+    x = np.eye(3, 4, dtype=np.float32)
+    assert nearest_centroids(Rows(x), x)[:, 0].tolist() == [0, 1, 2]  # type: ignore[arg-type]
+    assert len(conversions) == 1
+    with pytest.raises(ValueError, match="2-D matrix of rows"):
+        nearest_centroids(np.float32(1), x)  # type: ignore[arg-type]

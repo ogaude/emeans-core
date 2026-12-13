@@ -33,7 +33,7 @@ the minor version.
 ### Fixed
 
 - `python -m emeans_core.env` and `collect_env` no longer fail when PyTorch sees a GPU that it cannot start: the GPU
-  is given as not available, with the error as the reason.
+  is given as not available, with the type of the error as the reason.
 - `nearest_centroids` gives an empty result for input without rows whose dimension is not the centroids', such as
   `as_matrix([])`. It raised an `AssertionError` without a message on the CPU.
 

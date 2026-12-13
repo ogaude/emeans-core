@@ -130,7 +130,8 @@ def _gpu() -> dict[str, Any]:
         props = torch.cuda.get_device_properties(0)
         count = torch.cuda.device_count()
     except Exception as error:  # a GPU that torch sees but cannot start: the manifest is what a report needs then
-        gpu["reason"] = f"torch could not start the GPU: {type(error).__name__}: {error}"
+        # Not its message, which can quote the application's source: manifests are pasted into public issues.
+        gpu["reason"] = f"torch could not start the GPU: {type(error).__name__}"
         return gpu
     gpu.update(
         available=True,

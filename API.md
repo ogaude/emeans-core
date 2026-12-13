@@ -701,7 +701,7 @@ collect_env(alias=None, *, include_gpu=True, project=None, project_file=None, ex
 The sanitised platform manifest benchmark results carry (home directory, user and host name
 replaced). `alias` names the host (default: `EMEANS_HOST_ALIAS`, else `"unnamed"`);
 `include_gpu` queries torch for GPU facts (from 0.2.8, a GPU that torch sees but cannot start is given as not available,
-with the error in `reason`); `project` (a distribution name such as
+with the type of the error in `reason`; `backend_info()["gpu_problem"]` has its message); `project` (a distribution name such as
 `"emeans-langchain"`) records its version and source commit, found through `project_file` (a
 module at `<root>/src/<package>/`; give both or neither, else `ValueError`); `extra_packages`
 records further versions. The manifest also records an allowlist of environment variables
