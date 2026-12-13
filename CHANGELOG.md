@@ -7,6 +7,13 @@ the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `fit(on_cpu_fallback=...)`: a function called with `(code, reason)` before each CPU run that replaces a GPU run
+  that failed or was over the memory budget, instead of the warning on the `emeans_core` logger. The values are
+  those of `info["fallback_code"]` and `info["fallback_reason"]`. If it raises, the CPU run does not start and
+  `fit` raises that error. Without it, nothing changes.
+
 ## [0.2.7] - 2026-12-13
 
 ### Changed

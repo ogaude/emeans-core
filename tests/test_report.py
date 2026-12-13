@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from emeans_core import GpuMemoryError, _backend, _blocks, _dedup_core, _select, connected_pairs, dedup, fit
-from tests.conftest import blobs, near_duplicates
+from tests.conftest import FAKE_ENV, blobs, near_duplicates
 
 
 def _broken_gpu(*args: object, **kwargs: object) -> None:
@@ -219,6 +219,136 @@ def test_every_fallback_warns_before_the_cpu_run(
             out = fit(blobs(2, 3), 2, spherical=True, device="auto", gpu_threshold=0)
             assert out.info["fallback_code"] == code
     assert told_before == [1, 2, 3]
+
+
+def _failing_fit_gpu(code: str, events: list[Any]) -> Any:
+    """A GPU run that draws its seeds, has an estimate, and then fails or is refused."""
+
+    def fail(*args: Any, attempt: dict[str, Any], seeds: Any, **kwargs: Any) -> None:
+        events.append("gpu")
+        if code == "gpu_memory":
+            raise _backend._GpuMemoryRefused("GPU memory estimate exceeds ...; used the CPU", 1234)
+        attempt["memory_estimate"] = 1234
+        seeds()
+        _broken_gpu()
+
+    return fail
+
+
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("init", ["sample", "k-means++"])
+@pytest.mark.parametrize("code", ["gpu_error", "gpu_memory"])
+def test_on_cpu_fallback_is_called_before_each_cpu_run(
+    code: str, init: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[Any] = []
+    cpu, seeding = _backend._fit_cpu, _backend.kmeans_plusplus
+    monkeypatch.setattr(_backend, "_fit_gpu", _failing_fit_gpu(code, events))
+    monkeypatch.setattr(_backend, "_fit_cpu", lambda *a, **kw: (events.append("cpu"), cpu(*a, **kw))[1])
+    monkeypatch.setattr(_backend, "kmeans_plusplus", lambda *a: (events.append("seeds"), seeding(*a))[1])
+    told: list[tuple[str, str]] = []
+
+    def on_cpu_fallback(*args: str) -> None:
+        events.append("told")
+        assert sys.exc_info() == (None, None, None)  # the GPU error, which can hold tensors, is gone
+        told.append(args)  # type: ignore[arg-type]
+
+    options: dict[str, Any] = {"spherical": True, "device": "auto", "gpu_threshold": 0, "init": init}
+    with caplog.at_level(logging.INFO, logger="emeans_core"):
+        for _ in range(2):  # each time, not once per process
+            events.clear()
+            info = fit(blobs(2, 3), 2, on_cpu_fallback=on_cpu_fallback, **options).info
+            assert [e for e in events if e != "seeds"] == ["gpu", "told", "cpu"]
+            assert events.count("seeds") == (init == "k-means++")  # drawn once, and reused by the CPU run
+            assert told.pop() == (info["fallback_code"], info["fallback_reason"])
+            assert not told
+            assert (info["fallback_code"], info["memory_estimate_bytes"]) == (code, 1234)
+    assert not [r for r in caplog.records if "CPU" in r.getMessage()]  # instead of the log line
+    plain = fit(blobs(2, 3), 2, **options).info
+    assert {k: plain[k] for k in ("fallback_code", "fallback_reason")} == {
+        k: info[k] for k in ("fallback_code", "fallback_reason")
+    }
+
+
+@pytest.mark.usefixtures("fake_gpu")
+@pytest.mark.parametrize("code", ["gpu_error", "gpu_memory"])
+def test_on_cpu_fallback_can_refuse_the_cpu_run(code: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[Any] = []
+    monkeypatch.setattr(_backend, "_fit_gpu", _failing_fit_gpu(code, events))
+    monkeypatch.setattr(_backend, "_fit_cpu", lambda *args, **kwargs: events.append("cpu"))
+
+    def refuse(code: str, reason: str) -> None:
+        raise LookupError(code)
+
+    with pytest.raises(LookupError, match=code) as raised:
+        fit(blobs(2, 3), 2, spherical=True, gpu_threshold=0, on_cpu_fallback=refuse)
+    assert events == ["gpu"]
+    assert raised.value.__context__ is None
+
+
+def test_on_cpu_fallback_is_only_called_for_a_gpu_run_redone_on_the_cpu(
+    fake_gpu: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[Any] = []
+    options: dict[str, Any] = {
+        "spherical": True,
+        "gpu_threshold": 0,
+        "on_cpu_fallback": lambda *args: told.append(args),
+    }
+    x = blobs(2, 3)
+    monkeypatch.setattr(_backend, "_fit_gpu", _broken_gpu)
+    with pytest.raises(RuntimeError, match="HIP error"):
+        fit(x, 2, cpu_fallback=False, **options)
+    monkeypatch.setattr(_backend, "_fit_gpu", _failing_fit_gpu("gpu_error", []))
+
+    def bad_seeds(*args: Any) -> None:
+        raise _backend._SeedingFailed(ValueError("bad seed"))
+
+    monkeypatch.setattr(_backend, "kmeans_plusplus", bad_seeds)
+    with pytest.raises(ValueError, match="bad seed"):
+        fit(x, 2, init="k-means++", **options)
+    fit(x, 2, device="cpu", init="sample", **options)
+    monkeypatch.setattr(_backend, "gpu_available", lambda: False)
+    monkeypatch.setattr(_select, "detect_environment", lambda: dataclasses.replace(FAKE_ENV, gpu_available=False))
+    assert fit(x, 2, init="sample", **options).info["fallback_code"] == "no_gpu"
+    assert told == []
+
+
+@pytest.mark.gpu
+def test_on_cpu_fallback_on_a_real_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real refusal when the engine has an estimate, then a real out-of-memory error during the GPU run."""
+    torch = _backend._torch()
+    x = blobs(8, 100, dim=32, spread=0.2)
+    told: list[tuple[str, int]] = []
+
+    def on_cpu_fallback(code: str, reason: str) -> None:
+        told.append((code, torch.cuda.memory_allocated()))
+
+    options: dict[str, Any] = {"spherical": True, "gpu_threshold": 0, "on_cpu_fallback": on_cpu_fallback}
+    fit(x, 8, spherical=True, device="gpu")  # what a first run keeps on the GPU is there before
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_allocated()
+    refused = fit(x, 8, gpu_memory_fraction=1e-6, **options)
+    if refused.info["memory_estimate_bytes"] is not None:
+        assert (refused.backend, refused.info["fallback_code"]) == ("cpu", "gpu_memory")
+        assert told == [("gpu_memory", before)]
+    told.clear()
+    real = torch.from_numpy
+
+    def too_big(array: np.ndarray) -> Any:
+        torch.empty(1 << 50, dtype=torch.uint8, device="cuda")  # 1 PiB
+        return real(array)
+
+    monkeypatch.setattr(torch, "from_numpy", too_big)
+    failed = fit(x, 8, **options)
+    assert (failed.backend, failed.info["fallback_code"]) == ("cpu", "gpu_error")
+    assert "OutOfMemoryError" in failed.info["fallback_reason"]
+    assert told == [("gpu_error", before)]  # nothing of the failed run is left on the GPU
+
+
+def test_on_cpu_fallback_must_be_callable() -> None:
+    with pytest.raises(TypeError, match="on_cpu_fallback must be callable or None, got 'warn'"):
+        fit(blobs(2, 3), 2, spherical=True, device="cpu", on_cpu_fallback="warn")  # type: ignore[arg-type]
 
 
 @pytest.mark.usefixtures("fake_gpu")

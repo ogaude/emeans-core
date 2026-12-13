@@ -393,7 +393,9 @@ list.
   GPU runs on the CPU whatever `cpu_fallback` is. Every fallback is reported in
   `info["fallback_code"]` and `info["fallback_reason"]`. From 0.2.7, when a GPU run
   that failed or was over the memory budget is redone on the CPU, a warning is logged each time (in `dedup`,
-  once per call for each of the two) before the CPU run, which can take much longer.
+  once per call for each of the two) before the CPU run, which can take much longer. From 0.2.8,
+  `fit(on_cpu_fallback=...)` calls your function with the code and the reason instead, so that you can log it
+  your own way, or raise to refuse the CPU run.
 - In `dedup`, `cpu_fallback` covers the clustering run, whether a GPU must be present for the duplicate
   check when no clustering runs (`exact=True`, `blocking=`, or a small input), and whether a check over
   the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU

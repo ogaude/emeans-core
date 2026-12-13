@@ -613,6 +613,7 @@ def fit(
     gpu_memory_fraction: float = 1.0,
     gpu_memory_strict: bool = False,
     labels: str = "fp32",
+    on_cpu_fallback: Callable[[str, str], object] | None = None,
     _init_centroids: np.ndarray | None = None,
     _checked: bool = False,
     _warned_fallbacks: Collection[str | None] = (),
@@ -641,7 +642,10 @@ def fit(
     ``device="auto"``. Under ``"auto"`` a run without a usable GPU runs on the CPU
     whatever ``cpu_fallback`` is. Every fallback is reported in ``info["fallback_code"]`` and
     ``info["fallback_reason"]``; one from a GPU run that failed or was over the memory budget is also logged
-    as a warning before each CPU run, which can take much longer. ``unused_threshold``: e-means' revival
+    as a warning before each CPU run, which can take much longer. ``on_cpu_fallback``: called with
+    ``(code, reason)``, the two ``info`` values, at that point instead of that warning: before the CPU run, each
+    time. If it raises, ``fit`` raises that error and the CPU run does not start. It is not called when no GPU
+    run was tried (no usable GPU) or when the error propagates. ``unused_threshold``: e-means' revival
     threshold, ``None`` for the default (0.1, or 0 when ``d <= 2``), 0 turns revival off.
     ``max_points_per_centroid``: train on a random subset of ``max_points_per_centroid * k`` rows when ``n`` is
     larger (labels still cover every row; ``info["n_train"]`` says how many rows trained).
@@ -695,6 +699,9 @@ def fit(
                 f"trains on {n_train(n, k, max_points_per_centroid)} of {n}"
             )
             raise ValueError(msg)
+    if on_cpu_fallback is not None and not callable(on_cpu_fallback):  # now, not once a GPU run has failed
+        msg = f"on_cpu_fallback must be callable or None, got {on_cpu_fallback!r}"
+        raise TypeError(msg)
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
     memory_estimate: int | None = None
     attempt: dict[str, Any] = {}  # filled by _fit_gpu once it has an estimate
@@ -768,13 +775,15 @@ def fit(
             raise failed.error from None
         except _GpuMemoryRefused as refused:
             # Logged every time, before the CPU run: it can take minutes where the GPU takes seconds.
-            logger.log(level("gpu_memory"), "%s", refused.reason)
+            if on_cpu_fallback is None:
+                logger.log(level("gpu_memory"), "%s", refused.reason)
             fallback = ("gpu_memory", refused.reason)
             memory_estimate = refused.estimate
         except Exception as error:
             if not allow_cpu:
                 raise
-            logger.log(level("gpu_error"), "GPU e-means failed (%s); falling back to the CPU backend", error)
+            if on_cpu_fallback is None:
+                logger.log(level("gpu_error"), "GPU e-means failed (%s); falling back to the CPU backend", error)
             fallback = (
                 "gpu_error",
                 f"GPU e-means failed on rung {backend.name!r} ({type(error).__name__}: {error}); used the CPU",
@@ -787,6 +796,8 @@ def fit(
             out.info["selection_note"] = backend.fallback_reason
             out.info["hint"] = getattr(backend, "hint", None)
             return out
+        if on_cpu_fallback is not None:  # outside the except blocks, whose traceback can hold GPU tensors
+            on_cpu_fallback(*fallback)
     if precision != "fp32":
         warn_once(
             f"cpu-precision:{precision}", "precision %r is not available on the CPU backend; using fp32", precision

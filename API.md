@@ -321,7 +321,7 @@ rows off unit norm with `unit_rows=True`, and malformed labels or centroids (the
 ### `fit`
 
 ```python
-fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, labels="fp32")
+fit(x, k, *, spherical, seed=1234, device="auto", precision="fp32", nepochs=None, deterministic=False, gpu_threshold=1e6, init="auto", cpu_fallback=None, unused_threshold=None, max_points_per_centroid=None, backend=None, gpu_memory_fraction=1.0, gpu_memory_strict=False, labels="fp32", on_cpu_fallback=None)
 ```
 
 e-means on prepared data (float32; unit rows when `spherical`), labelling every row. Returns a
@@ -347,6 +347,7 @@ whatever `precision` training used (see `labels`).
 | `gpu_memory_fraction` | `1.0` | In `(0, 1]`. When the engine can estimate training memory (emeans-rocm), a run needing (for training, fitting the `bf16-centered` centre or, unless `labels="train"`, labelling, whichever is largest) more than this share of the free GPU memory (memory torch's allocator holds unused counts as free, and a cap set with `torch.cuda.set_per_process_memory_fraction` is respected with torch 2.6 or later, a limit that was not re-checked for this release) goes to the CPU if `cpu_fallback` allows it, otherwise trains on the GPU anyway (or raises, see `gpu_memory_strict`). The estimate bounds allocated memory and torch reserves more: emeans-rocm advises 25% above it, which is `0.8` here, or 50% with its graph replay (the default on NVIDIA GPUs, opt-in on AMD ones), which is `0.66`. No check with stock faiss (no estimate) or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"` |
 | `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a run over that budget that may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) before the data is uploaded. No effect when `cpu_fallback` allows the CPU, or when there is no estimate (the run trains, with `info["memory_estimate_bytes"]` `None`) |
 | `labels` | `"fp32"` | New in 0.2.2. `"fp32"`: an FP32 assignment of every row to the final centroids. `"train"`: no such pass; the labels of the last training pass, with `scores` `None`. They were taken while the centroids still moved, in the training precision, so some rows are not with their nearest final centroid: meant for choosing which rows to compare, when the pairs are checked afterwards. Needs `nepochs >= 1` and training on every row |
+| `on_cpu_fallback` | `None` | New in 0.2.8. A function called with `(code, reason)` before each CPU run that replaces a GPU run that failed (`"gpu_error"`) or was over the memory budget (`"gpu_memory"`), instead of the warning on the `emeans_core` logger: to log it your own way, or to refuse a slow CPU run. The two values are those of `info["fallback_code"]` and `info["fallback_reason"]`. If it raises, `fit` raises that error and the CPU run does not start. Not called when no GPU run was tried (no usable GPU), or when the CPU is not allowed and the GPU error is raised |
 
 Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` or `init`,
 `unused_threshold` outside `[0, 1)`, `gpu_memory_fraction` outside `(0, 1]`, a
@@ -355,6 +356,7 @@ Raises `ValueError` for `k` outside `[1, n]`, an unknown `device`, `precision` o
 label), or NaN or infinite values in `x` (naming the first rows). `RuntimeError` for a GPU device without a usable GPU of that kind, or
 when no GPU rung passes its probe, when `cpu_fallback` is not `True`. `GpuMemoryError` with
 `gpu_memory_strict=True` (above). A GPU run that fails when the CPU is not allowed raises its own error.
+`TypeError` for an `on_cpu_fallback` that is not callable.
 
 ### `FitOutput`
 
@@ -394,7 +396,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `hint` | New in 0.2.3. GPU runs: what to install when an AMD GPU ran a native rung because emeans-rocm is missing or outside the supported range (or to restart the process, when it was installed since); else `None` |
 | `memory_estimate_bytes` | The GPU memory the run needs: the largest of training (the engine's estimate), fitting the `bf16-centered` centre and labelling the rows (not with `labels="train"`) (emeans-rocm only; `None` with stock faiss, when no GPU was tried, when the estimate failed, or, before emeans-rocm 0.2.12, on a `max_points_per_centroid` subset or with `precision="bf16-centered"`) |
 | `fallback_code` | `None`, or why a run that could use a GPU ran on the CPU: `"no_gpu"` (no usable GPU, none of the kind `device` asks for, or torch missing), `"no_gpu_backend"` (a GPU is visible but no rung passed its probe), `"gpu_memory"` (the memory estimate exceeded the budget), `"gpu_error"` (the GPU run raised) |
-| `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, from 0.2.7 a warning on the `emeans_core` logger also says why before each CPU run (in `dedup`, the first one of each code in a call; its other re-splits log at INFO level) |
+| `fallback_reason` | A sentence explaining `fallback_code`, or `None`. For `"gpu_memory"` and `"gpu_error"`, from 0.2.7 a warning on the `emeans_core` logger also says why before each CPU run, unless `fit` has an `on_cpu_fallback` (in `dedup`, the first one of each code in a call; its other re-splits log at INFO level) |
 
 ### `GpuMemoryError`
 
