@@ -410,7 +410,8 @@ list.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
-  `info["memory_estimate_bytes"]`.
+  `info["memory_estimate_bytes"]`. From 0.2.8, a GPU run that fails when the CPU may not take over raises its
+  error with the estimate in a note (`__notes__`, shown in the traceback).
   - Over `gpu_memory_fraction` (default 1.0) of the free GPU memory, the run goes to the CPU when
     `cpu_fallback` allows it (`fallback_code="gpu_memory"`, with a warning before
     the CPU run; `info["fallback_reason"]` has the same details). Otherwise it trains on

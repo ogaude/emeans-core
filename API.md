@@ -409,6 +409,9 @@ memory and the CPU is not allowed. `estimate_bytes` is the estimate (as `memory_
 needs the memory: training, fitting the centre or labelling, and in `dedup` (from 0.2.2) also the
 neighbour-cluster lookup or the duplicate check, and in `connected_pairs` that lookup or the pair comparison.
 
+Any other error of a GPU training run that the CPU may not replace is raised as it is. From 0.2.8 it has a note (`__notes__`,
+shown in the traceback) with the run's memory estimate, when there is one. The note is for reading: its text can change.
+
 ### `nearest_centroids`
 
 ```python

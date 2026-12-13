@@ -14,6 +14,9 @@ the minor version.
   `info["fallback_code"]` and `info["fallback_reason"]`. It is called for every code, `"no_gpu"` on a machine
   without a GPU included. If it raises, the CPU run does not start and `fit` raises that error. Without it,
   nothing changes.
+- A GPU run of e-means that fails when the CPU may not take over (`cpu_fallback=False`, or a GPU `device`) raises its
+  error with the run's memory estimate, when there is one, in a note (`__notes__`, shown in the traceback). The type
+  and message of the error are unchanged.
 
 ### Changed
 
