@@ -745,7 +745,8 @@ def fit(
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. A GPU run computes the k-means++ seeding on the GPU
     when ``n * k >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, it fits in
-    memory and ``deterministic`` is off, and otherwise on the CPU (``info["seeding_device"]``); the two can pick different rows. ``nepochs=None`` means 20 epochs for
+    memory and ``deterministic`` is off, and otherwise on the CPU (``info["seeding_device"]``); the two can pick
+    different rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
