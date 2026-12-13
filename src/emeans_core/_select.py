@@ -568,6 +568,7 @@ def select_backend(
     gpu_threshold: float = _backend.DEFAULT_GPU_THRESHOLD,
     rungs: Sequence[GpuRung] | None = None,
     warn: bool = True,
+    _warn_cpu: bool = True,
 ) -> Backend:
     """Pick the backend for a run of ``n`` rows into ``k`` clusters.
 
@@ -582,7 +583,8 @@ def select_backend(
     rung failing (out of memory is not cached). With a GPU device, both raise ``RuntimeError``, as does
     a GPU of another kind than ``"rocm"`` asks for (errors
     from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
-    warnings, for a caller that already logged them in the same run.
+    warnings, for a caller that already logged them in the same run. ``_warn_cpu=False`` (private) silences
+    only those of a CPU choice, which ``fit`` gives to its ``on_cpu_fallback``.
     """
     _backend.check_device(device)
     if device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold):
@@ -599,7 +601,7 @@ def select_backend(
         if gpu:
             msg = f"device={device!r} was requested but no usable GPU: {detail}"  # as no_gpu_message
             raise RuntimeError(msg)
-        if warn and env.mismatch_reason is not None:
+        if warn and _warn_cpu and env.mismatch_reason is not None:
             _backend.warn_once("env:" + env.mismatch_reason, "%s; using the CPU backend", env.mismatch_reason)
         return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"{detail}; used the CPU")
     reasons: list[str] = []
@@ -628,7 +630,7 @@ def select_backend(
         msg = f"device={device!r} was requested but no GPU backend is usable: {detail}"
         raise RuntimeError(msg)
     text = f"no GPU backend usable: {detail}"
-    if warn:
+    if warn and _warn_cpu:
         _backend.warn_once("select:" + text, "%s; using the CPU backend", text)
     return Backend("cpu", "cpu", fallback_code="no_gpu_backend", fallback_reason=f"{text}; used the CPU")
 
