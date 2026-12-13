@@ -30,8 +30,16 @@ the minor version.
   `info` keys and no warning: code that takes any `check_fallback_code` as a problem can ignore `"no_gpu"` there, but
   not on a machine meant to have a GPU. The rows that drop, groups and scores are the same.
 
+### Fixed
+
+- `python -m emeans_core.env` and `collect_env` no longer fail when PyTorch sees a GPU that it cannot start: the GPU
+  is given as not available, with the error as the reason.
+- `nearest_centroids` gives an empty result for input without rows whose dimension is not the centroids', such as
+  `as_matrix([])`. It raised an `AssertionError` without a message on the CPU.
+
 ### Documentation
 
+- README.md lists 0.2.2 among the releases that can change the results of an unchanged call.
 - README.md gives the time k-means++ seeding takes, which runs on the CPU also for a fit on the GPU, and says when
   `init="sample"` is worth trying.
 
@@ -262,7 +270,8 @@ the minor version.
 - `dedup` applies `gpu_memory_fraction` and `gpu_memory_strict` to the duplicate check and its
   neighbour-cluster lookup, not only to clustering. A step over budget goes to the CPU when
   `cpu_fallback` allows it (the default with `device="auto"`); otherwise it runs on the GPU anyway, or
-  raises `GpuMemoryError` with `gpu_memory_strict=True`. Which rows are dropped does not depend on it.
+  raises `GpuMemoryError` with `gpu_memory_strict=True`. Which rows are dropped does not depend on where the check
+  runs, but a lookup on the CPU can give a row another of two nearly tied neighbour clusters, and so change it.
 - The `rocm` extra asks for emeans-rocm 0.2.12 or later, whose memory estimate covers every
   precision and training subsets. An installed 0.2.5 or later is still accepted as the GPU engine.
 

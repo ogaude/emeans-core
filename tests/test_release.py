@@ -60,3 +60,11 @@ def test_the_readme_version_table_has_every_release_of_this_minor_version() -> N
     rows = re.findall(r"^\| `>=(\d+\.\d+\.\d+)` \| \S", section, re.MULTILINE)
     minor = __version__.rsplit(".", 1)[0]
     assert rows == [v for v in reversed(_released()) if v.startswith(minor + ".") and v != f"{minor}.0"]
+
+
+def test_the_parity_recipe_pins_the_locked_versions() -> None:
+    pins = dict(re.findall(r'"(numpy|faiss-cpu)==([^"]+)"', _read("CONTRIBUTING.md")))
+    assert set(pins) == {"numpy", "faiss-cpu"}
+    for name, version in pins.items():  # numpy has one version per range of Python versions: the newest is pinned
+        locked = [p["version"] for p in tomllib.loads(_read("uv.lock"))["package"] if p["name"] == name]
+        assert version == max(locked, key=lambda v: tuple(map(int, v.split("."))))

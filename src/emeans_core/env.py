@@ -123,13 +123,18 @@ def _gpu() -> dict[str, Any]:
         return gpu
     gpu["torch_hip"] = getattr(torch.version, "hip", None)
     gpu["torch_cuda"] = getattr(torch.version, "cuda", None)
-    if not torch.cuda.is_available():
-        gpu["reason"] = "torch sees no GPU"
+    try:
+        if not torch.cuda.is_available():
+            gpu["reason"] = "torch sees no GPU"
+            return gpu
+        props = torch.cuda.get_device_properties(0)
+        count = torch.cuda.device_count()
+    except Exception as error:  # a GPU that torch sees but cannot start: the manifest is what a report needs then
+        gpu["reason"] = f"torch could not start the GPU: {type(error).__name__}: {error}"
         return gpu
-    props = torch.cuda.get_device_properties(0)
     gpu.update(
         available=True,
-        count=torch.cuda.device_count(),
+        count=count,
         name=props.name,
         vram_gib=round(props.total_memory / 2**30, 2),
         gfx_target=getattr(props, "gcnArchName", None),

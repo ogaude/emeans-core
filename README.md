@@ -249,6 +249,9 @@ Within 0.2, these releases can change the results of an unchanged call:
 
 - **0.2.1**: the GPU memory check covers the whole run, so a run whose labelling needs more GPU memory than
   its training can go to the CPU, where 0.2.0 trained it on the GPU.
+- **0.2.2**: `dedup`'s duplicate check and its lookup of neighbour clusters go to the CPU when they exceed the
+  GPU memory budget and `cpu_fallback` allows it (the default with `device="auto"`). After a lookup on the CPU,
+  a row can get another of two nearly tied clusters, which can change which rows drop.
 - **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
   dimensions) in float64. Scores with `grouping="components"` can differ in their last bits.
   `dedup(types=...)` no longer compares rows whose type names differ only by trailing NUL characters.
