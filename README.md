@@ -242,6 +242,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.4` | `connected_pairs` |
 | `>=0.2.5` | `l2_normalize(method="direct")` |
 | `>=0.2.6` | `unit_rows`, `find_probes` |
+| `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -260,6 +261,9 @@ Within 0.2, these releases can change the results of an unchanged call:
   whose norm is above about 1.8e19 or below about 1e-20: those you give (`blocking`, or `find_probes`'s
   `centroids`), or `dedup`'s own with `normalize=False` on rows that small. From there up to 1e-12, only
   nearly tied clusters can change. Other centroids give the same results as before.
+  With `num_clusters=1`, when the single cluster cannot be split (a pile of identical rows), `dedup` reports
+  the clustering run that tried, and after a GPU run checks the rows on the GPU instead of the CPU: the same
+  rows drop, but scores can differ in their last bits.
 
 **From 0.1**: 0.2 removes nothing, but some errors and warnings changed. The main ones: `device="cuda"` on
 an AMD GPU warns once (use `"gpu"`), NaN or infinite values raise `ValueError` in the rows of `fit` and
@@ -395,7 +399,8 @@ list.
   the memory budget (below) goes to the CPU. A GPU duplicate check that fails once started (out of GPU
   memory, a driver error) is redone on the CPU, which drops the same rows; scores can differ in their last
   bits, and with them which of two equally similar kept rows is reported. (When the host itself runs out of
-  memory, `MemoryError` is raised instead, from 0.2.4.) Each kind of failure warns once per process, and
+  memory, `MemoryError` is raised instead, from 0.2.4.) Each kind of failure warns once per process
+  (from 0.2.7, running out of GPU memory no longer hides the warning of another error), and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
   same way; nearly tied neighbour clusters can then differ.

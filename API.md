@@ -158,7 +158,7 @@ What a check keeps and drops (a dataclass).
 | `cluster_ids` | Each row's blocking cluster: the given labels with `blocking=`, all 0 when no clustering ran |
 | `num_clusters` | Number of blocking clusters: `k` with `blocking=`, 1 when no clustering ran, 0 for an empty input |
 | `backend` | Where clustering ran: `"cpu"`, `"gpu"`, or `"none"` (no clustering) |
-| `info` | The run report: the [clustering run report](#run-report) when clustering ran, plus the keys below. It describes the first clustering run; if only a re-split fell back to the CPU, `fallback_code` and `fallback_reason` are the re-split's and the other keys still the first run's |
+| `info` | The run report: the [clustering run report](#run-report) when clustering ran, plus the keys below. It describes the first clustering run; if only a re-split fell back to the CPU, `fallback_code` and `fallback_reason` are the re-split's and the other keys still the first run's. From 0.2.7, a re-split that could not divide its cluster (a pile of identical rows) counts too; before, its fallback was left out, and with `num_clusters=1` so was the whole run, with `backend="none"` |
 
 `info` keys of `dedup`:
 
