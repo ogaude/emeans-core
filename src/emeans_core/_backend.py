@@ -75,14 +75,22 @@ KMEANS_PP_GPU_MIN_WORK = 1e10
 ``KMEANS_PP_GPU_MIN_ROWS``. The first matrix product of a process on an AMD GPU takes over a second (its BLAS
 library is loaded), which a fit does not need otherwise. Measured on an RX 9060 XT and a 10-core CPU: at 1e10 the
 first fit of a process took as long with either seeding, and above it (1.5e10 to 4.6e10) 0.4 to 0.8 times as long
-with the GPU's. The rule depends only on the sizes, so that a fit does not depend on what ran before it."""
+with the GPU's. The rule does not look at whether that library is loaded, so that the same call
+seeds in the same place whatever ran before it, as long as the GPU has room (``_KmeansPlusPlusSeeds.on_gpu``)."""
 
 KMEANS_PP_GPU_MIN_ROWS = 5000
 """Each centre costs the GPU about 0.1 ms however few the rows, which the CPU can beat below this many."""
 
-_SEEDING_WORKSPACE_BYTES = 384 << 20
-"""What the first GPU seeding of a process leaves allocated (BLAS workspace and kernels): 258 MiB measured on ROCm
-at every size, with a margin."""
+_SEEDING_WORKSPACE_BYTES = 258 << 20
+"""What the first GPU seeding of a process leaves allocated (BLAS workspace and kernels), for good: the most
+measured on ROCm, the same at every size."""
+
+_SEEDING_MARGIN_BYTES = 126 << 20
+"""Reserved by every GPU seeding. It also covers what the rest of the first fit leaves allocated (26 to 51 MiB
+measured), so that a second identical fit, which finds that much less free memory, still seeds on the GPU."""
+
+_gpu_seeded = threading.Event()
+"""Set once a GPU seeding succeeded in this process: its workspace is then no longer in the free memory."""
 
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
@@ -559,10 +567,10 @@ def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
 
 
 def _seeding_bytes(n: int, d: int, k: int) -> int:
-    """GPU memory ``kmeans_plusplus_gpu`` needs: the FP32 rows, per row and candidate the FP32 product and up to
-    four FP64 values, per row five more, and the BLAS workspace."""
+    """GPU memory ``kmeans_plusplus_gpu`` allocates and frees: the FP32 rows, per row and candidate the FP32
+    product and up to four FP64 values, and per row five more."""
     trials = 2 + int(np.log(k))
-    return 4 * n * d + n * (36 * trials + 40) + _SEEDING_WORKSPACE_BYTES
+    return 4 * n * d + n * (36 * trials + 40)
 
 
 def kmeans_plusplus_gpu(torch: Any, x: np.ndarray, k: int, seed: int) -> np.ndarray:
@@ -635,8 +643,9 @@ class _KmeansPlusPlusSeeds:
             if fp32_matmul_reduced(torch):
                 logger.debug("k-means++ seeding on the CPU: PyTorch is set to reduced-precision matrix products")
                 return
-            # The BLAS workspace stays allocated after the seeding: training must still fit next to it.
-            need = max(_seeding_bytes(len(x), x.shape[1], k), (training_bytes or 0) + _SEEDING_WORKSPACE_BYTES)
+            # The workspace stays allocated after the first seeding: training must still fit next to it.
+            workspace = 0 if _gpu_seeded.is_set() else _SEEDING_WORKSPACE_BYTES
+            need = max(_seeding_bytes(len(x), x.shape[1], k), training_bytes or 0) + workspace + _SEEDING_MARGIN_BYTES
             room = memory_fraction * _free_gpu_bytes(torch)
             if need > room:
                 logger.info(
@@ -645,6 +654,7 @@ class _KmeansPlusPlusSeeds:
                 return
             self._seeds = kmeans_plusplus_gpu(torch, x, k, seed)
             self.device = "gpu"
+            _gpu_seeded.set()
         except Exception as error:
             logger.info("k-means++ seeding on the GPU failed (%s: %s); using the CPU", type(error).__name__, error)
 

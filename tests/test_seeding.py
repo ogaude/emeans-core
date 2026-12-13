@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -17,6 +18,13 @@ from tests.conftest import blobs
 def _ready(monkeypatch: pytest.MonkeyPatch, *, free: int = 1 << 40, reduced: bool = False) -> None:
     monkeypatch.setattr(_backend, "fp32_matmul_reduced", lambda torch: reduced)
     monkeypatch.setattr(_backend, "_free_gpu_bytes", lambda torch: free)
+    monkeypatch.setattr(_backend, "_gpu_seeded", threading.Event())
+
+
+def _need(x: np.ndarray, k: int) -> int:
+    """Free memory the first GPU seeding of a process asks for."""
+    reserved = _backend._SEEDING_WORKSPACE_BYTES + _backend._SEEDING_MARGIN_BYTES
+    return _backend._seeding_bytes(len(x), x.shape[1], k) + reserved
 
 
 def _offered(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, k: int, **options: Any) -> bool:
@@ -58,7 +66,7 @@ def test_the_cpu_seeds_when_the_gpu_cannot(
     case: str, message: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     x = blobs(10, 10)
-    need = _backend._seeding_bytes(len(x), x.shape[1], 10)
+    need = _need(x, 10)
     _ready(monkeypatch, free=need - 1 if case == "no room" else 2 * need, reduced=case == "tf32")
 
     def on_gpu(*args: Any) -> np.ndarray:
@@ -78,13 +86,34 @@ def test_the_cpu_seeds_when_the_gpu_cannot(
 
 def test_gpu_seeds_are_kept_for_a_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     x = blobs(10, 10)
-    _ready(monkeypatch, free=_backend._seeding_bytes(len(x), x.shape[1], 10))  # just enough
+    _ready(monkeypatch, free=_need(x, 10))  # just enough
     monkeypatch.setattr(_backend, "kmeans_plusplus_gpu", lambda torch, x, k, seed: x[:k])
     monkeypatch.setattr(_backend, "kmeans_plusplus", lambda *args: pytest.fail("seeded twice"))
     seeds = _backend._KmeansPlusPlusSeeds(x, 10, 3)
     seeds.on_gpu(None, 1.0, None)
     assert seeds.device == "gpu"
     assert np.array_equal(seeds(), x[:10])
+
+
+@pytest.mark.parametrize("training", [0, 1 << 30], ids=["seeding", "training"])
+def test_the_workspace_is_reserved_once(training: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first seeding takes it from the free memory for good: the next one asks for that much less."""
+    x = blobs(10, 10)
+    free = _need(x, 10) if not training else training + _need(x, 10) - _backend._seeding_bytes(len(x), x.shape[1], 10)
+    _ready(monkeypatch, free=free)
+    monkeypatch.setattr(_backend, "kmeans_plusplus_gpu", lambda torch, x, k, seed: x[:k])
+
+    def device(free: int) -> str | None:
+        monkeypatch.setattr(_backend, "_free_gpu_bytes", lambda torch: free)
+        seeds = _backend._KmeansPlusPlusSeeds(x, 10, 3)
+        seeds.on_gpu(None, 1.0, training)
+        return seeds.device
+
+    assert device(free - 1) is None  # refused: nothing was loaded, and the next one asks for as much
+    assert device(free - 1) is None
+    assert device(free) == "gpu"
+    assert device(free - _backend._SEEDING_WORKSPACE_BYTES) == "gpu"
+    assert device(free - _backend._SEEDING_WORKSPACE_BYTES - 1) is None
 
 
 def test_the_cpu_report_says_where_the_seeding_ran() -> None:
@@ -155,7 +184,7 @@ def test_gpu_seeding_repeats_and_fits_its_memory_estimate() -> None:
     torch.cuda.reset_peak_memory_stats()
     assert np.array_equal(first, _backend.kmeans_plusplus_gpu(torch, x, 60, 1))
     peak = torch.cuda.max_memory_allocated() - before
-    assert peak <= _backend._seeding_bytes(20_000, 64, 60) - _backend._SEEDING_WORKSPACE_BYTES
+    assert peak <= _backend._seeding_bytes(20_000, 64, 60)
     assert torch.cuda.memory_allocated() == before
 
 
@@ -173,7 +202,32 @@ _backend.kmeans_plusplus_gpu(torch, x, 50, 0)
 print(before - _backend._free_gpu_bytes(torch))
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert int(done.stdout) <= _backend._SEEDING_WORKSPACE_BYTES
+    assert int(done.stdout) <= _backend._SEEDING_WORKSPACE_BYTES + _backend._SEEDING_MARGIN_BYTES
+
+
+@pytest.mark.gpu
+def test_identical_fits_seed_in_the_same_place_when_memory_is_short() -> None:
+    """A fresh process with just enough free memory for the first seeding (the rest is hidden, not filled)."""
+    code = """
+import faiss, numpy as np
+from emeans_core import _backend, fit
+x = np.random.default_rng(0).normal(size=(20_000, 128)).astype(np.float32)
+_backend.KMEANS_PP_GPU_MIN_WORK = 1e6
+free, on_gpu, hidden = _backend._free_gpu_bytes, _backend._KmeansPlusPlusSeeds.on_gpu, []
+def short(self, torch, fraction, training):
+    if not hidden:
+        need = max(_backend._seeding_bytes(20_000, 128, 100), training or 0)
+        need += _backend._SEEDING_WORKSPACE_BYTES + _backend._SEEDING_MARGIN_BYTES
+        hidden.append(free(torch) - need - (1 << 20))
+        _backend._free_gpu_bytes = lambda torch: free(torch) - hidden[0]
+    on_gpu(self, torch, fraction, training)
+_backend._KmeansPlusPlusSeeds.on_gpu = short
+for _ in range(3):
+    info = fit(x, 100, spherical=False, device="auto", init="k-means++").info
+    print(info["seeding_device"], info["fallback_code"])
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout.splitlines() == ["gpu None"] * 3
 
 
 @pytest.mark.gpu
