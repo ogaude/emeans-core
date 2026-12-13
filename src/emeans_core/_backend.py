@@ -645,8 +645,9 @@ def fit(
     as a warning before each CPU run, which can take much longer. ``on_cpu_fallback``: called with
     ``(code, reason)``, the two ``info`` values, at that point instead of that warning: before the CPU run, each
     time. If it raises, ``fit`` raises that error and the CPU run does not start. It is also called, instead of
-    the selection's warning, when ``fit`` found a GPU that failed its probe (``"no_gpu_backend"``), for example a
-    full one. It is not called for ``"no_gpu"`` (no GPU, or not of the kind asked for), for the code of a given
+    the selection's warning, when a GPU is there but cannot be used: it failed its probe (``"no_gpu_backend"``),
+    for example a full one, or PyTorch cannot use it (``"no_gpu"``). It is not called without any GPU or when
+    the GPU is not of the kind ``device`` asks for (``"no_gpu"`` too, not logged either), for the code of a given
     ``backend``, or when the error propagates. ``unused_threshold``: e-means' revival
     threshold, ``None`` for the default (0.1, or 0 when ``d <= 2``), 0 turns revival off.
     ``max_points_per_centroid``: train on a random subset of ``max_points_per_centroid * k`` rows when ``n`` is
@@ -707,19 +708,18 @@ def fit(
     allow_cpu = device == "auto" if cpu_fallback is None else bool(cpu_fallback)
     memory_estimate: int | None = None
     attempt: dict[str, Any] = {}  # filled by _fit_gpu once it has an estimate
-    selected = backend is None
+    cpu_warnings: list[str] | None = None if on_cpu_fallback is None else []
     if backend is None:
         from emeans_core._select import select_backend
 
-        warn_select = on_cpu_fallback is None  # otherwise the function is told, below
         if device in GPU_DEVICES and allow_cpu:  # a usable GPU is wanted, the CPU accepted otherwise
             from emeans_core._select import cpu_for_vendor
 
             backend = cpu_for_vendor(device) or select_backend(
-                device="auto", n=n, k=k, gpu_threshold=0.0, _warn_no_backend=warn_select
+                device="auto", n=n, k=k, gpu_threshold=0.0, _cpu_warnings=cpu_warnings
             )
         else:
-            backend = select_backend(device=device, n=n, k=k, gpu_threshold=gpu_threshold, _warn_no_backend=warn_select)
+            backend = select_backend(device=device, n=n, k=k, gpu_threshold=gpu_threshold, _cpu_warnings=cpu_warnings)
     fallback: tuple[str, str] | None = None
     if backend.fallback_code is not None:
         fallback = (backend.fallback_code, backend.fallback_reason or "")
@@ -802,9 +802,9 @@ def fit(
             out.info["selection_note"] = backend.fallback_reason
             out.info["hint"] = getattr(backend, "hint", None)
             return out
-    # Outside the except blocks, whose traceback can hold GPU tensors. A given backend carries its own code.
-    tell = chosen == "gpu" or (selected and backend.fallback_code == "no_gpu_backend")
-    if on_cpu_fallback is not None and fallback is not None and tell:
+    # Wherever a warning of the CPU would be logged: a GPU run that did not finish, or the selection's.
+    # Outside the except blocks, whose traceback can hold GPU tensors.
+    if on_cpu_fallback is not None and fallback is not None and (chosen == "gpu" or cpu_warnings):
         on_cpu_fallback(*fallback)
     if precision != "fp32":
         warn_once(

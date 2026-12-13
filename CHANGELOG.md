@@ -10,10 +10,11 @@ the minor version.
 ### Added
 
 - `fit(on_cpu_fallback=...)`: a function called with `(code, reason)` before each CPU run that takes the place of a
-  GPU run, because that run failed, was over the memory budget, or could not start on a GPU that failed its probe
-  (`"no_gpu_backend"`). It replaces the warning on the `emeans_core` logger. The values are those of
-  `info["fallback_code"]` and `info["fallback_reason"]`. If it raises, the CPU run does not start and `fit` raises
-  that error. It is not called when there is no usable GPU (`"no_gpu"`). Without it, nothing changes.
+  GPU run, because that run failed or was over the memory budget, or because a GPU is there but cannot be used (it
+  failed its probe, or PyTorch cannot use it). It is called wherever `fit` would log a warning of the CPU run, and
+  replaces that warning. The values are those of `info["fallback_code"]` and `info["fallback_reason"]`. If it
+  raises, the CPU run does not start and `fit` raises that error. It is not called on a machine without a GPU.
+  Without it, nothing changes.
 
 ## [0.2.7] - 2026-12-13
 
