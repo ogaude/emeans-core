@@ -19,13 +19,14 @@ the minor version.
 
 ### Changed
 
-- A large fit on the GPU computes its k-means++ seeding on the GPU instead of the CPU: when `n * k * d >= 1e10` and
-  there are at least 5,000 rows. With `init="auto"`, only vectors of 1,000 dimensions or more reach that size.
-  Measured on an RX 9060 XT with Triton in fp32, 20 epochs, first fit of a process and later fits: 200,000 rows in
-  100 clusters (d=768) 4.5 s to 3.5 s and 3.2 s to 0.8 s; 1,000,000 rows in 100 clusters (d=384) 11.2 s to 4.7 s and
-  9.4 s to 2.0 s. **The clusters of such a fit can differ slightly from 0.2.7 for the same `seed`**: the GPU rounds
-  differently and can pick other starting rows, of the same quality. The CPU still seeds CPU fits, smaller fits, fits
-  with `deterministic=True`, and fits whose seeding does not fit in GPU memory or fails there.
+- A large fit on the GPU with emeans-rocm computes its k-means++ seeding on the GPU instead of the CPU: when
+  `n * k * d >= 2e10` and there are at least 5,000 rows. With `init="auto"`, only vectors of 2,000 dimensions or
+  more reach that size. Measured on an RX 9060 XT with Triton in fp32, 20 epochs, first fit of a process and later
+  fits: 100,000 rows in 300 clusters (d=768) 5.7 s to 3.6 s and 4.4 s to 0.8 s; 1,000,000 rows in 100 clusters (d=384)
+  11.2 s to 4.7 s and 9.4 s to 2.0 s. **The clusters of such a fit can differ slightly from 0.2.7 for the same
+  `seed`**: the GPU rounds differently and can pick other starting rows, of the same quality. The CPU still seeds
+  CPU fits, smaller fits, fits with stock faiss or `deterministic=True`, and fits whose seeding has no room on the
+  GPU or fails there.
 - `dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs` with `device="auto"` say when they use the CPU
   because no GPU is usable, as `fit` does: when the work reaches `gpu_threshold`, `info["check_fallback_code"]` is
   `"no_gpu"` and `info["check_fallback_reason"]` says why. When a GPU seems present but cannot be used (hidden, not

@@ -70,27 +70,29 @@ _LOOKUP_CHUNK = 16384
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
-KMEANS_PP_GPU_MIN_WORK = 1e10
+KMEANS_PP_GPU_MIN_WORK = 2e10
 """A GPU fit computes its k-means++ seeding on the GPU when ``n * k * d`` is at least this value and ``n`` at least
 ``KMEANS_PP_GPU_MIN_ROWS``. The first matrix product of a process on an AMD GPU takes over a second (its BLAS
-library is loaded), which a fit does not need otherwise. Measured on an RX 9060 XT and a 10-core CPU: at 1e10 the
-first fit of a process took as long with either seeding, and above it (1.5e10 to 4.6e10) 0.4 to 0.8 times as long
-with the GPU's. The rule does not look at whether that library is loaded, so that the same call
-seeds in the same place whatever ran before it, as long as the GPU has room (``_KmeansPlusPlusSeeds.on_gpu``)."""
+library is loaded), which a fit does not need otherwise, and each centre costs the GPU about 0.1 ms however few
+the rows. Measured on an RX 9060 XT and a 10-core CPU with 12 shapes of about 2e10 (5,000 to 100,000 rows, 200 to
+13,000 clusters): the first fit of a process took 0.5 to 1.0 times as long with the GPU's seeding, later ones 0.14
+to 0.47 times. At 1e10 the first fit could be slower. The rule does not look at whether that library is loaded, so
+that the same call seeds in the same place whatever ran before it, as long as the GPU has room
+(``_KmeansPlusPlusSeeds.on_gpu``)."""
 
 KMEANS_PP_GPU_MIN_ROWS = 5000
-"""Each centre costs the GPU about 0.1 ms however few the rows, which the CPU can beat below this many."""
+"""The fewest rows measured."""
 
 _SEEDING_WORKSPACE_BYTES = 258 << 20
-"""What the first GPU seeding of a process leaves allocated (BLAS workspace and kernels), for good: the most
-measured on ROCm, the same at every size."""
+"""What the first GPU seeding of a thread on a device can leave allocated there (BLAS workspace, and kernels for the
+first one of the process), as long as the thread lives: the most measured on ROCm, the same at every size."""
 
 _SEEDING_MARGIN_BYTES = 126 << 20
 """Reserved by every GPU seeding. It also covers what the rest of the first fit leaves allocated (26 to 51 MiB
 measured), so that a second identical fit, which finds that much less free memory, still seeds on the GPU."""
 
-_gpu_seeded = threading.Event()
-"""Set once a GPU seeding succeeded in this process: its workspace is then no longer in the free memory."""
+_seeded = threading.local()
+"""``devices``: the GPUs on which this thread has seeded. Its workspace there is no longer in the free memory."""
 
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
@@ -643,9 +645,14 @@ class _KmeansPlusPlusSeeds:
             if fp32_matmul_reduced(torch):
                 logger.debug("k-means++ seeding on the CPU: PyTorch is set to reduced-precision matrix products")
                 return
-            # The workspace stays allocated after the first seeding: training must still fit next to it.
-            workspace = 0 if _gpu_seeded.is_set() else _SEEDING_WORKSPACE_BYTES
-            need = max(_seeding_bytes(len(x), x.shape[1], k), training_bytes or 0) + workspace + _SEEDING_MARGIN_BYTES
+            if training_bytes is None:  # nothing would tell whether training still fits next to the workspace
+                logger.debug("k-means++ seeding on the CPU: no estimate of the GPU memory that training needs")
+                return
+            # torch keeps one BLAS workspace per live thread and device.
+            device = int(torch.cuda.current_device())
+            devices: set[int] = _seeded.__dict__.setdefault("devices", set())
+            workspace = 0 if device in devices else _SEEDING_WORKSPACE_BYTES
+            need = max(_seeding_bytes(len(x), x.shape[1], k), training_bytes) + workspace + _SEEDING_MARGIN_BYTES
             room = memory_fraction * _free_gpu_bytes(torch)
             if need > room:
                 logger.info(
@@ -654,7 +661,7 @@ class _KmeansPlusPlusSeeds:
                 return
             self._seeds = kmeans_plusplus_gpu(torch, x, k, seed)
             self.device = "gpu"
-            _gpu_seeded.set()
+            devices.add(device)
         except Exception as error:
             logger.info("k-means++ seeding on the GPU failed (%s: %s); using the CPU", type(error).__name__, error)
 
@@ -759,9 +766,10 @@ def fit(
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. A GPU run computes the k-means++ seeding on the GPU
-    when ``n * k * d >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, it fits in
-    memory and ``deterministic`` is off, and otherwise on the CPU (``info["seeding_device"]``); the two can pick
-    different rows. ``nepochs=None`` means 20 epochs for
+    when ``n * k * d >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, the engine estimates the
+    memory of the run (``info["memory_estimate_bytes"]``), the GPU has room for both and ``deterministic`` is off,
+    and otherwise on the CPU (``info["seeding_device"]``); the two can pick different rows.
+    ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
