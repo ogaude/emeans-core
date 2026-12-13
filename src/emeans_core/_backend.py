@@ -70,14 +70,19 @@ _LOOKUP_CHUNK = 16384
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
-KMEANS_PP_GPU_MIN_WORK = 1e6
-"""A GPU fit computes its k-means++ seeding on the GPU when ``n * k`` is at least this value and ``n`` at least
-``KMEANS_PP_GPU_MIN_ROWS``: below, the CPU takes a few milliseconds, as little as the GPU."""
+KMEANS_PP_GPU_MIN_WORK = 1e10
+"""A GPU fit computes its k-means++ seeding on the GPU when ``n * k * d`` is at least this value and ``n`` at least
+``KMEANS_PP_GPU_MIN_ROWS``. The first matrix product of a process on an AMD GPU takes over a second (its BLAS
+library is loaded), which a fit does not need otherwise. Measured on an RX 9060 XT and a 10-core CPU: at 1e10 the
+first fit of a process took as long with either seeding, and above it (1.5e10 to 4.6e10) 0.4 to 0.8 times as long
+with the GPU's. The rule depends only on the sizes, so that a fit does not depend on what ran before it."""
 
 KMEANS_PP_GPU_MIN_ROWS = 5000
-"""Each centre costs the GPU about 0.1 ms however few the rows, which the CPU can beat below this many. Measured
-on an RX 9060 XT and a 10-core CPU with 128 to 1024 dimensions: from here on the GPU was the faster one at every
-size (1.1 to 7 times); with 1,000 to 3,162 rows it took 0.5 to 2.6 times as long as the CPU."""
+"""Each centre costs the GPU about 0.1 ms however few the rows, which the CPU can beat below this many."""
+
+_SEEDING_WORKSPACE_BYTES = 384 << 20
+"""What the first GPU seeding of a process leaves allocated (BLAS workspace and kernels): 258 MiB measured on ROCm
+at every size, with a margin."""
 
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
@@ -557,7 +562,7 @@ def _seeding_bytes(n: int, d: int, k: int) -> int:
     """GPU memory ``kmeans_plusplus_gpu`` needs: the FP32 rows, per row and candidate the FP32 product and up to
     four FP64 values, per row five more, and the BLAS workspace."""
     trials = 2 + int(np.log(k))
-    return 4 * n * d + n * (36 * trials + 40) + _LABEL_FIXED_BYTES_OTHER
+    return 4 * n * d + n * (36 * trials + 40) + _SEEDING_WORKSPACE_BYTES
 
 
 def kmeans_plusplus_gpu(torch: Any, x: np.ndarray, k: int, seed: int) -> np.ndarray:
@@ -631,7 +636,7 @@ class _KmeansPlusPlusSeeds:
                 logger.debug("k-means++ seeding on the CPU: PyTorch is set to reduced-precision matrix products")
                 return
             # The BLAS workspace stays allocated after the seeding: training must still fit next to it.
-            need = max(_seeding_bytes(len(x), x.shape[1], k), (training_bytes or 0) + _LABEL_FIXED_BYTES_OTHER)
+            need = max(_seeding_bytes(len(x), x.shape[1], k), (training_bytes or 0) + _SEEDING_WORKSPACE_BYTES)
             room = memory_fraction * _free_gpu_bytes(torch)
             if need > room:
                 logger.info(
@@ -744,7 +749,7 @@ def fit(
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
     otherwise with e-means' own seeded sample of ``k`` rows. A GPU run computes the k-means++ seeding on the GPU
-    when ``n * k >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, it fits in
+    when ``n * k * d >= KMEANS_PP_GPU_MIN_WORK`` and ``n >= KMEANS_PP_GPU_MIN_ROWS``, it fits in
     memory and ``deterministic`` is off, and otherwise on the CPU (``info["seeding_device"]``); the two can pick
     different rows. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
@@ -870,7 +875,8 @@ def fit(
             seeds = kmeanspp = _KmeansPlusPlusSeeds(x, k, seed)
         else:
             seeds = lambda: None  # noqa: E731
-    gpu_seeding = not deterministic and n >= KMEANS_PP_GPU_MIN_ROWS and float(n) * float(k) >= KMEANS_PP_GPU_MIN_WORK
+    large = n >= KMEANS_PP_GPU_MIN_ROWS and float(n) * k * d >= KMEANS_PP_GPU_MIN_WORK
+    gpu_seeding = large and not deterministic
     options: dict[str, Any] = {
         "spherical": spherical,
         "seed": seed,

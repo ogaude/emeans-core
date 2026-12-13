@@ -465,12 +465,14 @@ list.
   otherwise; `nepochs=None` means 20 epochs for those small problems and 5 otherwise (e-means'
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
   compares these defaults with plain e-means.
-- From 0.2.8, a fit on the GPU also computes its k-means++ seeding there when `n × k >= 1e6` and `n >= 5000`; before, the CPU did
-  it, and it could take most of the fit. On an RX 9060 XT, whole fp32 fits were about 2 to 3.6 times faster
-  (10,000 to 100,000 rows). The CPU still seeds smaller fits, fits with `deterministic=True`, and any fit whose
-  seeding does not fit in GPU memory, fails there, or would run with PyTorch's reduced-precision matrix products.
-  The two pick the same rows most of the time, not always: a GPU fit can give slightly different clusters than in
-  0.2.7 for the same `seed`. `info["seeding_device"]` says which one ran.
+- From 0.2.8, a fit on the GPU also computes its k-means++ seeding there when `n × k × d >= 1e10` and
+  `n >= 5000`; before, the CPU did it, and it took most of such a fit. On an RX 9060 XT, whole fp32 fits of that
+  size were 3.5 to 7.5 times faster in a warm process, and the first fit of a process as fast or up to 2.4 times
+  faster. Smaller fits are still seeded on the CPU: the first matrix product on the GPU takes over a second there.
+  With `init="auto"`, only vectors of 1,000 dimensions or more reach that size. The CPU also seeds with
+  `deterministic=True`, when the seeding does not fit in GPU memory or fails there, and when PyTorch is set to
+  reduced-precision matrix products. The two can pick different rows, so such a GPU fit can give slightly
+  different clusters than in 0.2.7 for the same `seed`. `info["seeding_device"]` says which one ran.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.

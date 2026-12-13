@@ -386,7 +386,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 | `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
 | `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
 | `init` | `"k-means++"` or `"sample"` |
-| `seeding_device` | New in 0.2.8. Where the k-means++ seeding ran: `"gpu"` (a GPU run with `n * k >= 1e6` and at least 5,000 rows, without `deterministic=True`, when it fits in GPU memory) or `"cpu"`; `None` without k-means++. `"gpu"` on a CPU run means that the GPU run failed after it, and its seeds were reused |
+| `seeding_device` | New in 0.2.8. Where the k-means++ seeding ran: `"gpu"` (a GPU run with `n * k * d >= 1e10` and at least 5,000 rows, without `deterministic=True`, when it fits in GPU memory) or `"cpu"`; `None` without k-means++. `"gpu"` on a CPU run means that the GPU run failed after it, and its seeds were reused |
 | `nepochs`, `batch_size`, `alpha0`, `n_splits`, `imbalance` | e-means' recipe and final statistics |
 | `recipe` | e-means' full recipe (a dict) |
 | `unused_threshold` | The revival threshold used |

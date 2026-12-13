@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from typing import Any
 
 import numpy as np
@@ -34,13 +36,14 @@ def _offered(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, k: int, **options: 
 @pytest.mark.usefixtures("fake_gpu")
 def test_fit_offers_gpu_seeding_from_the_threshold_up(monkeypatch: pytest.MonkeyPatch) -> None:
     x = blobs(10, 10)
-    assert not _offered(monkeypatch, x, 10)  # n * k = 1000
-    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_WORK", 1000)
+    work = 100 * 10 * x.shape[1]
+    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_WORK", work)
     assert not _offered(monkeypatch, x, 10)  # 100 rows
     monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_ROWS", 101)
     assert not _offered(monkeypatch, x, 10)
     monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_ROWS", 100)
     assert _offered(monkeypatch, x, 10)
+    assert not _offered(monkeypatch, x[:, :-1], 10)
     assert not _offered(monkeypatch, x, 9)
     assert not _offered(monkeypatch, x, 10, deterministic=True)
     assert not _offered(monkeypatch, x, 10, init="sample")
@@ -152,17 +155,36 @@ def test_gpu_seeding_repeats_and_fits_its_memory_estimate() -> None:
     torch.cuda.reset_peak_memory_stats()
     assert np.array_equal(first, _backend.kmeans_plusplus_gpu(torch, x, 60, 1))
     peak = torch.cuda.max_memory_allocated() - before
-    assert peak <= _backend._seeding_bytes(20_000, 64, 60) - _backend._LABEL_FIXED_BYTES_OTHER
+    assert peak <= _backend._seeding_bytes(20_000, 64, 60) - _backend._SEEDING_WORKSPACE_BYTES
     assert torch.cuda.memory_allocated() == before
+
+
+@pytest.mark.gpu
+def test_what_the_first_gpu_seeding_keeps_is_counted() -> None:
+    """In a fresh process: the BLAS library and kernels are loaded once, and stay."""
+    code = """
+import faiss, numpy as np, torch
+from emeans_core import _backend
+x = np.random.default_rng(0).normal(size=(10_000, 64)).astype(np.float32)
+torch.zeros(1).cuda()
+torch.cuda.empty_cache()
+before = _backend._free_gpu_bytes(torch)
+_backend.kmeans_plusplus_gpu(torch, x, 50, 0)
+print(before - _backend._free_gpu_bytes(torch))
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert int(done.stdout) <= _backend._SEEDING_WORKSPACE_BYTES
 
 
 @pytest.mark.gpu
 def test_a_gpu_fit_seeds_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     x = blobs(100, 100, dim=64)
+    assert fit(x, 100, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # n * k * d = 6.4e7
+    monkeypatch.setattr(_backend, "KMEANS_PP_GPU_MIN_WORK", 6.4e7)
     assert fit(x[:4999], 300, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # too few rows
     out = fit(x, 100, spherical=True, device="gpu")
     assert (out.backend, out.info["init"], out.info["seeding_device"]) == ("gpu", "k-means++", "gpu")
-    assert fit(x, 99, spherical=True, device="gpu").info["seeding_device"] == "cpu"  # below 1e6
+    assert fit(x, 99, spherical=True, device="gpu").info["seeding_device"] == "cpu"
     assert fit(x, 100, spherical=True, device="cpu").info["seeding_device"] == "cpu"
     assert dedup(x, num_clusters=100, device="gpu").backend == "gpu"
 
