@@ -85,3 +85,8 @@ depend on `emeans_core.__all__` and on `emeans_core.env` and `emeans_core.cache`
 change of results, is a breaking change (minor version bump while in 0.x). A change to the public API updates `API.md` in the same commit:
 `tests/test_api_doc.py` fails when a public name, a signature, a dataclass field or a run report
 key is missing from it.
+
+A release changes the version in `pyproject.toml`, `uv.lock`, `src/emeans_core/__init__.py`, `CHANGELOG.md` (section
+and link), `README.md` (status line and the table under *Versioning*) and `API.md`: `tests/test_release.py` and
+`tests/test_api_doc.py` fail when one of them is missed. They cannot tell whether the text is complete: compare the code changes since the last tag with
+the documentation, the list of changed results under *Versioning* included.
