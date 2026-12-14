@@ -72,7 +72,8 @@ class _PairStats:
     figure comes from the same similarity. The scan goes down to ``cut - band``, and the pairs near
     ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i).
     ``add_block`` takes whole blocks: their dense parts give the same figures without reading the pairs.
-    ``leading``: on the CPU, rule most pairs out with a cheaper product first (``_leading``)."""
+    ``compared``: the rows the blocks hold; with them, most pairs are ruled out on the CPU by a cheaper product
+    first (``_leading``)."""
 
     def __init__(
         self,
@@ -81,10 +82,10 @@ class _PairStats:
         own: np.ndarray,
         probes: np.ndarray,
         limit: int | None,
-        leading: bool = False,
+        compared: np.ndarray | None = None,
     ) -> None:
         n = len(own)
-        self.leading = leading
+        self.compared = compared
         self.bound: LeadingBound | None = None
         self.x, self.cut, self.band = x, cut, _band(x.shape[1])
         self.squares = np.full(n, np.nan)  # squared norms in float64, computed when needed
@@ -126,14 +127,11 @@ class _PairStats:
         """The pairs of a packed group of blocks, by chunks of at most ``_DENSE_CELLS`` cells. A chunk with
         few candidate pairs goes through ``add``; a dense one (a pile of similar rows) is reduced where it
         lies, so that memory and host transfers follow its rows, not its pairs."""
-        if self.leading and sims.torch is None:
-            if self.bound is None:
-                self.bound = LeadingBound(sims.x, sims.threshold)
-            pairs = self.bound.pairs(rows, cols)
-            if pairs is not None:
-                if pairs[0].size:
-                    self.add(*pairs)
-                return
+        pairs = self._by_bound(sims, rows, cols)
+        if pairs is not None:
+            if pairs[0].size:
+                self.add(*pairs)
+            return
         s = sims.similarities(rows, cols)
         dev = _Device(sims.torch)
         real_r, real_c = dev.put(rows >= 0), dev.put(cols >= 0)
@@ -150,6 +148,20 @@ class _PairStats:
                 self.add(rows[bs, vs][b, v], cols[bs][b, h], dev.host(sc[cand]).astype(np.float32))
                 continue
             self._dense(dev, sc, cand, rows[bs, vs], cols[bs], r[bs, vs], c[bs])
+
+    def _by_bound(
+        self, sims: BlockSimilarities, rows: np.ndarray, cols: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """The candidate pairs of the blocks found with ``LeadingBound``, ``None`` to compute the full product."""
+        if self.compared is None or sims.torch is not None:
+            return None
+        try:
+            if self.bound is None:
+                self.bound = LeadingBound(sims.x, self.compared, sims.threshold)
+            return self.bound.pairs(rows, cols)
+        except (MemoryError, np.linalg.LinAlgError):  # only a shortcut: the full product needs neither
+            self.compared = self.bound = None
+            return None
 
     def _dense(self, dev: _Device, s: Any, cand: Any, rows: np.ndarray, cols: np.ndarray, r: Any, c: Any) -> None:
         """``add`` for a dense chunk: the same pairs, kept and decided by the same rules, reduced per row."""
@@ -532,13 +544,13 @@ def connected_pairs(
         own = probes[:, 0]
         rows = np.flatnonzero(unit.any(axis=1)) if zero_rows == "keep" else np.arange(n, dtype=np.int64)
         blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
-        leading = given is None and types is None and worthwhile(len(rows), d)
+        compared = rows if given is None and types is None and worthwhile(len(rows), d) else None
         stats = scan_pairs(
             unit,
             float(cut) - _band(d),
             blocks_v,
             blocks_h,
-            lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to, leading),
+            lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to, compared),
             device=info["check_device"],
             max_elements=_MAX_ELEMENTS,
             notes=info,

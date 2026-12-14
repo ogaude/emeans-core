@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from typing import Any
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 
 from emeans_core import _leading, _pairs, connected_pairs, l2_normalize
 from emeans_core._blocks import BlockSimilarities
+from emeans_core._vectors import EXACT_VALUES
 
 
 def _pairs_near(rng: np.random.Generator, n: int, d: int, cut: float) -> np.ndarray:
@@ -94,9 +96,10 @@ def test_no_pair_is_lost(small: pytest.MonkeyPatch, kind: str, cut: float, unit_
 def test_the_bound_is_never_below_the_product() -> None:
     for kind in ("even", "uneven", "flat", "copies"):
         x = _data(kind, 600, 512, 0.9)
-        directions = _leading._directions(x, np.random.default_rng(0))
+        rows = np.arange(len(x))
+        directions = _leading._directions(x, rows, np.random.default_rng(0))
         np.testing.assert_allclose(directions.T @ directions, np.eye(_leading.DIRECTIONS), atol=1e-12)
-        h = _leading._describe(x, directions).astype(np.float64)
+        h = _leading._describe(x, rows, directions).astype(np.float64)
         exact = x.astype(np.float64) @ x.astype(np.float64).T
         assert (h @ h.T - exact).min() > -1e-6
 
@@ -159,7 +162,7 @@ def test_not_used_on_the_gpu_path(small: pytest.MonkeyPatch) -> None:
     """The sink asks for the bound only when the similarities are computed with numpy."""
     x = _data("even", 200, 64, 0.9)
     zeros = np.zeros(200, dtype=np.int64)
-    stats = _pairs._PairStats(x, np.float32(0.9), zeros, zeros[:, None], None, leading=True)
+    stats = _pairs._PairStats(x, np.float32(0.9), zeros, zeros[:, None], None, np.arange(200))
     sims = BlockSimilarities(x, 0.9)
     sims.torch = object()
     with pytest.raises(AttributeError):  # goes straight to the product, which this stand-in lacks
@@ -172,7 +175,62 @@ def test_padding_is_no_row(small: pytest.MonkeyPatch) -> None:
     small.setattr(_leading, "_LEFT", 1.0)
     rng = np.random.default_rng(0)
     x = l2_normalize((1 + 0.01 * rng.standard_normal((200, 64))).astype(np.float32))
-    found = _leading.LeadingBound(x, 0.9).pairs(np.array([[3, 4, -1], [7, 8, 9]]), np.array([[4, 5, 6], [9, -1, -1]]))
+    found = _leading.LeadingBound(x, np.arange(200), 0.9).pairs(
+        np.array([[3, 4, -1], [7, 8, 9]]), np.array([[4, 5, 6], [9, -1, -1]])
+    )
     assert found is not None
     i, j, _ = found
     assert sorted(zip(i.tolist(), j.tolist(), strict=True)) == [(3, 4), (3, 5), (3, 6), (4, 5), (4, 6), (7, 9), (8, 9)]
+
+
+def test_zero_rows_are_neither_sampled_nor_described(small: pytest.MonkeyPatch) -> None:
+    """Mostly zero rows: they would make any bound look useful, and cost memory for nothing."""
+    rows = np.sort(np.random.default_rng(0).permutation(5000)[:600])
+    x = np.zeros((5000, 64), dtype=np.float32)
+    x[rows] = _data("flat", 600, 64, 0.95)
+    seen: list[_leading.LeadingBound] = []
+    real = _leading.LeadingBound.pairs
+    small.setattr(_leading.LeadingBound, "pairs", lambda self, r, c: (seen.append(self), real(self, r, c))[1])
+    got = connected_pairs(x, 0.9, device="cpu", list_pairs_up_to=None, zero_rows="keep")
+    assert seen[0].described is not None
+    assert len(seen[0].described) == 600
+    assert got.pair_count > 0
+    _same(got, _without(x, 0.9, zero_rows="keep"))
+    seen.clear()  # a pile: the bound is useless, however many zero rows there are
+    x[rows] = l2_normalize((1 + 0.1 * np.random.default_rng(0).standard_normal((600, 64))).astype(np.float32))
+    connected_pairs(x, 0.9, device="cpu", zero_rows="keep")
+    assert seen[0].described is None
+
+
+@pytest.mark.parametrize("where", ["_directions", "_describe", "pairs"])
+@pytest.mark.parametrize("error", [MemoryError, np.linalg.LinAlgError])
+def test_a_bound_that_fails_leaves_the_full_product(
+    small: pytest.MonkeyPatch, where: str, error: type[Exception]
+) -> None:
+    x = _data("even", 600, 64, 0.95)
+    calls: list[int] = []
+
+    def fail(*args: Any) -> Any:
+        calls.append(1)
+        raise error("no")
+
+    small.setattr(_leading.LeadingBound if where == "pairs" else _leading, where, fail)
+    got = connected_pairs(x, 0.9, device="cpu", list_pairs_up_to=None)
+    assert calls == [1]  # not tried again
+    expected = _without(x, 0.9)
+    _same(got, expected)
+    np.testing.assert_array_equal(got.pairs[2], expected.pairs[2])
+
+
+def test_describing_wide_rows_takes_bounded_steps() -> None:
+    """The float64 copies follow ``EXACT_VALUES``, not the dimension."""
+    d = 4096
+    x = np.ones((6000, d), dtype=np.float32) / 64
+    directions = np.linalg.qr(np.random.default_rng(0).standard_normal((d, 8)))[0]
+    tracemalloc.start()
+    try:
+        _leading._describe(x, np.arange(len(x)), directions)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2.5 * 8 * EXACT_VALUES  # two steps at most at a time; all the rows take 5.9 times one
