@@ -47,39 +47,38 @@ METHODOLOGY = """\
 PROVENANCE = """\
 ## Where these results come from
 
-Every table shows the latest run of its workload. All were re-run on 2026-12-11 with emeans-core
-0.2.6 (commit `10ab4ac`) and emeans-rocm 0.2.16, with the same parameters as the earlier runs, which
-stay in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, and
-those of emeans-core 0.1.0 and 0.2.0). CPU timings come from CPU-only runs, GPU timings from GPU runs.
-Torch was installed for the CPU-only runs but not imported: checked at the end of each run's main
-process, and for the fresh processes of the first-fit table in one separate run of their script.
+Every table shows the latest run of its workload. All but the GPU selection table were re-run on
+2026-12-14 with faiss-cpu 1.16.1, emeans-rocm 0.2.16 and the code that follows emeans-core 0.2.8 (backend
+workload: commit `3636b4b`; the others: `81fa939` or later, whose fits are the same), with the same parameters as
+the earlier runs, which stay in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds
+unchanged, and those of emeans-core 0.1.0, 0.2.0 and 0.2.6). CPU timings come from CPU-only runs, GPU timings
+from GPU runs; the CPU-only runs do not import torch.
 
-**All tables were recorded with faiss-cpu 1.16.0.** emeans-core now needs 1.16.1, which makes most CPU fits
-faster: the CPU times of clustering and the GPU's speed-ups over the CPU are lower with it. Not measured again yet.
+**The GPU selection table was not re-run**: it dates from 2026-12-11, with emeans-core 0.2.6 and faiss-cpu 1.16.0.
 
-The backend, dedup-modes and selection workloads were run three times, in fresh processes, CPU and
-GPU runs alternated. **Their tables show the last of the three runs**, not the median, and it was the
-slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
-in the dedup modes, up to 39% in its GPU fits (10,000 x 1024), and up to about twice it in the threads
-table (OpenMP, 100 rows). The cause was not found. README.md gives medians, with ranges for the dedup modes; all
-runs are in the files. The synthetic dedup workloads and the seeding table were run once, except the
-GPU fp32 cells with 1 neighbour, run twice (the second run is shown).
+The backend and dedup-modes workloads were run three times, in fresh processes, CPU and GPU runs alternated
+for the backend only. **Their tables show the last of the three runs**, not the median: up to 13% above it in
+the fits of the backend table, up to 7% in the dedup modes, and up to 1.9 times it in the threads table
+(OpenMP, 100 rows). README.md gives medians, with ranges for the dedup modes; all runs are in the files. The
+seeding table and the CPU runs of the synthetic dedup workload were run once. Its GPU cells were run once or
+twice, and more often where memory was short:
 
-Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
+**The GPU cells of 1,000,000 x 1024, and fp16 at 1,000,000 x 768, first ran while the machine was short of memory**
+and swapping. They took up to 1.8 times as long as on 2026-12-11 and were run again, with more memory free. fp32
+and bf16 then took 0.99 to 1.06 times as long as on 2026-12-11, and fp16 at 768 dimensions 1.04 times. **fp16 at
+1,000,000 x 1024, which needs the most memory, stayed slow: 12.8 s against 9.1 s.** The code of 2026-12-11, run again
+the same evening, took 12.2 and 12.8 s, so the cause is the state of the machine, not the code. The tables show
+the last run of each cell.
 
-- Blocked GPU dedup on synthetic vectors takes 0.79 to 1.00 times as long (neighbour sweep included; the
-  exact rule 0.99 to 1.04 times), with less peak VRAM at 100,000 rows, except fp16 at
-  1,000,000 x 1024: 9.1 s against 7.9 s, slower than in the earlier run. That cell was not repeated
-  and the cause is unknown; training took about the same time.
-  CPU times are within 4%.
-- Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU. The
-  other dedup modes take 0.97 to 1.11 times as long on the CPU (0.97 to 1.06 for the medians of the three
-  runs) and 0.77 to 1.07 times on the GPU.
-- The CPU fits of the GPU run are no longer slowed by torch: the platform manifest now imports faiss
-  before torch. Larger fits are slower than in the earlier run: 1.07 to 1.29 times as long from 10,000
-  rows on, and 1.11 times at 5,000 x 1024.
-- Drops, precision, recall and share of exact drops are unchanged (one drop less in one bf16 run of
-  1,000,000 rows), and so is the seeding table.
+Against the tables of 2026-12-11 (emeans-core 0.2.6, faiss-cpu 1.16.0), medians where there are several runs:
+
+- CPU fits take 0.33 to 0.72 times as long in the CPU-only runs, so the GPU's speed-up over the CPU is lower. GPU
+  fits take 0.86 to 1.13 times as long.
+- Blocked dedup on the CPU takes 0.44 to 0.62 times as long up to 100,000 rows and 0.76 to 0.84 times at
+  1,000,000. The exact modes do not cluster: 0.93 to 1.10 times.
+- GPU dedup takes 0.90 to 1.04 times as long, apart from the cells above.
+- Drops, precision, recall and share of exact drops are unchanged on the CPU and in the dedup modes. The seeding
+  table changed: faiss-cpu 1.16.1 gives other clusters for the same seed in some fits.
 """
 
 
