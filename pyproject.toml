@@ -33,11 +33,12 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
-# faiss-cpu ships e-means' CPU engine (faiss.contrib.e_means.NumpyEmeans); 1.16.0 imports numpy._core (numpy 2).
+# faiss-cpu ships e-means' CPU engine (faiss.contrib.e_means.NumpyEmeans);
+# 1.16.1 has compiled per-cluster sums, and gives other clusters than 1.16.0 in some fits. It needs numpy 2.
 # torch and emeans-rocm are detected at runtime, never imported at package import.
 dependencies = [
     "numpy>=2.0,<3",
-    "faiss-cpu>=1.16.0,<2",
+    "faiss-cpu>=1.16.1,<2",
 ]
 
 [project.optional-dependencies]

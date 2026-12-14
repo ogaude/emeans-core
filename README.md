@@ -63,14 +63,15 @@ an NVIDIA GPU only, so AMD users should move to `"gpu"` or `"rocm"`. Every name 
 
 ### Dependency versions
 
-`numpy>=2.0,<3` and `faiss-cpu>=1.16.0,<2` are the only dependencies, capped below their next
+`numpy>=2.0,<3` and `faiss-cpu>=1.16.1,<2` are the only dependencies, capped below their next
 major version on purpose:
 
 - **faiss-cpu.** The CPU engine is `faiss.contrib.e_means`, a contrib module that this package
   imports by path, with `faiss.knn` and faiss's OpenMP thread controls. Contrib modules sit
   outside faiss's core API, and a major release is where a module path or a constructor
   argument would change. Under the cap, an incompatible faiss can't arrive with a routine
-  `pip install -U`. The floor, 1.16.0, is the faiss release the parity baseline was recorded with.
+  `pip install -U`. The floor, 1.16.1, is the faiss release the parity baseline was recorded with. It makes
+  most CPU fits faster than 1.16.0, and gives other, equally valid clusters in some of them.
 - **numpy.** Results are meant to be reproducible for a given seed. The parity test compares
   centroids, labels and duplicate decisions bit for bit with emeans-langchain 0.1.1, and its
   baseline is strict only under the numpy and faiss versions, and on the CPU, it was recorded with.
@@ -574,7 +575,8 @@ clusters, CPU against GPU fit times, first-call cost, threads, the small-input s
 `dedup`'s exact and components modes, and the first-fit cost of GPU selection, each with its platform
 manifest. Every table was recorded with emeans-core 0.2.6 on 2026-12-11. The backend, modes and selection
 workloads were run three times, and their tables show the last run, which was often the slowest: the
-figures quoted above are medians of the three. The earlier runs (emeans-langchain's, on the code that
+figures quoted above are medians of the three. All CPU figures, here and above, were measured with faiss-cpu
+1.16.0: with 1.16.1, the minimum now, most CPU fits are faster, so the GPU's lead is smaller. The earlier runs (emeans-langchain's, on the code that
 moved here, and those of emeans-core 0.1.0 and 0.2.0) stay in `benchmarks/results/`, and the file says
 which runs each table comes from.
 

@@ -26,7 +26,7 @@ gives for Python 3.12 and later.
 
 ```bash
 uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install \
-  "emeans-langchain==0.1.1" "numpy==2.5.5" "faiss-cpu==1.16.0"
+  "emeans-langchain==0.1.1" "numpy==2.5.5" "faiss-cpu==1.16.1"
 /tmp/lc-0.1.1/bin/python tests/parity/baseline.py record /tmp/lc-0.1.1.npz
 EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz uv run pytest tests/test_parity.py
 ```

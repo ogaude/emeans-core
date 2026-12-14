@@ -54,6 +54,9 @@ those of emeans-core 0.1.0 and 0.2.0). CPU timings come from CPU-only runs, GPU 
 Torch was installed for the CPU-only runs but not imported: checked at the end of each run's main
 process, and for the fresh processes of the first-fit table in one separate run of their script.
 
+**All tables were recorded with faiss-cpu 1.16.0.** emeans-core now needs 1.16.1, which makes most CPU fits
+faster: the CPU times of clustering and the GPU's speed-ups over the CPU are lower with it. Not measured again yet.
+
 The backend, dedup-modes and selection workloads were run three times, in fresh processes, CPU and
 GPU runs alternated. **Their tables show the last of the three runs**, not the median, and it was the
 slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
