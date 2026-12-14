@@ -21,6 +21,11 @@ the minor version.
   Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. Where the
   bound does not help (0.85 on one of the two data sets), a call took up to 0.16 s longer. It holds 772 more
   bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
+- `nearest_centroids` and the assigners of `make_assigner` are faster on the CPU from about 1,000 rows. Among 100
+  centroids, at 768 dimensions: a lookup took 0.7 ms instead of 37 ms for 1,000 rows, 8 ms instead of 87 ms for
+  10,000, and 91 ms instead of 156 ms for 100,000. With thousands of centroids the gain is small. `find_probes` gains
+  too on the CPU. The check for NaN and infinite values used numpy's threads, which then slowed faiss's down; in
+  these calls it now runs on one thread. Results and errors are the same.
 
 ### Documentation
 

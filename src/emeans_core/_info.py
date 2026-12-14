@@ -53,7 +53,7 @@ def nearest_centroids(
     if precision == "fp16" and (not gpu or metric != "ip"):
         msg = "precision='fp16' needs a GPU device and metric='ip'"
         raise ValueError(msg)
-    _backend.check_rows(centroids, None, what="centroids")
+    _backend.check_rows(centroids, None, what="centroids", one_thread=not (gpu and metric == "ip"))
     if len(centroids) == 0:
         msg = "centroids must not be empty"
         raise ValueError(msg)

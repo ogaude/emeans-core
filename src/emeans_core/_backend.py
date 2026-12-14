@@ -560,10 +560,11 @@ def resolve_init(init: str, n: int, k: int) -> str:
     return init
 
 
-def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.ndarray:
+def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0, one_thread: bool = False) -> np.ndarray:
     """``rows`` as a contiguous float32 matrix, or ``ValueError`` unless they are 2-D, finite and of
     dimension ``d`` (when given); errors name rows counted from ``offset``. Converting and checking
-    in one step keeps a sequence of rows from being converted twice."""
+    in one step keeps a sequence of rows from being converted twice. ``one_thread``: see
+    ``nonfinite_rows``."""
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         part = np.ascontiguousarray(rows, dtype=np.float32)
     if part.ndim != 2 or (d is not None and part.shape[1] != d):
@@ -571,7 +572,7 @@ def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.
         got = f"rows of shape {part.shape[1:]}" if part.ndim == 2 else f"shape {part.shape}"
         msg = f"{what} must be a 2-D matrix of rows{want}, got {got}"
         raise ValueError(msg)
-    rows_bad = nonfinite_rows(part)
+    rows_bad = nonfinite_rows(part, one_thread=one_thread)
     if rows_bad.size:
         bad = (offset + rows_bad[:10]).tolist()
         msg = f"{what} contains NaN or infinite values at row(s) {bad}"
@@ -579,30 +580,34 @@ def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.
     return part
 
 
-def nonfinite_rows(x: np.ndarray) -> np.ndarray:
+def nonfinite_rows(x: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
     """Indexes of the rows of a float32 matrix holding NaN or infinite values.
 
     Each row's sum, as one matrix-vector product with a vector of ones (BLAS, several threads):
     a NaN or an infinity in a row makes its sum NaN or infinite. Only rows whose sum is not
     finite are then checked value by value, so a finite row whose sum overflows is not reported.
-    About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary."""
+    About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary.
+
+    ``one_thread``: sum on the calling thread, for a faiss lookup right after. The check is slower by
+    itself, but numpy's BLAS threads stay busy for a while after a product and compete with faiss's
+    for the cores: a lookup of 1,000 rows among 100 centroids took 37 ms after it instead of 0.7."""
     if x.size == 0:
         return np.zeros(0, dtype=np.int64)
     with np.errstate(invalid="ignore", over="ignore"):
-        sums = x @ np.ones(x.shape[1], dtype=x.dtype)
+        sums = np.einsum("ij->i", x) if one_thread else x @ np.ones(x.shape[1], dtype=x.dtype)
     suspect = np.flatnonzero(~np.isfinite(sums))
     if suspect.size == 0:
         return suspect
     return suspect[~np.isfinite(x[suspect]).all(axis=1)]
 
 
-def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536) -> None:
+def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536, one_thread: bool = False) -> None:
     """Raise ``ValueError`` unless ``x`` is a 2-D set of finite rows (of dimension ``d`` when given).
 
     Streams through ``x`` in row chunks, so a matrix needs no full-size temporary. A NaN would
-    otherwise rank first or crash the engine."""
+    otherwise rank first or crash the engine. ``one_thread``: see ``nonfinite_rows``."""
     for begin in range(0, len(x), chunk):
-        checked_rows(x[begin : begin + chunk], d, what=what, offset=begin)
+        checked_rows(x[begin : begin + chunk], d, what=what, offset=begin, one_thread=one_thread)
 
 
 def check_device(device: str) -> None:
@@ -1456,7 +1461,7 @@ def nearest_centroids(
     with np.errstate(over="ignore"):
         x_np = np.ascontiguousarray(x, dtype=np.float32)
     if check:  # on the converted matrix: a sequence of rows is converted once
-        check_rows(x_np, c_np.shape[1], what="x")
+        check_rows(x_np, c_np.shape[1], what="x", one_thread=True)
     _, idx = faiss.knn(
         x_np,
         c_np,
