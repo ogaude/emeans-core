@@ -102,6 +102,30 @@ def test_values_beyond_float32_raise_value_error_without_warning() -> None:
             fit(x, 4, spherical=True)
 
 
+@pytest.mark.parametrize("d", [1, 7, 64, 771])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("one_thread", [False, True])
+def test_nonfinite_rows_sees_a_bad_value_in_any_column(d: int, value: float, one_thread: bool) -> None:
+    from emeans_core._backend import nonfinite_rows
+
+    x = np.ones((2 * d + 1, d), dtype=np.float32)
+    x[2 * np.arange(d) + 1, np.arange(d)] = value  # every other row, each in its own column
+    assert nonfinite_rows(x, one_thread=one_thread).tolist() == list(range(1, 2 * d, 2))
+    assert nonfinite_rows(np.asfortranarray(x), one_thread=one_thread).tolist() == list(range(1, 2 * d, 2))
+    assert nonfinite_rows(x[::2], one_thread=one_thread).size == 0
+
+
+def test_nonfinite_rows_with_opposite_infinities_and_overflowing_sums() -> None:
+    from emeans_core._backend import nonfinite_rows
+
+    x = np.zeros((4, 64), dtype=np.float32)
+    x[1, [3, 40]] = np.inf, -np.inf
+    x[2] = np.finfo(np.float32).max  # finite, though its sum is not
+    x[3] = -np.finfo(np.float32).max
+    assert nonfinite_rows(x).tolist() == [1]
+    assert nonfinite_rows(x, one_thread=True).tolist() == [1]
+
+
 def test_nonfinite_rows_finds_every_bad_row_and_only_those() -> None:
     from emeans_core._backend import nonfinite_rows
 
@@ -376,3 +400,37 @@ def test_nearest_centroids_does_not_convert_a_list_to_see_whether_it_is_empty() 
     assert len(conversions) == 1
     with pytest.raises(ValueError, match="2-D matrix of rows"):
         nearest_centroids(np.float32(1), x)  # type: ignore[arg-type]
+
+
+def test_only_cpu_lookups_check_on_one_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Right before a faiss lookup, numpy's threads would slow faiss's down; elsewhere they are the faster way."""
+    from emeans_core import _backend, connected_pairs, find_probes, nearest_centroids
+
+    x = np.random.default_rng(0).standard_normal((60, 8)).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    labels = nearest_centroids(x, x[:4], 1)[:, 0]
+    assigner = make_assigner(x[:4], spherical=True)
+    used: list[bool] = []
+    real = _backend.nonfinite_rows
+
+    def spy(rows: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
+        used.append(one_thread)
+        return real(rows, one_thread=one_thread)
+
+    monkeypatch.setattr(_backend, "nonfinite_rows", spy)
+    for lookup in (
+        lambda: nearest_centroids(x, x[:4], 1),
+        lambda: nearest_centroids(x, x[:4], 1, metric="l2"),
+        lambda: nearest_centroids(x, x[:4], 1, metric="l2", device="gpu"),  # l2 always runs on the CPU
+        lambda: assigner.assign(x),
+        lambda: find_probes(x, labels, x[:4]),
+    ):
+        used.clear()
+        lookup()
+        assert used
+        assert all(used)
+    for other in (lambda: fit(x, 4, spherical=True, device="cpu"), lambda: connected_pairs(x, 0.9, device="cpu")):
+        used.clear()
+        other()
+        assert used
+        assert not any(used)

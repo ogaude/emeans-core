@@ -887,7 +887,7 @@ def find_probes(
     given_labels, space = _check_blocking((labels, centroids), raw.shape)
     if len(raw) == 0:
         return np.zeros((0, max(0, min(neighbor_clusters, len(space) - 1)) + 1), dtype=np.int64)
-    bad = _backend.nonfinite_rows(raw)
+    bad = _backend.nonfinite_rows(raw, one_thread=not gpu)
     if bad.size:
         msg = f"embeddings contain NaN or infinite values at {where(bad, None)}"
         raise ValueError(msg)
