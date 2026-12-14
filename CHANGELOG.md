@@ -29,7 +29,10 @@ the minor version.
 
 ### Documentation
 
-- README.md and BENCHMARKS.md say that their CPU figures were measured with faiss-cpu 1.16.0.
+- BENCHMARKS.md, and the figures README.md quotes from it, were measured again with faiss-cpu 1.16.1, except the GPU
+  selection table. On the benchmark machine, CPU fits take 0.33 to 0.72 times as long as with 0.2.6 and faiss-cpu
+  1.16.0, and blocked `dedup` on the CPU 0.44 to 0.84 times. The GPU's lead is smaller: about 3 times the CPU's
+  speed at `n * k = 1e6`, the default `gpu_threshold`, instead of 6 to 8. The default does not change.
 - README: "Several processes" says to start worker processes with `spawn` or `forkserver`. With `fork`, large CPU
   calls can hang, and the GPU cannot be used once the parent process has used it. No change of behaviour.
 - API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.
