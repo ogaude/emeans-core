@@ -567,6 +567,38 @@ that reason is logged (once, shared with `fit`), and `info["check_fallback_code"
 The NVIDIA rungs are tested with simulated environments only; the AMD rungs and `native-stock`
 run on an RX 9060 XT in the GPU tests.
 
+### Several processes
+
+Start worker processes with `spawn` or `forkserver`, not with `fork`, which is Python's default on Linux up to 3.13:
+
+```python
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+
+from emeans_core import dedup
+
+
+def count_kept(seed: int) -> int:
+    x = np.random.default_rng(seed).standard_normal((2_000, 64), dtype=np.float32)
+    return len(dedup(x, threshold=0.95, device="cpu").kept)
+
+
+if __name__ == "__main__":
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        print(list(pool.map(count_kept, range(4))))
+```
+
+With `fork`:
+
+- **CPU: a call can hang, without an error.** It happens when the parent process has already made a large CPU call and
+  the forked process makes one too. `fit`, `dedup`, `nearest_centroids` and an assigner's `assign` all hung in our
+  tests. For `fit`, large means `n × k × d` above 2e8; smaller fits run faiss on one thread and did not hang. The cause is in
+  faiss's threads: `faiss.knn` alone hangs the same way (seen with faiss-cpu 1.16.1 on Linux).
+- **GPU: a forked process cannot use the GPU once its parent has.** With `device="gpu"`, torch's `RuntimeError` is
+  raised. With `device="auto"`, large `fit` and `dedup` calls ran on the CPU, with `fallback_code="gpu_error"`.
+
 ## Benchmarks
 
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and 1M

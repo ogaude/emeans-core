@@ -458,10 +458,8 @@ non-2-D or non-finite centroids; with a GPU backend and no working GPU, the impo
 (`ModuleNotFoundError` without torch, for instance).
 
 A CPU assigner can be pickled, so it can be sent to a process pool. A GPU assigner cannot: build it inside each
-process that uses it. In both cases start the processes with `spawn` or `forkserver`, for example
-`ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))`. Do not use `fork`, the default on Linux
-up to Python 3.13: once the parent process has made a large CPU call, a large `assign` in a forked process can
-hang, and once the parent has used the GPU, a forked process cannot use it (`RuntimeError`).
+process that uses it. In both cases start the processes with `spawn` or `forkserver`, not `fork`, with which
+`assign` can hang: see "Several processes" in the README.
 
 ### `Assigner`
 
