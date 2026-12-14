@@ -262,6 +262,25 @@ of two equally similar rows is `partner`. Which of the compared pairs reach the 
 neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
 compare different pairs.
 
+On the CPU, a call without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions first compares the
+rows on 192 leading directions of the data plus the norm of the rest. This gives an upper bound of each similarity, and only pairs whose
+bound reaches the threshold are computed in full, so no pair is missed. It is tried on a sample first, and
+blocks where the bound leaves too many pairs are compared in full. Median times on a 10-core CPU with faiss-cpu 1.16.1, text embeddings
+of 768 (Cohere) and 1,024 (OpenAI) dimensions, without and with the bound:
+
+| Rows | `threshold` | Cohere | OpenAI |
+|---|---|---|---|
+| 10,000 | 0.92 | 0.23 s, 0.13 s | 0.31 s, 0.18 s |
+| 20,000 | 0.92 | 0.81 s, 0.35 s | 0.96 s, 0.40 s |
+| 50,000 | 0.92 | 4.5 s, 1.6 s | 5.3 s, 1.5 s |
+| 50,000 | 0.88 | 4.6 s, 2.7 s | not measured |
+| 50,000 | 0.85 | 4.6 s, 4.8 s | not measured |
+| 10,000 | 0.85 | 0.24 s, 0.29 s | not measured |
+
+At low thresholds on rows that resemble each other the sample turns it off, and the call takes slightly longer (0.05 to 0.16 s in these
+runs). It holds 772 more bytes per row, 39 MB for 50,000 rows. Similarities can differ in their last bits from those
+of the full comparison.
+
 Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
 values, all-zero rows (unless kept), rows off unit norm with `unit_rows=True`, `ids` or `types` of the wrong length and a
 malformed `blocking`; `RuntimeError`, `GpuMemoryError` and `MemoryError` as `dedup`'s check does. An empty `(0, d)` `x` gives an empty result.
