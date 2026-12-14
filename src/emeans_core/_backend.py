@@ -26,6 +26,8 @@ from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
+from emeans_core._sums import with_fast_sums
+
 logger = logging.getLogger("emeans_core")
 
 Device = Literal["auto", "cpu", "gpu", "cuda", "rocm"]
@@ -194,12 +196,13 @@ def faiss_module() -> Any:
 
 
 def cpu_engine() -> Any:
-    """Return ``NumpyEmeans`` from faiss-cpu's ``faiss.contrib.e_means`` (no torch import)."""
+    """Return ``NumpyEmeans`` from faiss-cpu's ``faiss.contrib.e_means`` (no torch import), as a
+    subclass that sums rows per cluster faster, with the same bits (``_sums.with_fast_sums``)."""
     with _lock:
         if "cpu_engine" not in _cache:
             faiss_module()
             module = importlib.import_module("faiss.contrib.e_means.e_means")
-            _cache["cpu_engine"] = module.NumpyEmeans
+            _cache["cpu_engine"] = with_fast_sums(module.NumpyEmeans)
         return _cache["cpu_engine"]
 
 
