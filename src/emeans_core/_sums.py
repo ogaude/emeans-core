@@ -91,15 +91,17 @@ class _Numpy:
 def with_fast_sums(engine: Any) -> Any:
     """A subclass of ``engine`` (faiss's ``NumpyEmeans``) whose sums use ``add_at``.
 
-    ``_accumulate_core`` is faiss's own function, given a ``np`` whose ``add.at`` is ``add_at``. It is a
-    private method: when a faiss release no longer has it, or it no longer calls ``np.add.at``,
-    ``engine`` is returned as it is, slower and with the same results.
+    Its ``_accumulate_core`` runs faiss's own function, given a ``np`` whose ``add.at`` is ``add_at``; a
+    batch too small to gain runs the function as it is. It is a private method: when a faiss release no
+    longer has it, or it no longer calls ``np.add.at``, ``engine`` is returned unchanged, slower and with
+    the same results.
     """
     method = vars(engine).get("_accumulate_core")
     if (
         not isinstance(method, types.FunctionType)
         or method.__globals__.get("np") is not np
         or method.__closure__ is not None
+        or method.__code__.co_varnames[:3] != ("self", "x", "index")
         or not {"np", "add", "at"} <= set(method.__code__.co_names)
     ):
         return engine
@@ -107,4 +109,10 @@ def with_fast_sums(engine: Any) -> Any:
         method.__code__, {**method.__globals__, "np": _Numpy()}, method.__name__, method.__defaults__
     )
     patched.__kwdefaults__ = method.__kwdefaults__
-    return type(engine.__name__, (engine,), {"__doc__": engine.__doc__, "_accumulate_core": patched})
+
+    def _accumulate_core(self: Any, x: Any, index: Any = None, *args: Any, **kwargs: Any) -> Any:
+        # When the whole batch is too small, so is each chunk of it.
+        run = patched if _pays(len(x if index is None else index), self.d, self.k) else method
+        return run(self, x, index, *args, **kwargs)
+
+    return type(engine.__name__, (engine,), {"__doc__": engine.__doc__, "_accumulate_core": _accumulate_core})

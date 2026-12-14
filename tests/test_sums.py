@@ -141,7 +141,26 @@ def test_this_faiss_gets_the_faster_sums():
     assert engine is not _stock()
     assert issubclass(engine, _stock())
     assert engine.__name__ == "NumpyEmeans"
-    assert engine._accumulate_core.__code__ is _stock()._accumulate_core.__code__
+    assert "_accumulate_core" in vars(engine)
+
+
+def test_small_batches_run_the_stock_method(monkeypatch):
+    def refuse(*args):
+        raise AssertionError("add_at")
+
+    monkeypatch.setattr(_sums._Add, "at", staticmethod(refuse))
+    rng = np.random.default_rng(6)
+    few = l2_normalize(rng.standard_normal((2000, 32)).astype(np.float32))
+    fit(few, 10, spherical=True, device="cpu")
+    with pytest.raises(AssertionError, match="add_at"):
+        fit(l2_normalize(rng.standard_normal((2000, 128)).astype(np.float32)), 10, spherical=True, device="cpu")
+
+
+def test_a_batch_that_does_not_pay_has_no_chunk_that_does():
+    for d in (64, 100, 511, 512, 768):
+        for k in (1, 7, 100, 5000):
+            pays = [_sums._pays(n, d, k) for n in range(1, 9000)]
+            assert pays == sorted(pays)
 
 
 def test_the_faiss_class_is_left_alone():
@@ -174,11 +193,19 @@ def _closure():
     return Engine
 
 
+def _other_arguments():
+    class Engine:
+        def _accumulate_core(self, rows, labels, sums):
+            np.add.at(sums, labels, rows)
+
+    return Engine
+
+
 def _not_a_function():
     return type("Engine", (), {"_accumulate_core": staticmethod(np.zeros)})
 
 
-@pytest.mark.parametrize("make", [_no_method, _other_sums, _closure, _not_a_function])
+@pytest.mark.parametrize("make", [_no_method, _other_sums, _closure, _other_arguments, _not_a_function])
 def test_an_engine_that_changed_is_used_as_it_is(make):
     engine = make()
     assert _sums.with_fast_sums(engine) is engine
