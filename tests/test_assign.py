@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -29,6 +31,16 @@ def test_cpu_assigner_matches_the_reference(spherical: bool) -> None:
     assert labels.dtype == np.int64 and scores.dtype == np.float32 and labels.shape == (500,)
     assert (labels == _reference(x, c, spherical)).mean() > 0.999
     assert make_assigner(c, spherical=spherical, backend=_select.CPU).assign(x)[1].tolist() == labels.tolist()
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+def test_cpu_assigner_can_be_pickled(spherical: bool) -> None:
+    """A CPU assigner can be saved or sent to another process: the copy gives the same results."""
+    x, c = _unit(500, 16, 0), _unit(12, 16, 1)
+    assigner = make_assigner(c, spherical=spherical)
+    copy = pickle.loads(pickle.dumps(assigner))
+    for got, expected in zip(copy.assign(x), assigner.assign(x), strict=True):
+        np.testing.assert_array_equal(got, expected)
 
 
 def test_assigner_rejects_bad_centroids() -> None:

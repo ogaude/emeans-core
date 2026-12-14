@@ -18,6 +18,7 @@ the minor version.
 ### Documentation
 
 - README.md and BENCHMARKS.md say that their CPU figures were measured with faiss-cpu 1.16.0.
+- API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.
 
 ## [0.2.8] - 2026-12-13
 
