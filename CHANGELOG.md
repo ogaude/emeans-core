@@ -7,6 +7,18 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- `faiss-cpu` 1.16.1 is the minimum version (1.16.0 before). A new install already got it. It makes most CPU fits
+  faster, and gives other clusters than 1.16.0 in some fits for the same seed, because faiss places split
+  clusters differently and shuffles the rows differently for seed 0. In `dedup`, other clusters can change which
+  rows are compared, and so which drop. With 1.16.1 on both sides, the CPU results are still those of
+  emeans-langchain 0.1.1, bit for bit.
+
+### Documentation
+
+- README.md and BENCHMARKS.md say that their CPU figures were measured with faiss-cpu 1.16.0.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added

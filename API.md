@@ -383,7 +383,7 @@ of an unexpected type in another engine version are `None` rather than an error.
 |---|---|
 | `backend_detail` | `"cpu"`, or the GPU kernel family that ran: `"gpu-triton"`, `"gpu-pytorch"`, `"gpu-cute"` (`"gpu-<label>"` for another engine label, `"gpu"` without one) |
 | `device_name` | `"cpu"`, or the GPU name torch reports |
-| `engine` | Engine and version, e.g. `"faiss-cpu 1.16.0 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
+| `engine` | Engine and version, e.g. `"faiss-cpu 1.16.1 NumpyEmeans"`, `"emeans-rocm 0.2.11"` |
 | `assignment_backend` | e-means' own label for the assignment code (`"faiss"` on the CPU) |
 | `init` | `"k-means++"` or `"sample"` |
 | `nepochs`, `batch_size`, `alpha0`, `n_splits`, `imbalance` | e-means' recipe and final statistics |
