@@ -18,6 +18,9 @@ the minor version.
 ### Documentation
 
 - README.md and BENCHMARKS.md say that their CPU figures were measured with faiss-cpu 1.16.0.
+- README: "Several processes" says to start worker processes with `spawn` or `forkserver`. With `fork`, large CPU
+  calls can hang, and the GPU cannot be used once the parent process has used it. No change of behaviour.
+- API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.
 
 ## [0.2.8] - 2026-12-13
 

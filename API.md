@@ -457,6 +457,10 @@ per set of centroids and call it many times. `backend` is a [`Backend`](#backend
 non-2-D or non-finite centroids; with a GPU backend and no working GPU, the import or torch error propagates unwrapped
 (`ModuleNotFoundError` without torch, for instance).
 
+A CPU assigner can be pickled, so it can be sent to a process pool. A GPU assigner cannot: build it inside each
+process that uses it. In both cases start the processes with `spawn` or `forkserver`, not `fork`, with which
+`assign` can hang: see "Several processes" in the README.
+
 ### `Assigner`
 
 The protocol `make_assigner` returns. `assign(x)` returns `(scores, labels)` for each row:
