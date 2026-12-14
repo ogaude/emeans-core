@@ -7,6 +7,20 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- CPU fits are faster, with the same results bit for bit. On a 10-core CPU, against the runs recorded with 0.2.6,
+  fits of 500 to 100,000 rows with 384 and 1,024 dimensions take 0.36 to 0.66 times as long, and `dedup` with its
+  default blocking 0.51 to 0.68 times up to 100,000 rows and 0.79 to 0.82 times at 1,000,000. The rows of each
+  cluster are now gathered and added together, in the same order as before. Below 64 dimensions, and for batches
+  too small to gain, the sums are done as before; small fits that gain nothing can take up to about 3%
+  longer. The engine is still faiss's `NumpyEmeans`, whose class is not changed for the rest of the process.
+
+### Documentation
+
+- README.md and BENCHMARKS.md give new CPU timings, and new comparisons of CPU and GPU fits: in a warm process, the
+  GPU now leads from about `n * k = 9e4` (about 3e4 before). `DEFAULT_GPU_THRESHOLD` is unchanged.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added

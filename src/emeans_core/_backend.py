@@ -75,8 +75,8 @@ KMEANS_PP_MAX_WORK = 1e7
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in six
-runs of the backend benchmark on 2026-12-11 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
-of each), 50 to 200 rows took 7.3 to 16.2 ms single-threaded against 23.4 to 152.7 ms with OpenMP. Up to
+runs of the backend benchmark on 2026-12-14 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
+of each), 50 to 200 rows took 7.3 to 10.7 ms single-threaded against 17.8 to 92.0 ms with OpenMP. Up to
 this limit, the median of the single-threaded fits was the lower one at every size, in both kinds of run."""
 
 SMALL_NEPOCHS = 20.0
@@ -85,11 +85,11 @@ SMALL_NEPOCHS = 20.0
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when the work (``n * k``, or ``n * n`` when every pair is
 compared) reaches this value. Measured on an RX 9060 XT against a 10-core CPU (BENCHMARKS.md, backend
-section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.27 to
-0.53x at ``n * k = 1e3`` (the GPU slower),
-0.84 to 2.08x at 1.1e4 (the GPU slower at d=384), 6.02 to 8.20x at 1e6 and 17.5 to 28.9x at 1.1e7 to
-3.2e7 (the largest measured), over three runs on 2026-12-11, of which the table shows the last. The first
-GPU fit in a process takes 1.8 to 2.0 s (torch import, HIP start-up, GPU selection);
+section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.25 to
+0.33x at ``n * k = 1e3`` (the GPU slower), 0.46 to 1.04x at 1.1e4, 0.81 to 1.86x at 3.2e4 (the GPU slower at
+d=384), 2.78 to 3.62x at 1e6 and 11.1 to 15.9x at 1.1e7 to
+3.2e7 (the largest measured), over three runs on 2026-12-14, of which the table shows the last. The first
+GPU fit in a process takes about 1.8 s (torch import, HIP start-up, GPU selection);
 retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
@@ -251,7 +251,7 @@ def gpu_engine_source(engine: str | None = None) -> str:
 
 def _torch() -> Any:
     """Import torch once, faiss first: with torch imported first, most faiss CPU fits of 500 to
-    5,000 rows took 1.25 to 2.58 times as long, up to 3.27 in a separate check (each loads its own OpenMP
+    5,000 rows took 1.44 to 6.9 times as long (each loads its own OpenMP
     runtime; README.md, "Import faiss before torch"). Nothing can be done when the
     application imported torch itself before."""
     with _lock:

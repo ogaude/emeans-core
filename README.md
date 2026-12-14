@@ -67,7 +67,9 @@ an NVIDIA GPU only, so AMD users should move to `"gpu"` or `"rocm"`. Every name 
 major version on purpose:
 
 - **faiss-cpu.** The CPU engine is `faiss.contrib.e_means`, a contrib module that this package
-  imports by path, with `faiss.knn` and faiss's OpenMP thread controls. Contrib modules sit
+  imports by path, with `faiss.knn` and faiss's OpenMP thread controls. It also runs one of the engine's
+  private methods with a faster way to add up the rows of each cluster (same bits); if a faiss release changes that
+  method's shape, the engine is used as it is, slower and with the same results. Contrib modules sit
   outside faiss's core API, and a major release is where a module path or a constructor
   argument would change. Under the cap, an incompatible faiss can't arrive with a routine
   `pip install -U`. The floor, 1.16.0, is the faiss release the parity baseline was recorded with.
@@ -312,15 +314,16 @@ list.
     check's device follows the rule of `exact=True`, with `n × k` as the work.
 - **Exact or blocked?** Clustering costs more than it saves on smaller inputs. Measured on one machine
   (RX 9060 XT; synthetic rows, d=384, threshold 0.92; medians of three runs with their range, where
-  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only):
+  [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only; CPU runs
+  of 2026-12-14, GPU runs of 2026-12-11):
 
   | Rows | Check | CPU | GPU |
   |---|---|---|---|
-  | 20,000 | default blocking | 1.46 s (1.40 to 1.53) | 340 ms (338 to 356) |
-  | 20,000 | `exact=True` | 0.64 s (0.61 to 0.65) | 85 ms (78 to 86) |
-  | 50,000 | default blocking | 1.07 s (1.07 to 1.16) | 249 ms (248 to 249) |
-  | 50,000 | `exact=True` | 3.76 s (3.54 to 3.90) | 356 ms (350 to 374) |
-  | 50,000 | `exact=True`, components | 2.46 s (2.39 to 2.49) | 0.31 s (0.30 to 0.34) |
+  | 20,000 | default blocking | 0.74 s (0.71 to 0.85) | 340 ms (338 to 356) |
+  | 20,000 | `exact=True` | 0.60 s (0.60 to 0.65) | 85 ms (78 to 86) |
+  | 50,000 | default blocking | 0.65 s (0.63 to 0.68) | 249 ms (248 to 249) |
+  | 50,000 | `exact=True` | 3.78 s (3.78 to 3.78) | 356 ms (350 to 374) |
+  | 50,000 | `exact=True`, components | 2.35 s (2.32 to 2.35) | 0.31 s (0.30 to 0.34) |
 
   At 50,000 rows, blocking found 99.9 to 100% of the exact drops.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
@@ -384,8 +387,9 @@ list.
 | Bit-identical repeats (same seed) | yes, tested | not guaranteed | not guaranteed |
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default 1e6). In a
-  warm process, the recorded GPU fits were slower than the CPU fits of the same run at `n × k = 1e3` and,
-  for d=384, at 1.1e4 (0.85 times the CPU's speed, median of three runs); the GPU led from about 3e4 up.
+  warm process, the recorded GPU fits were slower than the CPU fits of the same run at `n × k = 1e3` and
+  1.1e4 (0.49 times the CPU's speed for d=384 and 0.96 for d=1024 at 1.1e4, medians of three runs), and about
+  as fast at 3.2e4 for d=384 (0.94 times); the GPU led from about 9e4 up, and was 3 to 3.5 times faster at 1e6.
   The first GPU fit in a process also pays a start-up cost (torch import, GPU initialisation and GPU
   selection, about 1.8 s here) that the threshold is meant to pay back, so retrieval-sized inputs stay on
   the CPU (backend section of
@@ -476,15 +480,16 @@ list.
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
   compares these defaults with plain e-means.
 - k-means++ seeding runs on the CPU, also when the fit runs on the GPU, where it can take most of the time.
-  `init="sample"` skips it. Median of 10 fits with 0.2.7 (fp32, 20 epochs, text embeddings with d=768, 10-core
-  CPU, RX 9060 XT with Triton, warm process):
+  `init="sample"` skips it. Median of 10 fits (fp32, 20 epochs, text embeddings with d=768, 10-core
+  CPU, RX 9060 XT with Triton, warm process; GPU columns measured with 0.2.7, CPU columns on 2026-12-14 with the
+  faster sums that came after 0.2.8):
 
   | Rows × clusters | CPU, k-means++ | CPU, `"sample"` | GPU, k-means++ | GPU, `"sample"` |
   |---|---|---|---|---|
-  | 1,000 × 32 | 0.108 s | 0.104 s | 0.040 s | 0.036 s |
-  | 10,000 × 100 | 1.19 s | 1.10 s | 0.151 s | 0.050 s |
-  | 10,000 × 1,000 | 2.93 s | 2.08 s | 0.935 s | 0.104 s |
-  | 100,000 × 100 | 11.5 s | 10.2 s | 1.58 s | 0.215 s |
+  | 1,000 × 32 | 0.044 s | 0.039 s | 0.040 s | 0.036 s |
+  | 10,000 × 100 | 0.55 s | 0.45 s | 0.151 s | 0.050 s |
+  | 10,000 × 1,000 | 2.61 s | 1.70 s | 0.935 s | 0.104 s |
+  | 100,000 × 100 | 4.86 s | 3.38 s | 1.58 s | 0.215 s |
 
   What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
   0.2%). On synthetic, well separated clusters (1,024 to 100,000 rows, d=384, 30 seeds), `"sample"` ended 0.6% to
@@ -497,17 +502,17 @@ list.
   threads table of BENCHMARKS.md.
 - **Import faiss before torch** if your application uses both: torch and faiss each load their own OpenMP
   runtime, and `import faiss` before `import torch` avoided the slowdown below.
-  - Speed: when torch was imported first, CPU fits of 500 to 5,000 rows after the first one took 1.25 to
-    2.58 times as long (medians of 3 rounds in fresh processes; single rounds 1.13 to 2.64), except at 5,000
-    rows of 1,024 dimensions (0.93); from 10,000 rows on, 0.85 to 1.02 times. A separate check (other random
-    rows, a new process per shape) measured up to 3.27 times, at 500 rows of 1,024 dimensions. Both were
-    measured for 0.2.6 and are not recorded in BENCHMARKS.md.
+  - Speed: when torch was imported first, CPU fits of 500 to 5,000 rows took 1.44 to 6.9 times as long
+    (medians of 3 rounds in fresh processes; single rounds 1.39 to 6.92), most at 500 rows of 1,024 dimensions,
+    except the first size measured in each process (500 × 384, 1.04) and 5,000 rows of 1,024 dimensions (0.93);
+    from 10,000 rows on, 0.77 to 1.01 times. Measured on 2026-12-14, not recorded in BENCHMARKS.md. With
+    emeans-core 0.2.6 the ratios were lower (1.25 to 2.58), because fits without torch were slower.
   - Results: with torch loaded first, CPU fits can give a different, equally valid clustering than without
     torch (faiss's threads then sum in another order); with faiss first they give the same centroids, bit
     for bit.
   - emeans-core's own torch import is safe: it imports faiss first, unless torch is already loaded. On the
-    benchmark machine, CPU fits of 1,000 × 384 after it took about 57 ms, as without torch, against about
-    109 ms with torch first (fresh processes, not recorded in BENCHMARKS.md).
+    benchmark machine, CPU fits of 1,000 × 384 after it took about 28 ms, as without torch (27 ms), against
+    about 87 ms with torch first (fresh processes, not recorded in BENCHMARKS.md).
   - It imports torch only to use or look for a GPU: with a GPU `device`, with `device="auto"` once
     `n × k >= gpu_threshold` (when torch is installed; for `dedup(exact=True)` and `connected_pairs` the work
     is `n²`, so from about 1,000 rows at the default threshold, and `n × k` for a given `blocking=`), in
@@ -572,11 +577,11 @@ run on an RX 9060 XT in the GPU tests.
 synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2 neighbouring
 clusters, CPU against GPU fit times, first-call cost, threads, the small-input seeding defaults,
 `dedup`'s exact and components modes, and the first-fit cost of GPU selection, each with its platform
-manifest. Every table was recorded with emeans-core 0.2.6 on 2026-12-11. The backend, modes and selection
-workloads were run three times, and their tables show the last run, which was often the slowest: the
-figures quoted above are medians of the three. The earlier runs (emeans-langchain's, on the code that
-moved here, and those of emeans-core 0.1.0 and 0.2.0) stay in `benchmarks/results/`, and the file says
-which runs each table comes from.
+manifest. The CPU timings of `dedup` and the whole backend section were recorded on 2026-12-14, after CPU fits
+became faster; the other tables on 2026-12-11 with emeans-core 0.2.6. The backend, modes and selection
+workloads were run three times, and their tables show the last run: the figures quoted above are medians of
+the three. The earlier runs (emeans-langchain's, on the code that moved here, and those of emeans-core 0.1.0,
+0.2.0 and 0.2.6) stay in `benchmarks/results/`, and the file says which runs each table comes from.
 
 ## Bug reports
 

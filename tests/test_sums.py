@@ -110,6 +110,8 @@ def test_fits_are_those_of_the_stock_engine(monkeypatch):
     for a, b in zip(fast, slow, strict=True):
         assert a.centroids.tobytes() == b.centroids.tobytes()
         assert a.labels.tobytes() == b.labels.tobytes()
+        assert (a.scores is None) == (b.scores is None)
+        assert a.scores is None or a.scores.tobytes() == b.scores.tobytes()
 
 
 def test_a_batch_in_several_chunks():

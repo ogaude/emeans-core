@@ -47,22 +47,36 @@ METHODOLOGY = """\
 PROVENANCE = """\
 ## Where these results come from
 
-Every table shows the latest run of its workload. All were re-run on 2026-12-11 with emeans-core
-0.2.6 (commit `10ab4ac`) and emeans-rocm 0.2.16, with the same parameters as the earlier runs, which
-stay in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, and
-those of emeans-core 0.1.0 and 0.2.0). CPU timings come from CPU-only runs, GPU timings from GPU runs.
-Torch was installed for the CPU-only runs but not imported: checked at the end of each run's main
-process, and for the fresh processes of the first-fit table in one separate run of their script.
+Every table shows the latest run of its workload, with the same parameters as the earlier runs, which stay
+in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, and those of
+emeans-core 0.1.0, 0.2.0 and 0.2.6):
+
+- 2026-12-14, commit `80dd0f9` (after emeans-core 0.2.8, with faster sums in CPU fits): the whole backend
+  section, and the CPU rows of the two dedup sections.
+- 2026-12-11, emeans-core 0.2.6 (commit `10ab4ac`): the GPU rows of the dedup sections, GPU selection, and the
+  seeding table, whose results are those of the current code (the faster sums have the same bits).
+
+All used emeans-rocm 0.2.16. CPU timings come from CPU-only runs, GPU timings from GPU runs. Torch was installed
+for the CPU-only runs but not imported (checked for the runs of 2026-12-11).
 
 The backend, dedup-modes and selection workloads were run three times, in fresh processes, CPU and
-GPU runs alternated. **Their tables show the last of the three runs**, not the median, and it was the
-slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
-in the dedup modes, up to 39% in its GPU fits (10,000 x 1024), and up to about twice it in the threads
-table (OpenMP, 100 rows). The cause was not found. README.md gives medians, with ranges for the dedup modes; all
-runs are in the files. The synthetic dedup workloads and the seeding table were run once, except the
+GPU runs alternated. **Their tables show the last of the three runs**, not the median. On 2026-12-14 it was
+within 6% of the median in the CPU fits of the CPU-only runs and in the CPU dedup modes, up to 21% above it in
+GPU fits (20,000 x 384), and from 0.45 to 1.41 times it in the threads table (OpenMP, 50 and 100 rows). On
+2026-12-11 it was the slowest of the three in many cells. README.md gives medians, with ranges for the dedup
+modes; all runs are in the files. The synthetic dedup workloads and the seeding table were run once, except the
 GPU fp32 cells with 1 neighbour, run twice (the second run is shown).
 
-Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
+CPU runs of 2026-12-14 against those of 2026-12-11 (medians where there are three):
+
+- CPU fits take 0.36 to 0.66 times as long from 500 rows up, and 0.58 to 0.88 times at 100 rows.
+- Blocked CPU dedup takes 0.51 to 0.68 times as long up to 100,000 rows, and 0.79 to 0.82 times at 1,000,000.
+  The exact modes, which do no clustering, take 0.95 to 1.09 times as long.
+- Drops, precision, recall and share of exact drops are unchanged.
+- GPU fits are the same code: 0.86 to 1.09 times as long. Their speed-up over the CPU is lower because the CPU
+  is faster.
+
+Runs of 2026-12-11 (0.2.6) against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
 
 - Blocked GPU dedup on synthetic vectors takes 0.79 to 1.00 times as long (neighbour sweep included; the
   exact rule 0.99 to 1.04 times), with less peak VRAM at 100,000 rows, except fp16 at
