@@ -19,6 +19,7 @@ from emeans_core._dedup import (
     type_codes,
     unit_centroids,
 )
+from emeans_core._leading import LeadingBound, worthwhile
 from emeans_core._vectors import EXACT_VALUES, ZERO_ROWS, checked_unit, l2_normalize, product_error, where
 
 _OP = "connected_pairs"
@@ -70,10 +71,21 @@ class _PairStats:
     in both rows' clusters when each visits the other's. ``add`` keeps one of the two, so that every
     figure comes from the same similarity. The scan goes down to ``cut - band``, and the pairs near
     ``cut`` are decided by a similarity computed again in float64, the same for (i, j) and (j, i).
-    ``add_block`` takes whole blocks: their dense parts give the same figures without reading the pairs."""
+    ``add_block`` takes whole blocks: their dense parts give the same figures without reading the pairs.
+    ``leading``: on the CPU, rule most pairs out with a cheaper product first (``_leading``)."""
 
-    def __init__(self, x: np.ndarray, cut: np.float32, own: np.ndarray, probes: np.ndarray, limit: int | None) -> None:
+    def __init__(
+        self,
+        x: np.ndarray,
+        cut: np.float32,
+        own: np.ndarray,
+        probes: np.ndarray,
+        limit: int | None,
+        leading: bool = False,
+    ) -> None:
         n = len(own)
+        self.leading = leading
+        self.bound: LeadingBound | None = None
         self.x, self.cut, self.band = x, cut, _band(x.shape[1])
         self.squares = np.full(n, np.nan)  # squared norms in float64, computed when needed
         self.content: np.ndarray | None = None
@@ -114,6 +126,14 @@ class _PairStats:
         """The pairs of a packed group of blocks, by chunks of at most ``_DENSE_CELLS`` cells. A chunk with
         few candidate pairs goes through ``add``; a dense one (a pile of similar rows) is reduced where it
         lies, so that memory and host transfers follow its rows, not its pairs."""
+        if self.leading and sims.torch is None:
+            if self.bound is None:
+                self.bound = LeadingBound(sims.x, sims.threshold)
+            pairs = self.bound.pairs(rows, cols)
+            if pairs is not None:
+                if pairs[0].size:
+                    self.add(*pairs)
+                return
         s = sims.similarities(rows, cols)
         dev = _Device(sims.torch)
         real_r, real_c = dev.put(rows >= 0), dev.put(cols >= 0)
@@ -512,12 +532,13 @@ def connected_pairs(
         own = probes[:, 0]
         rows = np.flatnonzero(unit.any(axis=1)) if zero_rows == "keep" else np.arange(n, dtype=np.int64)
         blocks_v, blocks_h = _blocks_of(rows, own, probes, d)
+        leading = given is None and types is None and worthwhile(len(rows), d)
         stats = scan_pairs(
             unit,
             float(cut) - _band(d),
             blocks_v,
             blocks_h,
-            lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to),
+            lambda: _PairStats(unit, cut, own, probes, list_pairs_up_to, leading),
             device=info["check_device"],
             max_elements=_MAX_ELEMENTS,
             notes=info,

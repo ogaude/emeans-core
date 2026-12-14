@@ -14,6 +14,13 @@ the minor version.
   clusters differently and shuffles the rows differently for seed 0. In `dedup`, other clusters can change which
   rows are compared, and so which drop. With 1.16.1 on both sides, the CPU results are still those of
   emeans-langchain 0.1.1, bit for bit.
+- `connected_pairs` is faster on the CPU when it compares every pair (no `blocking`, no `types`) of at least 10,000
+  rows of more than 384 dimensions: 50,000 text embeddings at a `threshold` of 0.92 took 1.6 s instead of 4.5 s
+  (768 dimensions) and 1.5 s instead of 5.3 s (1,024). A cheaper product first gives an upper bound of each similarity, and
+  only the pairs that can reach the threshold are computed in full. The pairs and groups are the same.
+  Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. Where the
+  bound does not help (0.85 on one of the two data sets), a call took up to 0.16 s longer. It holds 772 more
+  bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
 
 ### Documentation
 
