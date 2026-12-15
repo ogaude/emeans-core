@@ -123,3 +123,36 @@ def test_fit_uses_pools_above_the_rule() -> None:
     b = _backend.fit(x, 100, spherical=True, device="cpu", init="k-means++", seed=5)
     assert np.array_equal(a.centroids, b.centroids)
     assert a.info["init"] == "k-means++"
+
+
+_HUGE_ROWS = """
+import warnings
+import numpy as np
+from emeans_core import _backend
+
+warnings.simplefilter("ignore", RuntimeWarning)
+rng = np.random.default_rng(0)
+x = rng.standard_normal((6000, 8)).astype(np.float32)
+x[17] *= np.float32(1e19)  # squared norm above float32's range: a weight of inf
+y = rng.standard_normal((6000, 8)).astype(np.float32) * np.float32(1e24)  # products of inf, distances of NaN
+for rows in (x, y):
+    for pool in (64, _backend._kmeans_plusplus_trials(100)):
+        out = _backend._kmeans_plusplus_pools(rows, 100, 0, pool)
+        assert out.shape == (100, 8)
+    try:
+        _backend.fit(rows, 100, spherical=False, device="cpu", init="auto")  # n * k = 6e5: pools
+    except ValueError:
+        pass  # faiss finds no nearest centroid, as after the greedy seeding
+print("done")
+"""
+
+
+def test_pools_end_with_weights_of_inf_or_nan() -> None:
+    """Every pool's first step takes its draws without the rejection test, which never holds for a weight of
+    inf or NaN: seeding ends after at most ``k - 1`` pools instead of drawing new ones forever."""
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, "-c", _HUGE_ROWS], capture_output=True, text=True, timeout=120, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "done"

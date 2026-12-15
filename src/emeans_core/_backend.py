@@ -623,11 +623,14 @@ def _kmeans_plusplus_pools(x: np.ndarray, k: int, seed: int, pool: int) -> np.nd
         first = True
         while c < k:
             take: list[int] = []
+            if first:  # drawn from this step's law: no rejection, so every pool gives a centre and seeding ends
+                take = list(range(min(trials, want)))  # even with weights of inf or NaN, where the test never holds
+                i = len(take)
             while i < want and len(take) < trials:
                 if u[i] * at_draw[i] < closest[drawn[i]]:
                     take.append(i)
                 i += 1
-            if len(take) < trials and not (first and take):
+            if len(take) < trials and not first:
                 break  # the pool ran out: a new one
             first = False
             merged = np.minimum(dist[take], closest)
