@@ -55,11 +55,13 @@ CPU-only runs do not import torch.
 
 **The GPU selection table was not re-run**: it dates from 2026-12-11, with emeans-core 0.2.6 and faiss-cpu 1.16.0.
 
-The backend and dedup-modes workloads were run three times, in fresh processes, CPU and GPU runs alternated
-for the backend only. **Their tables show the last of the three runs**, not the median: up to 19% above it in
-the fits of the backend table, up to 7% in the dedup modes, and up to 26% in the threads table. README.md gives
-medians, with ranges for the dedup modes; all runs are in the files. The seeding and k-means++ by pools tables
-and the synthetic dedup workload were run once, apart from two GPU cells:
+The backend and dedup-modes workloads were run three times, in fresh processes, CPU and GPU runs alternated.
+**Their tables show the last of the three runs**, not the median: up to 19% above it in the fits of the backend
+table, up to 7% in the dedup modes, and up to 26% in the threads table. README.md gives medians, with ranges for
+the dedup modes; all runs are in the files. The k-means++ by pools table and the CPU synthetic dedup were run
+once. The seeding table ran in the CPU-only and in the GPU process, with the same figures; it shows the GPU
+process's. The GPU synthetic dedup cells of fp32 with one neighbour ran twice (the recall run repeats them), and
+the table shows the second run; two other GPU cells ran three times:
 
 **fp16 at 1,000,000 x 768 and 1,000,000 x 1024 were slow** (10.6 and 18.7 s, then 8.8 and 18.8 s run again alone):
 the range check of fp16 fits copied all the rows (4 GB at 1,024 dimensions) on a machine short of memory. With the
@@ -67,16 +69,17 @@ fix (commit `b125833`) they took 5.2 and 6.4 s, with the same drops, precision a
 runs. The check dates from 2026-12-04, so the earlier runs of these cells paid it too.
 
 Against the tables of 2026-12-14 (same libraries, before the pools and the one-thread row check of `fit`),
-medians where there are several runs:
+medians of the three runs for the backend and dedup-modes workloads, the run each table showed otherwise:
 
-- Fits from `n * k = 5e5`, which now seed by pools: GPU fits take 0.41 to 1.02 times as long (20,000 rows into 141
-  clusters: 0.41 and 0.54 times), CPU fits 0.80 to 1.14 times. Seeding runs on the CPU, so it weighs most in GPU
-  fits.
+- Fits from `n * k = 5e5` to `1e7`, which now seed by pools: GPU fits take 0.41 to 0.78 times as long (20,000 rows
+  into 141 clusters: 0.41 and 0.54 times), CPU fits 0.85 to 1.07 times (CPU-only runs). Seeding runs on the CPU,
+  so it weighs most in GPU fits. Above `1e7`, seeded by a sample as before: 0.99 to 1.02 times on the GPU, 0.93 to
+  1.10 on the CPU.
 - Fits below `5e5`, whose seeds did not change: 0.86 to 1.36 times as long; the threads table 0.81 to 2.29 times,
   as between earlier runs of it.
 - Blocked dedup modes, whose fits of 20,000 rows seed by pools, take 0.49 to 1.03 times as long on the GPU and
   0.85 to 1.08 times on the CPU; the exact modes 0.96 to 1.08 times.
-- Synthetic dedup takes 0.84 to 1.07 times as long, apart from the fp16 cells above (0.49 to 0.65 times).
+- Synthetic dedup takes 0.94 to 1.07 times as long, apart from the fp16 cells above (0.50 and 0.75 times).
 - Drops, precision, recall and share of exact drops are unchanged in the synthetic dedup and the dedup modes, and
   so is the seeding table (its fits are all below `n * k = 5e5`).
 """

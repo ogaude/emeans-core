@@ -74,7 +74,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `threshold` | `0.92` | Cosine similarity at or above which two rows are duplicates, in `[-1, 1]`. From 0.2.4, similarities within the rounding bound of an FP32 product (4.8e-5 at 768 dimensions) are computed again in float64. Rows match from `threshold - 1e-6`. From 0.2.6, identical rows match at any `threshold`: above 0.999998, that margin grows for the whole batch if a row's copy would miss it (by less than 1e-6 on every row measured). A copy's score can then be up to about 2e-6 below 1, so below `threshold` |
 | `keep` | `"first"` | `"first"`: keep order is the input order. `"longest"`: longest first (needs `lengths`), ties by index |
 | `lengths` | `None` | Text length of each row, for `keep="longest"` |
-| `num_clusters` | `None` | Blocking clusters (>= 1; values above `n` are cut to `n`, with a warning). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |
+| `num_clusters` | `None` | Blocking clusters (>= 1; values above `n` are cut to `n`, with a warning once per process). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |
 | `max_cluster_size` | `4096` | Clusters larger than this are split again with e-means (up to 4 rounds); also the size up to which no clustering runs |
 | `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only): the nearest ones other than its own, which counts even when another centroid is nearer. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
 | `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
@@ -87,7 +87,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `seed` | `1234` | e-means seed |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
-| `block_size` | `1024` | Rows compared per matrix product; bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
+| `block_size` | `1024` | Rows compared per matrix product in the leader check (at least 4096 on a GPU; `grouping="components"` sizes its batches itself and ignores it); bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
 | `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
@@ -136,7 +136,7 @@ and `cluster_size`, or more than one of `exact`, `blocking` and a cluster count;
 that is not `ReferenceVectors`, or an `external` that is not `ExternalMatches`; a matrix that is not 2-D, NaN or infinite values, or all-zero
 rows, or rows off unit norm with `unit_rows=True`, in `x` or the references (naming rows or `ids`); `ids`, `lengths`, `types` or `external` of
 the wrong length; reference vectors and `ids` of different lengths; reference `types` and `ids` of
-different lengths (checked when `types` is given); `types` without reference types; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
+different lengths (checked when `types` is given); `types` with a non-empty `reference` that has no `types`; reference vectors of another dimension; a malformed `blocking`. `RuntimeError` for
 a GPU device when no GPU of that kind is usable, or, when clustering runs, no GPU rung passes its probe, and
 `cpu_fallback` is not `True`, with the reason (for example a torch build for the other vendor, a
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
@@ -630,8 +630,8 @@ result (largest difference 1.7e-8 against 2.2e-8, norms within 5.9e-8 of 1 again
 NaN or infinite values, take the scaled path. `dtype=np.float64` reads the input as float64, computes in float64 and casts the
 result to float32 (emeans-haystack's steps, bit for bit, for C-contiguous input). All-zero rows have no direction: with
 `zero_rows="raise"` they raise `ValueError` (naming rows, or `ids`); with `"keep"` (new in 0.2.3) they stay
-zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows (an array without any value is returned empty,
-with its shape), `ids` of the wrong length, an unknown
+zero, so their similarity to every row is 0. `ValueError` also for input that is not a 2-D matrix of non-empty rows (an input without rows is returned empty with
+its shape, whatever its number of dimensions; rows of no values raise), `ids` of the wrong length, an unknown
 `zero_rows` or `method`, a `dtype` other than float32 or float64, and `method="direct"` with `dtype=np.float64`. `dedup` itself still rejects all-zero rows.
 Non-C-contiguous input gives the same result as its C-contiguous copy (from 0.2.6).
 Does not check for NaN or infinite values. In float32 arithmetic (`dtype=np.float32`, either method) it is

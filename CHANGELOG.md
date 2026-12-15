@@ -13,7 +13,7 @@ the minor version.
   faster, and gives other clusters than 1.16.0 in some fits for the same seed, because faiss places split
   clusters differently and shuffles the rows differently for seed 0. In `dedup`, other clusters can change which
   rows are compared, and so which drop. With 1.16.1 on both sides, the CPU results are still those of
-  emeans-langchain 0.1.1, bit for bit.
+  emeans-langchain 0.1.1, bit for bit, below `n × k = 5e5` (see k-means++ by pools below).
 - `connected_pairs` is faster on the CPU when it compares every pair (no `blocking`, no `types`) of at least 10,000
   rows of more than 384 dimensions: 50,000 text embeddings at a `threshold` of 0.92 took 1.6 s instead of 4.5 s
   (768 dimensions) and 1.5 s instead of 5.3 s (1,024). A cheaper product first gives an upper bound of each similarity, and
@@ -27,7 +27,8 @@ the minor version.
   too on the CPU. The check for NaN and infinite values used numpy's threads, which then slowed faiss's down; in
   these calls it now runs on one thread. Rows of at most 4 values are checked column by column. Results and
   errors are the same.
-- `fit` on the CPU checks the rows on one thread too. Fits seeded with `init="sample"` gain most: 4,000 rows of
+- `fit` checks the rows on one thread too when it is known to run on the CPU (`device="cpu"`, a CPU `backend`, or
+  `"auto"` below `gpu_threshold`). Fits seeded with `init="sample"` gain most: 4,000 rows of
   768 dimensions into 100 clusters took 0.10 s instead of 0.19 s. Fits seeded with k-means++ (the default up to `n × k = 1e7`) do not
   gain, as seeding uses numpy's threads itself; running it on one thread was slower overall. Results are the same.
 - k-means++ seeding draws its candidates by pools from `n × k = 5e5` (`init="k-means++"`, or `"auto"` up to
@@ -39,7 +40,7 @@ the minor version.
   synthetic groups and two sets of text embeddings, the mean final inertia stayed within 0.05% of the step-by-step
   seeding's, and within 1.5 standard errors of it (BENCHMARKS.md, k-means++ by pools). Below `n × k = 5e5` the seeds are unchanged,
   and with them the results of emeans-langchain 0.1.1. A pool holds up to 256 MiB of distances, fewer candidates
-  beyond that.
+  beyond that, but never fewer than one step's `2 + log(k)`.
 - GPU fits with `precision="fp16"` check that the rows fit float16's range without a temporary copy of them
   (4 GB at 1,000,000 x 1,024). `dedup` of 1,000,000 synthetic rows of 1,024 dimensions with fp16 peaked 1.4 GB
   lower and took 8.9 to 16.2 s instead of 15.3 to 29.8 s (nine calls each, old and new code alternated in fresh
@@ -51,9 +52,10 @@ the minor version.
 ### Documentation
 
 - BENCHMARKS.md, and the figures README.md quotes from it, were measured again with faiss-cpu 1.16.1, except the GPU
-  selection table. On the benchmark machine, CPU fits take 0.33 to 0.72 times as long as with 0.2.6 and faiss-cpu
-  1.16.0, and blocked `dedup` on the CPU 0.44 to 0.84 times. The GPU's lead is smaller: about 3 times the CPU's
-  speed at `n * k = 1e6`, the default `gpu_threshold`, instead of 6 to 8. The default does not change.
+  selection table. On the benchmark machine, in the runs of 2026-12-14 (before k-means++ by pools), CPU fits took 0.33
+  to 0.72 times as long as with 0.2.6 and faiss-cpu 1.16.0, and blocked `dedup` on the CPU 0.44 to 0.84 times. The GPU's lead is smaller: 4.1 to 5.0 times the
+  CPU's speed at `n * k = 1e6`, the default `gpu_threshold` (with k-means++ by pools on both), instead of 6 to 8.
+  The default does not change.
 - README: "Several processes" says to start worker processes with `spawn` or `forkserver`. With `fork`, large CPU
   calls can hang, and the GPU cannot be used once the parent process has used it. No change of behaviour.
 - API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.

@@ -481,7 +481,7 @@ list.
   From `n × k = 5e5` it draws its candidates by pools, which took 0.27 to 0.51 times as long as the step-by-step
   draws in the k-means++ by pools section of BENCHMARKS.md, with mean inertia within 0.05%. `init="sample"` skips it.
   Median of 10 fits (fp32, 20 epochs, text embeddings with d=768, 10-core CPU, RX 9060 XT with Triton, warm
-  process, faiss-cpu 1.16.1; k-means++ by pools in the last three rows):
+  process, faiss-cpu 1.16.1; k-means++ by pools in the last three rows; not recorded in BENCHMARKS.md):
 
   | Rows × clusters | CPU, k-means++ | CPU, `"sample"` | GPU, k-means++ | GPU, `"sample"` |
   |---|---|---|---|---|
@@ -493,7 +493,8 @@ list.
   What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
   0.2%). On synthetic, well separated clusters (1,024 to 100,000 rows, d=384, 30 seeds), `"sample"` ended 0.6% to
   17% higher on average with `k` equal to their number, 0.5% to 2.2% higher with half as many, and about the same
-  with twice as many. So use k-means++ when the data has distinct groups and `k` is at most about their number: it
+  with twice as many (measured for 0.2.8 with faiss-cpu 1.16.0, before k-means++ by pools; not recorded in
+  BENCHMARKS.md). So use k-means++ when the data has distinct groups and `k` is at most about their number: it
   is the default up to `n × k = 1e7`, above that pass `init="k-means++"`. For repeated GPU fits of embeddings
   without such groups, try `init="sample"` and compare.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
@@ -606,13 +607,15 @@ With `fork`:
 
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and 1M
 synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2 neighbouring
-clusters, CPU against GPU fit times, first-call cost, threads, the small-input seeding defaults,
+clusters, CPU against GPU fit times, first-call cost, threads, the small-input seeding defaults, k-means++ by pools,
 `dedup`'s exact and components modes, and the first-fit cost of GPU selection, each with its platform
-manifest. All tables but the GPU selection one were recorded on 2026-12-14 with faiss-cpu 1.16.1 and the code that
-follows emeans-core 0.2.8; GPU selection dates from 2026-12-11 (0.2.6, faiss-cpu 1.16.0). The backend, modes and
+manifest. All tables but the GPU selection one were recorded on 2026-12-15 with faiss-cpu 1.16.1, emeans-rocm
+0.2.16 and the code that follows emeans-core 0.2.8, with k-means++ by pools; GPU selection dates from 2026-12-11
+(0.2.6, faiss-cpu 1.16.0). The backend, modes and
 selection workloads were run three times, and their tables show the last run: the figures quoted above from
 them are medians of the three. The earlier runs (emeans-langchain's, on the code that
-moved here, and those of emeans-core 0.1.0, 0.2.0 and 0.2.6) stay in `benchmarks/results/`, and the file says
+moved here, those of emeans-core 0.1.0, 0.2.0 and 0.2.6, and those of 2026-12-14, before k-means++ by pools) stay
+in `benchmarks/results/`, and the file says
 which runs each table comes from.
 
 ## Bug reports
