@@ -83,7 +83,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
 | `precision` | `"fp32"` | GPU training precision: `"fp32"`, `"bf16"`, `"fp16"`, `"bf16-centered"`. The CPU always trains in FP32. Duplicate decisions use FP32 similarities, computed again in float64 near `threshold` |
 | `nepochs` | `None` | e-means passes, a positive number, can be fractional (see `fit`); `None`: 20 when `n * k <= 1e7`, else 5 |
-| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`). From `n * k = 5e5`, k-means++ draws its candidates by pools: the same law, faster, but other rows for a seed than before. k-means++ runs on the CPU, also for a GPU fit, where it can take most of the time: see "Backends, precision and determinism" in README.md |
+| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`). From 0.2.9 and `n * k = 5e5`, k-means++ draws its candidates by pools: the same law, faster, but other rows for a seed than 0.2.8 and earlier. k-means++ runs on the CPU, also for a GPU fit, where it can take most of the time: see "Backends, precision and determinism" in README.md |
 | `seed` | `1234` | e-means seed |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
@@ -262,7 +262,7 @@ of two equally similar rows is `partner`. Which of the compared pairs reach the 
 neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
 compare different pairs.
 
-On the CPU, a call without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions first compares the
+From 0.2.9, on the CPU, a call without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions first compares the
 rows on 192 leading directions of the data plus the norm of the rest. This gives an upper bound of each similarity, and only pairs whose
 bound reaches the threshold are computed in full, so no pair is missed. It is tried on a sample first, and
 blocks where the bound leaves too many pairs are compared in full. Median times on a 10-core CPU with faiss-cpu 1.16.1, text embeddings
@@ -277,8 +277,7 @@ of 768 (Cohere) and 1,024 (OpenAI) dimensions, without and with the bound:
 | 50,000 | 0.85 | 4.6 s, 4.8 s | not measured |
 | 10,000 | 0.85 | 0.24 s, 0.29 s | not measured |
 
-At low thresholds on rows that resemble each other the sample turns it off, and the call takes slightly longer (0.05 to 0.16 s in these
-runs). It holds 772 more bytes per row, 39 MB for 50,000 rows. Similarities can differ in their last bits from those
+At low thresholds on rows that resemble each other the sample turns it off. It holds 772 more bytes per row, 39 MB for 50,000 rows. Similarities can differ in their last bits from those
 of the full comparison.
 
 Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
@@ -360,7 +359,7 @@ whatever `precision` training used (see `labels`).
 | `nepochs` | `None` | e-means passes, a positive number; `None`: 20 when `n * k <= 1e7`, else 5. A fractional value runs its partial pass before the last one, which covers every training row (2.5: full, half, full); below 1, the only pass is partial. `info["recipe"]["epoch_rows"]` lists the rows of each pass |
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU only when `n * k` reaches it |
-| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`). From `n * k = 5e5`, k-means++ draws its candidates by pools: the same law, faster, but other rows for a seed than before. k-means++ runs on the CPU, also for a GPU fit, where it can take most of the time: see "Backends, precision and determinism" in README.md |
+| `init` | `"auto"` | `"k-means++"`, `"sample"` (e-means' seeded rows) or `"auto"` (k-means++ when `n * k <= 1e7`). From 0.2.9 and `n * k = 5e5`, k-means++ draws its candidates by pools: the same law, faster, but other rows for a seed than 0.2.8 and earlier. k-means++ runs on the CPU, also for a GPU fit, where it can take most of the time: see "Backends, precision and determinism" in README.md |
 | `cpu_fallback` | `None` | Whether a GPU problem may send the run to the CPU instead of raising: the GPU run raising, a memory refusal, or (a GPU device) no usable GPU of that kind, such as an NVIDIA GPU with `"rocm"`. `None`: `True` only for `"auto"` (so `False` for a GPU device, and for `"cpu"` with a GPU `backend`). Under `"auto"`, a run without a usable GPU runs on the CPU whatever this is |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2`; 0 turns revival off |
 | `max_points_per_centroid` | `None` | Train on a random subset of `max_points_per_centroid * k` rows when `n` is larger; every row is still labelled |

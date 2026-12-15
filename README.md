@@ -270,6 +270,12 @@ Within 0.2, these releases can change the results of an unchanged call:
   With `num_clusters=1`, when the single cluster cannot be split (a pile of identical rows), `dedup` reports
   the clustering run that tried, and after a GPU run checks the rows on the GPU instead of the CPU: the same
   rows drop, but scores can differ in their last bits.
+- **0.2.9**: from `n × k = 5e5`, k-means++ seeding (`init="k-means++"`, or `"auto"` up to `n × k = 1e7`) draws its
+  candidates by pools, so a seed gives other centroids: `fit` and `dedup` give other clusters, and `dedup` can drop
+  other rows. faiss-cpu 1.16.1, now the minimum, gives other clusters than 1.16.0 in some fits for the same seed. On
+  the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
+  the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
+  rows is `partner`.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
@@ -575,26 +581,8 @@ run on an RX 9060 XT in the GPU tests.
 
 ### Several processes
 
-Start worker processes with `spawn` or `forkserver`, not with `fork`, which is Python's default on Linux up to 3.13:
-
-```python
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
-
-import numpy as np
-
-from emeans_core import dedup
-
-
-def count_kept(seed: int) -> int:
-    x = np.random.default_rng(seed).standard_normal((2_000, 64), dtype=np.float32)
-    return len(dedup(x, threshold=0.95, device="cpu").kept)
-
-
-if __name__ == "__main__":
-    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
-        print(list(pool.map(count_kept, range(4))))
-```
+Start worker processes with `spawn` or `forkserver`, not with `fork`, which is Python's default on Linux up to 3.13
+(for example `ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))`).
 
 With `fork`:
 

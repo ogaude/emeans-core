@@ -19,9 +19,8 @@ the minor version.
   rows of more than 384 dimensions: 50,000 text embeddings at a `threshold` of 0.92 took 1.6 s instead of 4.5 s
   (768 dimensions) and 1.5 s instead of 5.3 s (1,024). A cheaper product first gives an upper bound of each similarity, and
   only the pairs that can reach the threshold are computed in full. The pairs and groups are the same.
-  Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. Where the
-  bound does not help (0.85 on one of the two data sets), a call took up to 0.16 s longer. It holds 772 more
-  bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
+  Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. It holds 772
+  more bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
 - `nearest_centroids` and the assigners of `make_assigner` are faster on the CPU from about 1,000 rows. Among 100
   centroids, at 768 dimensions: a lookup took 0.7 ms instead of 38 ms for 1,000 rows, 8 ms instead of 86 ms for
   10,000, and 91 ms instead of 156 ms for 100,000. With thousands of centroids the gain is small. `find_probes` gains
