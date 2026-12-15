@@ -727,6 +727,13 @@ def fit(
     if not 1 <= k <= n:
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
+    if not _checked:  # before any GPU probe, so bad rows always raise this ValueError first
+        # On one thread before a multi-threaded CPU fit, as far as is known without probing the GPU.
+        if backend is not None:
+            cpu = backend.assignment_backend is None
+        else:
+            cpu = device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold)
+        check_rows(x, d, what="x", one_thread=cpu and faiss_threaded(float(n) * k * d))
     threshold = resolve_unused_threshold(unused_threshold, d)
     if not 0.0 < float(gpu_memory_fraction) <= 1.0:
         msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
@@ -778,8 +785,6 @@ def fit(
     if backend.fallback_code is not None:
         fallback = (backend.fallback_code, backend.fallback_reason or "")
     chosen = "gpu" if backend.assignment_backend is not None else "cpu"
-    if not _checked:  # once the backend is known: a multi-threaded CPU fit wants the check on one thread
-        check_rows(x, d, what="x", one_thread=chosen == "cpu" and faiss_threaded(float(n) * k * d))
     if chosen == "cpu":
         _log_once("active:cpu", logging.INFO, "emeans-core backend: CPU e-means (faiss-cpu NumpyEmeans)")
     else:

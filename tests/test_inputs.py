@@ -464,3 +464,19 @@ def test_nonfinite_rows_checks_suspects_in_blocks(monkeypatch: pytest.MonkeyPatc
     for block_rows in (1, 7, 1000):
         monkeypatch.setattr(_backend, "_SUSPECT_BLOCK_BYTES", block_rows * 16 * 4)
         assert np.array_equal(_backend.nonfinite_rows(x), expected)
+
+
+@pytest.mark.parametrize("device", ["gpu", "rocm", "cuda", "auto"])
+def test_fit_rejects_bad_rows_before_choosing_a_backend(monkeypatch: pytest.MonkeyPatch, device: str) -> None:
+    """NaN rows raise the same ValueError whatever the device, with no GPU probe or selection first."""
+    from emeans_core import _select
+
+    def no_selection(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("backend selection ran before the row check")
+
+    monkeypatch.setattr(_select, "select_backend", no_selection)
+    monkeypatch.setattr(_select, "cpu_for_vendor", no_selection)
+    x = np.random.default_rng(3).standard_normal((50, 8)).astype(np.float32)
+    x[4, 2] = np.nan
+    with pytest.raises(ValueError, match=r"NaN or infinite values at row\(s\) \[4\]"):
+        fit(x, 4, spherical=True, device=device, gpu_threshold=0.0)
