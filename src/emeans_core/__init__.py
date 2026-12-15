@@ -41,7 +41,7 @@ from emeans_core._select import (
 from emeans_core._vectors import as_matrix, clamp_k, l2_normalize, prepare
 from emeans_core.cache import EmbeddingCache
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 __all__ = [
     "DEFAULT_GPU_THRESHOLD",

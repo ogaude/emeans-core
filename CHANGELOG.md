@@ -7,6 +7,8 @@ the minor version.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-15
+
 ### Changed
 
 - `faiss-cpu` 1.16.1 is the minimum version (1.16.0 before). A new install already got it. It makes most CPU fits
@@ -614,7 +616,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/ogaude/emeans-core/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/ogaude/emeans-core/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/ogaude/emeans-core/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/ogaude/emeans-core/compare/v0.2.5...v0.2.6
