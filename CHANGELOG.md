@@ -13,35 +13,36 @@ the minor version.
   faster, and gives other clusters than 1.16.0 in some fits for the same seed, because faiss places split
   clusters differently and shuffles the rows differently for seed 0. In `dedup`, other clusters can change which
   rows are compared, and so which drop. With 1.16.1 on both sides, the CPU results are still those of
-  emeans-langchain 0.1.1, bit for bit.
+  emeans-langchain 0.1.1, bit for bit, below `n × k = 5e5` and for fits seeded by a sample (`init="sample"`, or `"auto"` above `n × k = 1e7`);
+  see k-means++ by pools below.
 - `connected_pairs` is faster on the CPU when it compares every pair (no `blocking`, no `types`) of at least 10,000
   rows of more than 384 dimensions: 50,000 text embeddings at a `threshold` of 0.92 took 1.6 s instead of 4.5 s
   (768 dimensions) and 1.5 s instead of 5.3 s (1,024). A cheaper product first gives an upper bound of each similarity, and
   only the pairs that can reach the threshold are computed in full. The pairs and groups are the same.
-  Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. Where the
-  bound does not help (0.85 on one of the two data sets), a call took up to 0.16 s longer. It holds 772 more
-  bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
+  Similarities can differ in their last bits, and with them which of two nearly tied rows is `partner`. It holds 772
+  more bytes per row. `dedup`, and `connected_pairs` with `blocking` or on the GPU, do not change.
 - `nearest_centroids` and the assigners of `make_assigner` are faster on the CPU from about 1,000 rows. Among 100
-  centroids, at 768 dimensions: a lookup took 0.7 ms instead of 37 ms for 1,000 rows, 8 ms instead of 87 ms for
+  centroids, at 768 dimensions: a lookup took 0.7 ms instead of 38 ms for 1,000 rows, 8 ms instead of 86 ms for
   10,000, and 91 ms instead of 156 ms for 100,000. With thousands of centroids the gain is small. `find_probes` gains
   too on the CPU. The check for NaN and infinite values used numpy's threads, which then slowed faiss's down; in
   these calls it now runs on one thread. Rows of at most 4 values are checked column by column. Results and
   errors are the same.
-- `fit` on the CPU checks the rows on one thread too. Fits seeded with `init="sample"` gain most: 4,000 rows of
+- `fit` checks the rows on one thread too when it is known to run on the CPU (`device="cpu"`, a CPU `backend`, or
+  `"auto"` below `gpu_threshold`). Fits seeded with `init="sample"` gain most: 4,000 rows of
   768 dimensions into 100 clusters took 0.10 s instead of 0.19 s. Fits seeded with k-means++ (the default up to `n × k = 1e7`) do not
   gain, as seeding uses numpy's threads itself; running it on one thread was slower overall. Results are the same.
 - k-means++ seeding draws its candidates by pools from `n × k = 5e5` (`init="k-means++"`, or `"auto"` up to
   `n × k = 1e7`): up to 64 rows at once, their distances to every row in one product, kept at later steps by
   rejection so that each step's candidates follow the same law as before. Seeding took 0.27 to 0.51 times as long
   (10,000 and 20,000 rows, `k` from 50 to 250), and GPU fits of 20,000 rows into 141 clusters 0.41 to 0.54 times.
-  It runs on the CPU for GPU fits too. **Above that size a seed gives other rows, so `fit` and `dedup` give other clusters (and
+  It runs on the CPU for GPU fits too. **From that size a seed gives other rows, so `fit` and `dedup` give other clusters (and
   `dedup` can drop other rows) than before.** On average they fit as well: over 150 to 600 seeds per case, on
   synthetic groups and two sets of text embeddings, the mean final inertia stayed within 0.05% of the step-by-step
   seeding's, and within 1.5 standard errors of it (BENCHMARKS.md, k-means++ by pools). Below `n × k = 5e5` the seeds are unchanged,
   and with them the results of emeans-langchain 0.1.1. A pool holds up to 256 MiB of distances, fewer candidates
-  beyond that.
+  beyond that, but never fewer than one step's `2 + log(k)`.
 - GPU fits with `precision="fp16"` check that the rows fit float16's range without a temporary copy of them
-  (4 GB at 1,000,000 x 1,024). `dedup` of 1,000,000 synthetic rows of 1,024 dimensions with fp16 peaked 1.4 GB
+  (4 GB at 1,000,000 x 1,024). `dedup` of 1,000,000 synthetic rows of 1,024 dimensions with fp16 peaked 1.3 to 1.7 GB
   lower and took 8.9 to 16.2 s instead of 15.3 to 29.8 s (nine calls each, old and new code alternated in fresh
   processes, on a machine short of memory); in BENCHMARKS.md, 6.4 s instead of 18.8 s, and 5.2 s instead of 8.8 s at
   768 dimensions. Results are the same.
@@ -51,12 +52,20 @@ the minor version.
 ### Documentation
 
 - BENCHMARKS.md, and the figures README.md quotes from it, were measured again with faiss-cpu 1.16.1, except the GPU
-  selection table. On the benchmark machine, CPU fits take 0.33 to 0.72 times as long as with 0.2.6 and faiss-cpu
-  1.16.0, and blocked `dedup` on the CPU 0.44 to 0.84 times. The GPU's lead is smaller: about 3 times the CPU's
-  speed at `n * k = 1e6`, the default `gpu_threshold`, instead of 6 to 8. The default does not change.
+  selection table. On the benchmark machine, in the runs of 2026-12-14 (before k-means++ by pools), CPU fits took 0.33
+  to 0.72 times as long as with 0.2.6 and faiss-cpu 1.16.0, and blocked `dedup` on the CPU 0.44 to 0.84 times. The GPU's lead is smaller: 4.1 to 5.0 times the
+  CPU's speed at `n * k = 1e6`, the default `gpu_threshold` (with k-means++ by pools on both; medians of three runs),
+  instead of 7.4 to 7.6.
+  The default does not change.
 - README: "Several processes" says to start worker processes with `spawn` or `forkserver`. With `fork`, large CPU
   calls can hang, and the GPU cannot be used once the parent process has used it. No change of behaviour.
 - API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.
+- README.md, API.md, CONTRIBUTING.md and BENCHMARKS.md checked against the code and the benchmark records, and
+  corrected where they were inexact. API.md: `block_size` applies to the leader check only (at least 4096 rows on a
+  GPU), `num_clusters` above `n` warns once per process, `types` raises only with a non-empty `reference` without
+  types, `l2_normalize` returns any input without rows empty, `grouping="components"` keeps the earliest row in keep
+  order, an empty input to `connected_pairs` or `find_probes` does not check a GPU `device`. README.md: the 0.2.5 entry under *Versioning* concerns large inputs only, `connected_pairs` lists pairs only
+  with `list_pairs_up_to`. No change of behaviour.
 
 ## [0.2.8] - 2026-12-13
 

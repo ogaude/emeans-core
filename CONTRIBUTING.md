@@ -28,10 +28,14 @@ gives for Python 3.12 and later.
 uv venv /tmp/lc-0.1.1 && VIRTUAL_ENV=/tmp/lc-0.1.1 uv pip install \
   "emeans-langchain==0.1.1" "numpy==2.5.5" "faiss-cpu==1.16.1"
 /tmp/lc-0.1.1/bin/python tests/parity/baseline.py record /tmp/lc-0.1.1.npz
-EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz uv run pytest tests/test_parity.py
+EMEANS_PARITY_BASELINE=/tmp/lc-0.1.1.npz CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= \
+  uv run --no-sync python -m pytest -q tests/test_parity.py
 ```
 
-CI runs that comparison on every push to `main` and every pull request. A deliberate change of results needs a new baseline and a
+On the machine the stored baseline was recorded on, `EMEANS_PARITY_BASELINE=tests/parity/langchain-0.1.1-cpu.npz`
+in the same command compares strictly against it.
+
+CI runs that comparison on every push to `main` or `dev` and every pull request. A deliberate change of results needs a new baseline and a
 CHANGELOG entry.
 
 ## GPU tests and benchmarks
@@ -53,7 +57,8 @@ uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 result carries, so the benchmarks keep it (and silence the library's warning about `"cuda"` on
 an AMD GPU).
 
-The `dedup-modes` workload times `dedup`'s exact and components modes at 20,000 and 50,000 rows;
+The `dedup-modes` workload times `dedup`'s four modes (blocked or `exact=True`, leader or `grouping="components"`)
+at 20,000 and 50,000 rows;
 run it once with `--device cpu`, in a process that does not import torch (it may be installed; importing
 it before faiss slows CPU work), and once with `--device cuda`.
 
@@ -78,11 +83,15 @@ programs first: in the 0.2.0 runs, the blocked 1M-row dedup runs peaked at 3.3 t
 RAM on the CPU and, with a GPU, 5.0 to 10.1 GiB of host RAM in FP32 and up to 13.7 GiB in FP16
 (d=384 to 1024; the exact-rule runs recorded no memory).
 
+The `seeding` workload (k-means++ by pools against the step-by-step seeding) is not part of `all`: name it, and add
+text embeddings with `--embeddings name=file.npy` (or `name=file.f32:dim`); only the name is recorded.
+
 Never edit `BENCHMARKS.md` by hand, and never add numbers that were not measured.
 
 ## Changes
 
-Small commits with clear messages; update `CHANGELOG.md` under *Unreleased*. The integrations
+Pull requests target the `dev` branch; `main` only moves at a release. Small commits with clear messages; update
+`CHANGELOG.md` under *Unreleased*. The integrations
 depend on `emeans_core.__all__` and on `emeans_core.env` and `emeans_core.cache`: an incompatible change there, or a
 change of results, is a breaking change (minor version bump while in 0.x). A change to the public API updates `API.md` in the same commit:
 `tests/test_api_doc.py` fails when a public name, a signature, a dataclass field or a run report

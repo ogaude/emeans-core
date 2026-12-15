@@ -220,7 +220,7 @@ with the code). In short:
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
 - `connected_pairs`, `PairGroups`, `find_probes`: groups of similar rows with
-  their similarities and pairs, for merging rather than dropping, and the clusters each row is compared in.
+  their similarities (and, on request, their pairs), for merging rather than dropping, and the clusters each row is compared in.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`,
@@ -244,7 +244,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.5` | `l2_normalize(method="direct")` |
 | `>=0.2.6` | `unit_rows`, `find_probes` |
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
-| `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU |
+| `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -256,8 +256,9 @@ Within 0.2, these releases can change the results of an unchanged call:
 - **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
   dimensions) in float64. Scores with `grouping="components"` can differ in their last bits.
   `dedup(types=...)` no longer compares rows whose type names differ only by trailing NUL characters.
-- **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters rank by float64 products, so a row whose
-  nearest clusters are within rounding of each other can get another of them.
+- **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters on large inputs (up to 3 neighbour clusters in
+  `dedup` and `connected_pairs`, more than 8 centroids, at least 2^27 row-centroid pairs) rank by float64 products,
+  so a row whose nearest clusters are within rounding of each other can get another of them.
 - **0.2.6**: `l2_normalize`, `prepare(x, normalize=True)` and `match_external` give non-C-contiguous input
   (Fortran-ordered arrays, slices) the result of its C-contiguous copy, which can change its last bits.
   `dedup` and `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and
@@ -269,9 +270,16 @@ Within 0.2, these releases can change the results of an unchanged call:
   With `num_clusters=1`, when the single cluster cannot be split (a pile of identical rows), `dedup` reports
   the clustering run that tried, and after a GPU run checks the rows on the GPU instead of the CPU: the same
   rows drop, but scores can differ in their last bits.
+- **0.2.9**: from `n × k = 5e5`, k-means++ seeding (`init="k-means++"`, or `"auto"` up to `n × k = 1e7`) draws its
+  candidates by pools, so a seed gives other centroids: `fit` and `dedup` give other clusters, and `dedup` can drop
+  other rows. faiss-cpu 1.16.1, now the minimum, gives other clusters than 1.16.0 in some fits for the same seed. On
+  the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
+  the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
+  rows is `partner`.
 
-**0.2.8** changes no result, but a report: on a machine without a usable GPU, large exact or blocked checks with
-`device="auto"` now have `info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem can
+**0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
+(`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
+`info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem can
 ignore this one with `device="auto"` on machines meant to have no GPU. Elsewhere it can mean a GPU that is hidden or
 does not start: `info["check_fallback_reason"]` says which.
 
@@ -321,7 +329,7 @@ list.
   | 20,000 | `exact=True` | 0.63 s (0.61 to 0.72) | 80 ms (78 to 84) |
   | 50,000 | default blocking | 0.69 s (0.65 to 0.71) | 250 ms (250 to 261) |
   | 50,000 | `exact=True` | 4.01 s (3.88 to 4.20) | 372 ms (347 to 372) |
-  | 50,000 | `exact=True`, components | 2.51 s (2.47 to 2.75) | 318 ms (303 to 328) |
+  | 50,000 | `exact=True`, components | 2.51 s (2.46 to 2.75) | 318 ms (303 to 328) |
 
   At 50,000 rows, blocking found 99.9 to 100% of the exact drops.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
@@ -337,8 +345,8 @@ list.
   rows) or `exact=True` costs every pair of its rows. The leader rule also compares most pairs on
   ordinary data, but resolves such piles against kept rows only. Pairs between reference rows are not compared, and
   `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs`
-  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and the
-  pairs of small groups.
+  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and, with
+  `list_pairs_up_to`, the pairs of small groups.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
   of the same type, in either grouping: the result is that of one `dedup` run per type, on a
   clustering of all the rows. With `reference`, give the reference vectors their types too
@@ -481,7 +489,7 @@ list.
   From `n × k = 5e5` it draws its candidates by pools, which took 0.27 to 0.51 times as long as the step-by-step
   draws in the k-means++ by pools section of BENCHMARKS.md, with mean inertia within 0.05%. `init="sample"` skips it.
   Median of 10 fits (fp32, 20 epochs, text embeddings with d=768, 10-core CPU, RX 9060 XT with Triton, warm
-  process, faiss-cpu 1.16.1; k-means++ by pools in the last three rows):
+  process, faiss-cpu 1.16.1; k-means++ by pools in the last three rows; not recorded in BENCHMARKS.md):
 
   | Rows × clusters | CPU, k-means++ | CPU, `"sample"` | GPU, k-means++ | GPU, `"sample"` |
   |---|---|---|---|---|
@@ -493,7 +501,8 @@ list.
   What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
   0.2%). On synthetic, well separated clusters (1,024 to 100,000 rows, d=384, 30 seeds), `"sample"` ended 0.6% to
   17% higher on average with `k` equal to their number, 0.5% to 2.2% higher with half as many, and about the same
-  with twice as many. So use k-means++ when the data has distinct groups and `k` is at most about their number: it
+  with twice as many (measured for 0.2.8 with faiss-cpu 1.16.0, before k-means++ by pools; not recorded in
+  BENCHMARKS.md). So use k-means++ when the data has distinct groups and `k` is at most about their number: it
   is the default up to `n × k = 1e7`, above that pass `init="k-means++"`. For repeated GPU fits of embeddings
   without such groups, try `init="sample"` and compare.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
@@ -548,10 +557,10 @@ changes no FP32 result there.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 0.95 s on its own in a fresh process, but the first GPU fit pays only
+`rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
-before, and the memory check takes about 0.25 ms (medians of three runs; BENCHMARKS.md shows
+before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects following
@@ -572,26 +581,8 @@ run on an RX 9060 XT in the GPU tests.
 
 ### Several processes
 
-Start worker processes with `spawn` or `forkserver`, not with `fork`, which is Python's default on Linux up to 3.13:
-
-```python
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
-
-import numpy as np
-
-from emeans_core import dedup
-
-
-def count_kept(seed: int) -> int:
-    x = np.random.default_rng(seed).standard_normal((2_000, 64), dtype=np.float32)
-    return len(dedup(x, threshold=0.95, device="cpu").kept)
-
-
-if __name__ == "__main__":
-    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
-        print(list(pool.map(count_kept, range(4))))
-```
+Start worker processes with `spawn` or `forkserver`, not with `fork`, which is Python's default on Linux up to 3.13
+(for example `ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))`).
 
 With `fork`:
 
@@ -606,13 +597,15 @@ With `fork`:
 
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md): dedup on 100k and 1M
 synthetic vectors (CPU, GPU, three precisions), recall against the exact rule for 0 to 2 neighbouring
-clusters, CPU against GPU fit times, first-call cost, threads, the small-input seeding defaults,
+clusters, CPU against GPU fit times, first-call cost, threads, the small-input seeding defaults, k-means++ by pools,
 `dedup`'s exact and components modes, and the first-fit cost of GPU selection, each with its platform
-manifest. All tables but the GPU selection one were recorded on 2026-12-14 with faiss-cpu 1.16.1 and the code that
-follows emeans-core 0.2.8; GPU selection dates from 2026-12-11 (0.2.6, faiss-cpu 1.16.0). The backend, modes and
+manifest. All tables but the GPU selection one were recorded on 2026-12-15 with faiss-cpu 1.16.1, emeans-rocm
+0.2.16 and the code that follows emeans-core 0.2.8, with k-means++ by pools; GPU selection dates from 2026-12-11
+(0.2.6, faiss-cpu 1.16.0). The backend, modes and
 selection workloads were run three times, and their tables show the last run: the figures quoted above from
 them are medians of the three. The earlier runs (emeans-langchain's, on the code that
-moved here, and those of emeans-core 0.1.0, 0.2.0 and 0.2.6) stay in `benchmarks/results/`, and the file says
+moved here, those of emeans-core 0.1.0, 0.2.0 and 0.2.6, and those of 2026-12-14, before k-means++ by pools) stay
+in `benchmarks/results/`, and the file says
 which runs each table comes from.
 
 ## Bug reports

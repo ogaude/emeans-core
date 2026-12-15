@@ -85,8 +85,8 @@ _KMEANS_PP_POOL_BYTES = 256 << 20
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in six
-runs of the backend benchmark on 2026-12-14 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
-of each), 50 to 200 rows took 6.5 to 9.1 ms single-threaded against 16.2 to 121.0 ms with OpenMP. Up to
+runs of the backend benchmark on 2026-12-15 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
+of each), 50 to 200 rows took 7.0 to 10.0 ms single-threaded against 28.6 to 138.0 ms with OpenMP. Up to
 this limit, the median of the single-threaded fits was the lower one at every size, in both kinds of run."""
 
 SMALL_NEPOCHS = 20.0
@@ -96,10 +96,10 @@ DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when the work (``n * k``, or ``n * n`` when every pair is
 compared) reaches this value. Measured on an RX 9060 XT against a 10-core CPU (BENCHMARKS.md, backend
 section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.21 to
-0.30x at ``n * k = 1e3`` and 0.39 to 0.95x at 1.1e4 (the GPU slower), 0.77 to 1.82x at 3.2e4 (the GPU slower
-at d=384), 2.71 to 3.15x at 1e6 and 8.19 to 14.4x at 1.1e7 to 3.2e7 (the largest measured), over three runs
-on 2026-12-14 with faiss-cpu 1.16.1, of which the table shows the last. The first
-GPU fit in a process takes 1.8 to 2.0 s (torch import, HIP start-up, GPU selection);
+0.31x at ``n * k = 1e3`` and 0.39 to 0.85x at 1.1e4 (the GPU slower), 0.70 to 1.74x at 3.2e4 (the GPU slower
+at d=384), 3.80 to 5.60x at 1e6 and 8.59 to 15.2x at 1.1e7 to 3.2e7 (the largest measured), over three runs
+on 2026-12-15 with faiss-cpu 1.16.1 and k-means++ by pools, of which the table shows the last. The first
+GPU fit in a process takes 1.9 s (torch import, HIP start-up, GPU selection);
 retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
