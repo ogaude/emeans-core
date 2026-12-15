@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.8). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.9). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -245,6 +245,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.6` | `unit_rows`, `find_probes` |
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
 | `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
+| `>=0.2.9` | faiss-cpu 1.16.1; faster k-means++ seeding from `n × k = 5e5`, CPU lookups and `connected_pairs` (no new API) |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
