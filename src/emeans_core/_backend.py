@@ -74,6 +74,14 @@ _SUSPECT_BLOCK_BYTES = 16 << 20
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
+KMEANS_PP_POOL_MIN_WORK = 5e5
+"""k-means++ seeding draws its candidates by pools (``kmeans_plusplus``) when ``n * k`` is at least this value.
+Below it, seeds are those of emeans-langchain 0.1.1, row for row."""
+_KMEANS_PP_POOL = 64
+"""Candidates drawn at once by pooled k-means++ seeding, at most."""
+_KMEANS_PP_POOL_BYTES = 256 << 20
+"""Distances a pool may hold at once (4 bytes per row and candidate); fewer candidates per pool beyond it."""
+
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in six
@@ -530,10 +538,33 @@ def _engine_report(em: Any, nepochs: float) -> dict[str, Any]:
 
 
 def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
-    """Greedy k-means++ seeding (as scikit-learn: ``2 + log(k)`` candidates per step), FP32, deterministic."""
+    """k-means++ seeding as scikit-learn's greedy variant: at each step ``2 + log(k)`` candidates drawn
+    with probability proportional to their squared distance to the nearest centre, the one that lowers
+    the potential most kept. FP32 rows, deterministic for a seed.
+
+    From ``n * k = KMEANS_PP_POOL_MIN_WORK``, candidates come by pools (``_kmeans_plusplus_pools``):
+    the same law and fewer passes over ``x``, but other rows for a seed. Below it, the seeds are those
+    of emeans-langchain 0.1.1."""
+    if float(len(x)) * float(k) >= KMEANS_PP_POOL_MIN_WORK:
+        return _kmeans_plusplus_pools(x, k, seed, _pool_size(len(x), _kmeans_plusplus_trials(k)))
+    return _kmeans_plusplus_greedy(x, k, seed)
+
+
+def _kmeans_plusplus_trials(k: int) -> int:
+    return 2 + int(np.log(k))
+
+
+def _pool_size(n: int, trials: int) -> int:
+    """Candidates per pool: ``_KMEANS_PP_POOL``, fewer when their distances would pass ``_KMEANS_PP_POOL_BYTES``,
+    never fewer than one step's ``trials``. Depends on ``n`` only, so a seed gives the same rows everywhere."""
+    return max(trials, min(_KMEANS_PP_POOL, _KMEANS_PP_POOL_BYTES // (4 * max(1, n))))
+
+
+def _kmeans_plusplus_greedy(x: np.ndarray, k: int, seed: int) -> np.ndarray:
+    """One product of the step's candidates with every row per step (``k - 1`` passes over ``x``)."""
     rng = np.random.default_rng(seed)
     n = len(x)
-    trials = 2 + int(np.log(k))
+    trials = _kmeans_plusplus_trials(k)
     sq = np.einsum("ij,ij->i", x, x, dtype=np.float64)
     centers = np.empty((k, x.shape[1]), dtype=np.float32)
     first = int(rng.integers(n))
@@ -553,6 +584,58 @@ def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
         centers[c] = x[candidates[best]]
         closest, potential = merged[best], float(potentials[best])
     return centers
+
+
+def _kmeans_plusplus_pools(x: np.ndarray, k: int, seed: int, pool: int) -> np.ndarray:
+    """k-means++ by pools: ``pool`` rows drawn at once from the squared distances of that moment, their
+    distances to every row in ONE product, then as many steps as they can serve. At a later step, a pool
+    row y is kept as a candidate with probability ``closest_now(y) / closest_at_draw(y)``, which is at
+    most 1 as distances only go down: kept rows follow the law of that step exactly (rejection
+    sampling). A step that cannot gather its ``2 + log(k)`` candidates drops them and draws a new pool;
+    the first step of a pool always can. Exactly tied candidates (two rows that lower the potential by
+    the same amount) can be broken otherwise than by ``_kmeans_plusplus_greedy``.
+
+    On embeddings almost every pool row is kept, so seeding takes about ``k / pool`` products instead
+    of ``k - 1``."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    trials = _kmeans_plusplus_trials(k)
+    sq = np.einsum("ij,ij->i", x, x, dtype=np.float64).astype(np.float32)
+    ids = np.empty(k, dtype=np.int64)
+    ids[0] = rng.integers(n)
+    closest = np.maximum(sq + sq[ids[0]] - 2 * (x @ x[ids[0]]), 0)
+    c = 1
+    while c < k:
+        if float(closest.sum(dtype=np.float64)) <= 0.0:  # every row coincides with a centre: any row will do
+            ids[c:] = rng.integers(n, size=k - c)
+            break
+        want = min(pool, max(trials, (k - c) * trials))
+        cumulative = np.cumsum(closest, dtype=np.float64)
+        drawn = np.minimum(np.searchsorted(cumulative, rng.random(want) * cumulative[-1]), n - 1)
+        at_draw = closest[drawn].copy()
+        u = rng.random(want)
+        dist = x[drawn] @ x.T
+        dist *= -2
+        dist += sq
+        dist += sq[drawn][:, None]
+        np.maximum(dist, 0, out=dist)
+        i = 0
+        first = True
+        while c < k:
+            take: list[int] = []
+            while i < want and len(take) < trials:
+                if u[i] * at_draw[i] < closest[drawn[i]]:
+                    take.append(i)
+                i += 1
+            if len(take) < trials and not (first and take):
+                break  # the pool ran out: a new one
+            first = False
+            merged = np.minimum(dist[take], closest)
+            best = int(merged.sum(axis=1, dtype=np.float64).argmin())
+            closest = merged[best]
+            ids[c] = drawn[take[best]]
+            c += 1
+    return np.ascontiguousarray(x[ids], dtype=np.float32)
 
 
 def resolve_init(init: str, n: int, k: int) -> str:
@@ -678,7 +761,8 @@ def fit(
     last pass over every row: ``nepochs`` below 1, or a ``max_points_per_centroid`` subset smaller than
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
-    otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
+    otherwise with e-means' own seeded sample of ``k`` rows; see ``kmeans_plusplus`` for its pools from
+    ``n * k = KMEANS_PP_POOL_MIN_WORK``. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
