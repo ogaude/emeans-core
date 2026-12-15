@@ -537,6 +537,39 @@ def selection(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+def seeding(records: list[dict[str, Any]]) -> list[str]:
+    runs = [r for r in records if r.get("workload") == "seeding" and r.get("status") == "ok"]
+    out = [
+        "## k-means++ by pools",
+        "",
+        "From `n * k = 5e5`, k-means++ draws its candidates by pools (up to 64 rows at once, kept at later "
+        "steps by rejection) instead of one small draw per step. Final inertia (sum of `1 - cosine` to the "
+        "assigned centroid) of a 20-epoch CPU fit, FP32, spherical, after each seeding with the same seeds; "
+        "*change* is the pools' mean against the greedy seeding of 0.2.8, with its standard error. Synthetic "
+        "groups: random unit centres in 384 dimensions, noise 0.05 per dimension, `k` half, equal to and "
+        "twice their number. Text embeddings: the first rows of two embedding sets. Seeding time is the median "
+        "over the seeds.",
+        "",
+    ]
+    out += (_platforms(runs) or ["- no results yet"]) + [""]
+    out += [
+        "| data | n | d | k | seeds | inertia, greedy | change with pools | seeding, greedy | seeding, pools |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    cases = list(dict.fromkeys((r["params"]["data"], r["params"]["n"], r["params"]["k"]) for r in runs))
+    for data, n, k in cases:
+        record = _latest(runs, data=data, n=n, k=k)
+        if record is None:
+            continue
+        q, prm = record["quality"], record["params"]
+        out.append(
+            f"| {data} | {n:,} | {prm['d']} | {k} | {prm['seeds']} | {q['inertia_greedy_mean']:,.1f} | "
+            f"{100 * q['inertia_rel_change']:+.3f}% (se {100 * q['inertia_rel_se']:.3f}%) | "
+            f"{q['seeding_ms_greedy_median']:.0f} ms | {q['seeding_ms_pools_median']:.0f} ms |"
+        )
+    return out
+
+
 def render(records: list[dict[str, Any]]) -> str:
     files = sorted({r["_file"] for r in records})
     lines = [
@@ -549,7 +582,7 @@ def render(records: list[dict[str, Any]]) -> str:
         PROVENANCE,
         METHODOLOGY,
     ]
-    for section in (dedup_synth, dedup_tradeoff, dedup_modes, backend, selection, init_quality):
+    for section in (dedup_synth, dedup_tradeoff, dedup_modes, backend, selection, init_quality, seeding):
         lines += [*section(records), ""]
     lines += [
         "## Reproduce",
@@ -564,6 +597,8 @@ def render(records: list[dict[str, Any]]) -> str:
         "python benchmarks/run.py --alias <alias> --device cpu dedup-modes  # then --device cuda on a GPU machine",
         "git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree",
         "python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection",
+        "# k-means++ by pools (synthetic groups; add text embeddings with --embeddings name=file.npy):",
+        "python benchmarks/run.py --alias <alias> --device cpu seeding",
         "python benchmarks/report.py",
         "```",
         "",
