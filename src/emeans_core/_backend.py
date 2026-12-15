@@ -1110,7 +1110,8 @@ def _fit_gpu(
         )
         precision = "fp32"
     centered = precision == "bf16-centered"
-    if precision == "fp16" and x.size and float(np.abs(x).max()) > float(np.finfo(np.float16).max):
+    # max and -min instead of abs: no temporary copy of x (4 GB at 1,000,000 x 1,024)
+    if precision == "fp16" and x.size and max(float(x.max()), -float(x.min())) > float(np.finfo(np.float16).max):
         warn_once("fp16-range", "embeddings exceed the fp16 range; training in fp32")
         precision = "fp32"
     common: dict[str, Any] = {

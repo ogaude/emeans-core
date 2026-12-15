@@ -47,7 +47,7 @@ METHODOLOGY = """\
 PROVENANCE = """\
 Every table shows the latest run of its workload. All but the GPU selection table were re-run on
 2026-12-15 with faiss-cpu 1.16.1, emeans-rocm 0.2.16 and the code that follows emeans-core 0.2.8 with k-means++
-by pools (commit `3c0f9a1`; the k-means++ by pools table and the two fp16 cells re-run below: `4736058`, whose fits
+by pools (commit `3c0f9a1`; the k-means++ by pools table `4736058`; the two fp16 cells below: `b125833`; their fits
 are the same), with the same parameters as the earlier runs, which stay in `benchmarks/results/`
 (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, those of emeans-core 0.1.0, 0.2.0 and 0.2.6,
 and those of 2026-12-14, before the pools). CPU timings come from CPU-only runs, GPU timings from GPU runs; the
@@ -61,12 +61,10 @@ the fits of the backend table, up to 7% in the dedup modes, and up to 26% in the
 medians, with ranges for the dedup modes; all runs are in the files. The seeding and k-means++ by pools tables
 and the synthetic dedup workload were run once, apart from two GPU cells:
 
-**fp16 at 1,000,000 x 768 and 1,000,000 x 1024 first ran while the machine was swapping** (9 GB of swap in use)
-and took 1.33 and 1.43 times the median of 2026-12-14's three runs. Run again alone, 768 dimensions took 8.8 s
-(1.10 times); **1,000,000 x 1024, which needs the most memory, stayed slow: 18.8 s against 12.8 to 16.1 s on
-2026-12-14**, which also ran short of memory, with swap growing during the run again. This cell does not seed
-with k-means++ (`n * k` is far above `1e7`), so the pools do not explain it. The tables show the last run of each
-cell.
+**fp16 at 1,000,000 x 768 and 1,000,000 x 1024 were slow** (10.6 and 18.7 s, then 8.8 and 18.8 s run again alone):
+the range check of fp16 fits copied all the rows (4 GB at 1,024 dimensions) on a machine short of memory. With the
+fix (commit `b125833`) they took 5.2 and 6.4 s, with the same drops, precision and recall; the tables show these
+runs. The check dates from 2026-12-04, so the earlier runs of these cells paid it too.
 
 Against the tables of 2026-12-14 (same libraries, before the pools and the one-thread row check of `fit`),
 medians where there are several runs:
@@ -78,7 +76,7 @@ medians where there are several runs:
   as between earlier runs of it.
 - Blocked dedup modes, whose fits of 20,000 rows seed by pools, take 0.49 to 1.03 times as long on the GPU and
   0.85 to 1.08 times on the CPU; the exact modes 0.96 to 1.08 times.
-- Synthetic dedup takes 0.84 to 1.07 times as long, apart from the fp16 cells above.
+- Synthetic dedup takes 0.84 to 1.07 times as long, apart from the fp16 cells above (0.49 to 0.65 times).
 - Drops, precision, recall and share of exact drops are unchanged in the synthetic dedup and the dedup modes, and
   so is the seeding table (its fits are all below `n * k = 5e5`).
 """
