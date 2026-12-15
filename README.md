@@ -220,7 +220,7 @@ with the code). In short:
   `ExternalMatches`: the near-duplicate check, against the batch, indexed vectors or a vector
   store's hits.
 - `connected_pairs`, `PairGroups`, `find_probes`: groups of similar rows with
-  their similarities and pairs, for merging rather than dropping, and the clusters each row is compared in.
+  their similarities (and, on request, their pairs), for merging rather than dropping, and the clusters each row is compared in.
 - `fit`, `FitOutput`, `GpuMemoryError`, `nearest_centroids`, `make_assigner`, `Assigner`: e-means
   clustering on prepared data and nearest-centroid assignment.
 - `select_backend`, `Backend`, `default_rungs`, `GpuRung`, `EnvInfo`, `detect_environment`,
@@ -256,8 +256,9 @@ Within 0.2, these releases can change the results of an unchanged call:
 - **0.2.4**: `dedup` and `match_external` decide pairs within rounding of the threshold (4.8e-5 at 768
   dimensions) in float64. Scores with `grouping="components"` can differ in their last bits.
   `dedup(types=...)` no longer compares rows whose type names differ only by trailing NUL characters.
-- **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters rank by float64 products, so a row whose
-  nearest clusters are within rounding of each other can get another of them.
+- **0.2.5**: on ROCm with Triton, GPU lookups of neighbour clusters on large inputs (up to 3 neighbour clusters in
+  `dedup` and `connected_pairs`, more than 8 centroids, at least 2^27 row-centroid pairs) rank by float64 products,
+  so a row whose nearest clusters are within rounding of each other can get another of them.
 - **0.2.6**: `l2_normalize`, `prepare(x, normalize=True)` and `match_external` give non-C-contiguous input
   (Fortran-ordered arrays, slices) the result of its C-contiguous copy, which can change its last bits.
   `dedup` and `match_external` find exact copies that could be missed at a `threshold` above 0.999998, and
@@ -321,7 +322,7 @@ list.
   | 20,000 | `exact=True` | 0.63 s (0.61 to 0.72) | 80 ms (78 to 84) |
   | 50,000 | default blocking | 0.69 s (0.65 to 0.71) | 250 ms (250 to 261) |
   | 50,000 | `exact=True` | 4.01 s (3.88 to 4.20) | 372 ms (347 to 372) |
-  | 50,000 | `exact=True`, components | 2.51 s (2.47 to 2.75) | 318 ms (303 to 328) |
+  | 50,000 | `exact=True`, components | 2.51 s (2.46 to 2.75) | 318 ms (303 to 328) |
 
   At 50,000 rows, blocking found 99.9 to 100% of the exact drops.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
@@ -337,8 +338,8 @@ list.
   rows) or `exact=True` costs every pair of its rows. The leader rule also compares most pairs on
   ordinary data, but resolves such piles against kept rows only. Pairs between reference rows are not compared, and
   `tie_break` does not apply. To merge rows instead of dropping them, `connected_pairs`
-  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and the
-  pairs of small groups.
+  returns the same kind of groups with each row's highest and lowest similarity, its closest row, and, with
+  `list_pairs_up_to`, the pairs of small groups.
 - **Types.** `types=` (one value per row, compared as strings) restricts every comparison to rows
   of the same type, in either grouping: the result is that of one `dedup` run per type, on a
   clustering of all the rows. With `reference`, give the reference vectors their types too
@@ -549,7 +550,7 @@ changes no FP32 result there.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 0.95 s on its own in a fresh process, but the first GPU fit pays only
+`rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
 before, and the memory check takes about 0.25 ms (medians of three runs; BENCHMARKS.md shows
