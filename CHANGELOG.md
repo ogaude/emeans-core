@@ -43,7 +43,8 @@ the minor version.
 - GPU fits with `precision="fp16"` check that the rows fit float16's range without a temporary copy of them
   (4 GB at 1,000,000 x 1,024). `dedup` of 1,000,000 synthetic rows of 1,024 dimensions with fp16 peaked 1.4 GB
   lower and took 8.9 to 16.2 s instead of 15.3 to 29.8 s (nine calls each, old and new code alternated in fresh
-  processes, on a machine short of memory). Results are the same.
+  processes, on a machine short of memory); in BENCHMARKS.md, 6.4 s instead of 18.8 s, and 5.2 s instead of 8.8 s at
+  768 dimensions. Results are the same.
 - The check for NaN and infinite values looks at suspect rows in blocks of about 16 MB, instead of copying them
   all at once when most rows are suspect.
 
