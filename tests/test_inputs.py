@@ -402,8 +402,9 @@ def test_nearest_centroids_does_not_convert_a_list_to_see_whether_it_is_empty() 
         nearest_centroids(np.float32(1), x)  # type: ignore[arg-type]
 
 
-def test_only_cpu_lookups_check_on_one_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Right before a faiss lookup, numpy's threads would slow faiss's down; elsewhere they are the faster way."""
+def test_only_cpu_faiss_calls_check_on_one_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Right before a CPU faiss call, numpy's threads would slow faiss's down (and the next call's, when
+    calls follow each other); elsewhere (GPU, no faiss call) they are the faster way."""
     from emeans_core import _backend, connected_pairs, find_probes, nearest_centroids
 
     x = np.random.default_rng(0).standard_normal((60, 8)).astype(np.float32)
@@ -424,13 +425,55 @@ def test_only_cpu_lookups_check_on_one_thread(monkeypatch: pytest.MonkeyPatch) -
         lambda: nearest_centroids(x, x[:4], 1, metric="l2", device="gpu"),  # l2 always runs on the CPU
         lambda: assigner.assign(x),
         lambda: find_probes(x, labels, x[:4]),
+        lambda: fit(x, 4, spherical=True, device="cpu"),
+        lambda: fit(x, 4, spherical=True, device="auto"),  # n * k below gpu_threshold: the CPU
     ):
         used.clear()
         lookup()
         assert used
         assert all(used)
-    for other in (lambda: fit(x, 4, spherical=True, device="cpu"), lambda: connected_pairs(x, 0.9, device="cpu")):
-        used.clear()
-        other()
-        assert used
-        assert not any(used)
+    used.clear()
+    connected_pairs(x, 0.9, device="cpu")
+    assert used
+    assert not any(used)
+
+
+@pytest.mark.parametrize("d", [1, 2, 4, 5, 8])
+@pytest.mark.parametrize("one_thread", [False, True])
+def test_nonfinite_rows_every_way_of_summing(d: int, one_thread: bool) -> None:
+    from emeans_core import _backend
+
+    x = np.random.default_rng(1).standard_normal((50, d)).astype(np.float32)
+    x[3, -1] = np.nan
+    x[7, 0] = np.inf
+    x[11, :] = np.finfo(np.float32).max  # a finite row whose sum overflows: not reported
+    x[20, d // 2] = -np.inf
+    assert _backend.nonfinite_rows(x, one_thread=one_thread).tolist() == [3, 7, 20]
+
+
+def test_nonfinite_rows_checks_suspects_in_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emeans_core import _backend
+
+    x = np.random.default_rng(2).standard_normal((100, 16)).astype(np.float32)
+    x[::3, 5] = np.nan
+    x[1::3, :] = np.finfo(np.float32).max  # suspect, but finite
+    expected = np.arange(0, 100, 3)
+    for block_rows in (1, 7, 1000):
+        monkeypatch.setattr(_backend, "_SUSPECT_BLOCK_BYTES", block_rows * 16 * 4)
+        assert np.array_equal(_backend.nonfinite_rows(x), expected)
+
+
+@pytest.mark.parametrize("device", ["gpu", "rocm", "cuda", "auto"])
+def test_fit_rejects_bad_rows_before_choosing_a_backend(monkeypatch: pytest.MonkeyPatch, device: str) -> None:
+    """NaN rows raise the same ValueError whatever the device, with no GPU probe or selection first."""
+    from emeans_core import _select
+
+    def no_selection(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("backend selection ran before the row check")
+
+    monkeypatch.setattr(_select, "select_backend", no_selection)
+    monkeypatch.setattr(_select, "cpu_for_vendor", no_selection)
+    x = np.random.default_rng(3).standard_normal((50, 8)).astype(np.float32)
+    x[4, 2] = np.nan
+    with pytest.raises(ValueError, match=r"NaN or infinite values at row\(s\) \[4\]"):
+        fit(x, 4, spherical=True, device=device, gpu_threshold=0.0)

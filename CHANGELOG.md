@@ -25,7 +25,13 @@ the minor version.
   centroids, at 768 dimensions: a lookup took 0.7 ms instead of 37 ms for 1,000 rows, 8 ms instead of 87 ms for
   10,000, and 91 ms instead of 156 ms for 100,000. With thousands of centroids the gain is small. `find_probes` gains
   too on the CPU. The check for NaN and infinite values used numpy's threads, which then slowed faiss's down; in
-  these calls it now runs on one thread. Results and errors are the same.
+  these calls it now runs on one thread. Rows of at most 4 values are checked column by column. Results and
+  errors are the same.
+- `fit` on the CPU checks the rows on one thread too. Fits seeded with `init="sample"` gain most: 4,000 rows of
+  768 dimensions into 100 clusters took 0.10 s instead of 0.19 s. Fits seeded with k-means++ (the default up to `n × k = 1e7`) do not
+  gain, as seeding uses numpy's threads itself; running it on one thread was slower overall. Results are the same.
+- The check for NaN and infinite values looks at suspect rows in blocks of about 16 MB, instead of copying them
+  all at once when most rows are suspect.
 
 ### Documentation
 
