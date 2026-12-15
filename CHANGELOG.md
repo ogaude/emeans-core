@@ -30,6 +30,16 @@ the minor version.
 - `fit` on the CPU checks the rows on one thread too. Fits seeded with `init="sample"` gain most: 4,000 rows of
   768 dimensions into 100 clusters took 0.10 s instead of 0.19 s. Fits seeded with k-means++ (the default up to `n × k = 1e7`) do not
   gain, as seeding uses numpy's threads itself; running it on one thread was slower overall. Results are the same.
+- k-means++ seeding draws its candidates by pools from `n × k = 5e5` (`init="k-means++"`, or `"auto"` up to
+  `n × k = 1e7`): up to 64 rows at once, their distances to every row in one product, kept at later steps by
+  rejection so that each step's candidates follow the same law as before. Seeding took 0.27 to 0.51 times as long
+  (10,000 and 20,000 rows, `k` from 50 to 250), and GPU fits of 20,000 rows into 141 clusters 0.41 to 0.54 times.
+  It runs on the CPU for GPU fits too. **Above that size a seed gives other rows, so `fit` and `dedup` give other clusters (and
+  `dedup` can drop other rows) than before.** On average they fit as well: over 150 to 600 seeds per case, on
+  synthetic groups and two sets of text embeddings, the mean final inertia stayed within 0.05% of the step-by-step
+  seeding's, and within 1.5 standard errors of it (BENCHMARKS.md, k-means++ by pools). Below `n × k = 5e5` the seeds are unchanged,
+  and with them the results of emeans-langchain 0.1.1. A pool holds up to 256 MiB of distances, fewer candidates
+  beyond that.
 - The check for NaN and infinite values looks at suspect rows in blocks of about 16 MB, instead of copying them
   all at once when most rows are suspect.
 

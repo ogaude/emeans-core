@@ -317,11 +317,11 @@ list.
 
   | Rows | Check | CPU | GPU |
   |---|---|---|---|
-  | 20,000 | default blocking | 0.65 s (0.61 to 0.70) | 310 ms (301 to 331) |
-  | 20,000 | `exact=True` | 0.60 s (0.59 to 0.62) | 82 ms (76 to 84) |
-  | 50,000 | default blocking | 0.66 s (0.64 to 0.67) | 245 ms (243 to 247) |
-  | 50,000 | `exact=True` | 3.75 s (3.68 to 3.77) | 345 ms (341 to 355) |
-  | 50,000 | `exact=True`, components | 2.39 s (2.32 to 2.39) | 296 ms (296 to 313) |
+  | 20,000 | default blocking | 0.63 s (0.57 to 0.70) | 230 ms (229 to 242) |
+  | 20,000 | `exact=True` | 0.63 s (0.61 to 0.72) | 80 ms (78 to 84) |
+  | 50,000 | default blocking | 0.69 s (0.65 to 0.71) | 250 ms (250 to 261) |
+  | 50,000 | `exact=True` | 4.01 s (3.88 to 4.20) | 372 ms (347 to 372) |
+  | 50,000 | `exact=True`, components | 2.51 s (2.47 to 2.75) | 318 ms (303 to 328) |
 
   At 50,000 rows, blocking found 99.9 to 100% of the exact drops.
 - **Grouping.** The default `grouping="leader"` drops a row only when a kept earlier row is
@@ -386,10 +386,10 @@ list.
 
 - `device="auto"` uses a GPU only when torch sees one **and** `n × k >= gpu_threshold` (default 1e6). In a
   warm process, the recorded GPU fits were slower than the CPU fits of the same run up to `n × k = 1.1e4`
-  and, for d=384, at 3.2e4 (0.80 times the CPU's speed, median of three runs). The GPU led from 9e4 up, and was
-  about 3 times as fast at 1e6.
+  and, for d=384, at 3.2e4 (0.77 times the CPU's speed, median of three runs). The GPU led from 9e4 up, and was
+  4.1 to 5.0 times as fast at 1e6.
   The first GPU fit in a process also pays a start-up cost (torch import, GPU initialisation and GPU
-  selection, about 1.8 s here) that the threshold is meant to pay back, so retrieval-sized inputs stay on
+  selection, about 1.9 s here) that the threshold is meant to pay back, so retrieval-sized inputs stay on
   the CPU (backend section of
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)). A GPU `device`
   (`"gpu"`, `"rocm"`, `"cuda"`) forces the GPU and raises if none of that kind is usable (unless
@@ -478,16 +478,17 @@ list.
   batch laws pick very small batches on tiny inputs). The small-input section of BENCHMARKS.md
   compares these defaults with plain e-means.
 - k-means++ seeding runs on the CPU, also when the fit runs on the GPU, where it can take most of the time.
-  `init="sample"` skips it. Median of 10 fits (fp32, 20 epochs, text embeddings with d=768, 10-core CPU,
-  RX 9060 XT with Triton, warm process; CPU columns with faiss-cpu 1.16.1, GPU columns with 0.2.7 and faiss-cpu
-  1.16.0):
+  From `n × k = 5e5` it draws its candidates by pools, which took 0.27 to 0.51 times as long as the step-by-step
+  draws in the k-means++ by pools section of BENCHMARKS.md, with mean inertia within 0.05%. `init="sample"` skips it.
+  Median of 10 fits (fp32, 20 epochs, text embeddings with d=768, 10-core CPU, RX 9060 XT with Triton, warm
+  process, faiss-cpu 1.16.1; k-means++ by pools in the last three rows):
 
   | Rows × clusters | CPU, k-means++ | CPU, `"sample"` | GPU, k-means++ | GPU, `"sample"` |
   |---|---|---|---|---|
-  | 1,000 × 32 | 0.060 s | 0.057 s | 0.040 s | 0.036 s |
-  | 10,000 × 100 | 0.49 s | 0.36 s | 0.151 s | 0.050 s |
-  | 10,000 × 1,000 | 2.44 s | 1.61 s | 0.935 s | 0.104 s |
-  | 100,000 × 100 | 4.72 s | 3.31 s | 1.58 s | 0.215 s |
+  | 1,000 × 32 | 0.047 s | 0.040 s | 0.045 s | 0.036 s |
+  | 10,000 × 100 | 0.45 s | 0.34 s | 0.097 s | 0.054 s |
+  | 10,000 × 1,000 | 2.18 s | 1.62 s | 0.622 s | 0.103 s |
+  | 100,000 × 100 | 4.05 s | 3.50 s | 0.681 s | 0.213 s |
 
   What it brings depends on the data. On these embeddings the two ended with the same inertia (medians within
   0.2%). On synthetic, well separated clusters (1,024 to 100,000 rows, d=384, 30 seeds), `"sample"` ended 0.6% to
