@@ -66,15 +66,27 @@ _LABEL_FIXED_BYTES = {"triton": 64 << 20}
 _LABEL_FIXED_BYTES_OTHER = 128 << 20
 # Rows per upload when looking up the nearest centroids.
 _LOOKUP_CHUNK = 16384
+# nonfinite_rows: one-thread row sums column by column up to this dimension; suspect rows checked
+# value by value in blocks of this size.
+_COLUMN_SUM_MAX_DIM = 4
+_SUSPECT_BLOCK_BYTES = 16 << 20
 
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
 
+KMEANS_PP_POOL_MIN_WORK = 5e5
+"""k-means++ seeding draws its candidates by pools (``kmeans_plusplus``) when ``n * k`` is at least this value.
+Below it, seeds are those of emeans-langchain 0.1.1, row for row."""
+_KMEANS_PP_POOL = 64
+"""Candidates drawn at once by pooled k-means++ seeding, at most."""
+_KMEANS_PP_POOL_BYTES = 256 << 20
+"""Distances a pool may hold at once (4 bytes per row and candidate); fewer candidates per pool beyond it."""
+
 SINGLE_THREAD_MAX_WORK = 2e8
 """CPU fits with ``n * k * d`` up to this run faiss single-threaded: OpenMP start-up costs several
 milliseconds per call, which dominates small (retrieval-sized) problems. On a 10-core CPU, in six
-runs of the backend benchmark on 2026-12-11 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
-of each), 50 to 200 rows took 7.3 to 16.2 ms single-threaded against 23.4 to 152.7 ms with OpenMP. Up to
+runs of the backend benchmark on 2026-12-15 (three CPU-only, three GPU runs; BENCHMARKS.md shows the last
+of each), 50 to 200 rows took 7.0 to 10.0 ms single-threaded against 28.6 to 138.0 ms with OpenMP. Up to
 this limit, the median of the single-threaded fits was the lower one at every size, in both kinds of run."""
 
 SMALL_NEPOCHS = 20.0
@@ -83,11 +95,11 @@ SMALL_NEPOCHS = 20.0
 DEFAULT_GPU_THRESHOLD = 1e6
 """With ``device="auto"``, a GPU is used only when the work (``n * k``, or ``n * n`` when every pair is
 compared) reaches this value. Measured on an RX 9060 XT against a 10-core CPU (BENCHMARKS.md, backend
-section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.27 to
-0.53x at ``n * k = 1e3`` (the GPU slower),
-0.84 to 2.08x at 1.1e4 (the GPU slower at d=384), 6.02 to 8.20x at 1e6 and 17.5 to 28.9x at 1.1e7 to
-3.2e7 (the largest measured), over three runs on 2026-12-11, of which the table shows the last. The first
-GPU fit in a process takes 1.8 to 2.0 s (torch import, HIP start-up, GPU selection);
+section), warm process, CPU and GPU fits of the GPU run: the GPU's speed-up over the CPU was 0.21 to
+0.31x at ``n * k = 1e3`` and 0.39 to 0.85x at 1.1e4 (the GPU slower), 0.70 to 1.74x at 3.2e4 (the GPU slower
+at d=384), 3.80 to 5.60x at 1e6 and 8.59 to 15.2x at 1.1e7 to 3.2e7 (the largest measured), over three runs
+on 2026-12-15 with faiss-cpu 1.16.1 and k-means++ by pools, of which the table shows the last. The first
+GPU fit in a process takes 1.9 s (torch import, HIP start-up, GPU selection);
 retrieval-sized inputs stay on the CPU."""
 
 _lock = threading.RLock()
@@ -526,10 +538,33 @@ def _engine_report(em: Any, nepochs: float) -> dict[str, Any]:
 
 
 def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
-    """Greedy k-means++ seeding (as scikit-learn: ``2 + log(k)`` candidates per step), FP32, deterministic."""
+    """k-means++ seeding as scikit-learn's greedy variant: at each step ``2 + log(k)`` candidates drawn
+    with probability proportional to their squared distance to the nearest centre, the one that lowers
+    the potential most kept. FP32 rows, deterministic for a seed.
+
+    From ``n * k = KMEANS_PP_POOL_MIN_WORK``, candidates come by pools (``_kmeans_plusplus_pools``):
+    the same law and fewer passes over ``x``, but other rows for a seed. Below it, the seeds are those
+    of emeans-langchain 0.1.1."""
+    if float(len(x)) * float(k) >= KMEANS_PP_POOL_MIN_WORK:
+        return _kmeans_plusplus_pools(x, k, seed, _pool_size(len(x), _kmeans_plusplus_trials(k)))
+    return _kmeans_plusplus_greedy(x, k, seed)
+
+
+def _kmeans_plusplus_trials(k: int) -> int:
+    return 2 + int(np.log(k))
+
+
+def _pool_size(n: int, trials: int) -> int:
+    """Candidates per pool: ``_KMEANS_PP_POOL``, fewer when their distances would pass ``_KMEANS_PP_POOL_BYTES``,
+    never fewer than one step's ``trials``. Depends on ``n`` only, so a seed gives the same rows everywhere."""
+    return max(trials, min(_KMEANS_PP_POOL, _KMEANS_PP_POOL_BYTES // (4 * max(1, n))))
+
+
+def _kmeans_plusplus_greedy(x: np.ndarray, k: int, seed: int) -> np.ndarray:
+    """One product of the step's candidates with every row per step (``k - 1`` passes over ``x``)."""
     rng = np.random.default_rng(seed)
     n = len(x)
-    trials = 2 + int(np.log(k))
+    trials = _kmeans_plusplus_trials(k)
     sq = np.einsum("ij,ij->i", x, x, dtype=np.float64)
     centers = np.empty((k, x.shape[1]), dtype=np.float32)
     first = int(rng.integers(n))
@@ -551,6 +586,61 @@ def kmeans_plusplus(x: np.ndarray, k: int, seed: int) -> np.ndarray:
     return centers
 
 
+def _kmeans_plusplus_pools(x: np.ndarray, k: int, seed: int, pool: int) -> np.ndarray:
+    """k-means++ by pools: ``pool`` rows drawn at once from the squared distances of that moment, their
+    distances to every row in ONE product, then as many steps as they can serve. At a later step, a pool
+    row y is kept as a candidate with probability ``closest_now(y) / closest_at_draw(y)``, which is at
+    most 1 as distances only go down: kept rows follow the law of that step exactly (rejection
+    sampling). A step that cannot gather its ``2 + log(k)`` candidates drops them and draws a new pool;
+    the first step of a pool always can. Exactly tied candidates (two rows that lower the potential by
+    the same amount) can be broken otherwise than by ``_kmeans_plusplus_greedy``.
+
+    On embeddings almost every pool row is kept, so seeding takes about ``k / pool`` products instead
+    of ``k - 1``."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    trials = _kmeans_plusplus_trials(k)
+    sq = np.einsum("ij,ij->i", x, x, dtype=np.float64).astype(np.float32)
+    ids = np.empty(k, dtype=np.int64)
+    ids[0] = rng.integers(n)
+    closest = np.maximum(sq + sq[ids[0]] - 2 * (x @ x[ids[0]]), 0)
+    c = 1
+    while c < k:
+        if float(closest.sum(dtype=np.float64)) <= 0.0:  # every row coincides with a centre: any row will do
+            ids[c:] = rng.integers(n, size=k - c)
+            break
+        want = min(pool, max(trials, (k - c) * trials))
+        cumulative = np.cumsum(closest, dtype=np.float64)
+        drawn = np.minimum(np.searchsorted(cumulative, rng.random(want) * cumulative[-1]), n - 1)
+        at_draw = closest[drawn].copy()
+        u = rng.random(want)
+        dist = x[drawn] @ x.T
+        dist *= -2
+        dist += sq
+        dist += sq[drawn][:, None]
+        np.maximum(dist, 0, out=dist)
+        i = 0
+        first = True
+        while c < k:
+            take: list[int] = []
+            if first:  # drawn from this step's law: no rejection, so every pool gives a centre and seeding ends
+                take = list(range(min(trials, want)))  # even with weights of inf or NaN, where the test never holds
+                i = len(take)
+            while i < want and len(take) < trials:
+                if u[i] * at_draw[i] < closest[drawn[i]]:
+                    take.append(i)
+                i += 1
+            if len(take) < trials and not first:
+                break  # the pool ran out: a new one
+            first = False
+            merged = np.minimum(dist[take], closest)
+            best = int(merged.sum(axis=1, dtype=np.float64).argmin())
+            closest = merged[best]
+            ids[c] = drawn[take[best]]
+            c += 1
+    return np.ascontiguousarray(x[ids], dtype=np.float32)
+
+
 def resolve_init(init: str, n: int, k: int) -> str:
     if init not in INITS:
         msg = f"init must be one of {INITS}, got {init!r}"
@@ -560,10 +650,11 @@ def resolve_init(init: str, n: int, k: int) -> str:
     return init
 
 
-def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.ndarray:
+def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0, one_thread: bool = False) -> np.ndarray:
     """``rows`` as a contiguous float32 matrix, or ``ValueError`` unless they are 2-D, finite and of
     dimension ``d`` (when given); errors name rows counted from ``offset``. Converting and checking
-    in one step keeps a sequence of rows from being converted twice."""
+    in one step keeps a sequence of rows from being converted twice. ``one_thread``: see
+    ``nonfinite_rows``."""
     with np.errstate(over="ignore"):  # float64 beyond the float32 range becomes inf, reported below
         part = np.ascontiguousarray(rows, dtype=np.float32)
     if part.ndim != 2 or (d is not None and part.shape[1] != d):
@@ -571,7 +662,7 @@ def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.
         got = f"rows of shape {part.shape[1:]}" if part.ndim == 2 else f"shape {part.shape}"
         msg = f"{what} must be a 2-D matrix of rows{want}, got {got}"
         raise ValueError(msg)
-    rows_bad = nonfinite_rows(part)
+    rows_bad = nonfinite_rows(part, one_thread=one_thread)
     if rows_bad.size:
         bad = (offset + rows_bad[:10]).tolist()
         msg = f"{what} contains NaN or infinite values at row(s) {bad}"
@@ -579,30 +670,53 @@ def checked_rows(rows: Any, d: int | None, *, what: str, offset: int = 0) -> np.
     return part
 
 
-def nonfinite_rows(x: np.ndarray) -> np.ndarray:
+def nonfinite_rows(x: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
     """Indexes of the rows of a float32 matrix holding NaN or infinite values.
 
     Each row's sum, as one matrix-vector product with a vector of ones (BLAS, several threads):
     a NaN or an infinity in a row makes its sum NaN or infinite. Only rows whose sum is not
     finite are then checked value by value, so a finite row whose sum overflows is not reported.
-    About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary."""
+    About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary.
+
+    ``one_thread``: sum on the calling thread, before any CPU faiss call. The check is slower by
+    itself, but numpy's BLAS threads stay busy for about 0.1 s after a product and compete with
+    faiss's for the cores, in that call and the next ones: a lookup of 1,000 rows of 768 dimensions
+    among 100 centroids took 35 ms after it instead of 0.7, and a CPU fit of 4,000 such rows into 100
+    clusters 190 ms instead of 100. Rows of at most ``_COLUMN_SUM_MAX_DIM`` values are summed
+    column by column, faster there than ``einsum``.
+
+    Suspect rows are checked value by value in blocks of about 16 MB, so a matrix of mostly bad rows
+    is not copied whole."""
     if x.size == 0:
         return np.zeros(0, dtype=np.int64)
+    d = x.shape[1]
     with np.errstate(invalid="ignore", over="ignore"):
-        sums = x @ np.ones(x.shape[1], dtype=x.dtype)
+        if not one_thread:
+            sums = x @ np.ones(d, dtype=x.dtype)
+        elif d <= _COLUMN_SUM_MAX_DIM:
+            sums = x[:, 0].copy()
+            for column in range(1, d):
+                sums += x[:, column]
+        else:
+            sums = np.einsum("ij->i", x)
     suspect = np.flatnonzero(~np.isfinite(sums))
     if suspect.size == 0:
         return suspect
-    return suspect[~np.isfinite(x[suspect]).all(axis=1)]
+    block = max(1, _SUSPECT_BLOCK_BYTES // (x.itemsize * d))
+    parts = [
+        rows[~np.isfinite(x[rows]).all(axis=1)]
+        for rows in (suspect[begin : begin + block] for begin in range(0, suspect.size, block))
+    ]
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
-def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536) -> None:
+def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536, one_thread: bool = False) -> None:
     """Raise ``ValueError`` unless ``x`` is a 2-D set of finite rows (of dimension ``d`` when given).
 
     Streams through ``x`` in row chunks, so a matrix needs no full-size temporary. A NaN would
-    otherwise rank first or crash the engine."""
+    otherwise rank first or crash the engine. ``one_thread``: see ``nonfinite_rows``."""
     for begin in range(0, len(x), chunk):
-        checked_rows(x[begin : begin + chunk], d, what=what, offset=begin)
+        checked_rows(x[begin : begin + chunk], d, what=what, offset=begin, one_thread=one_thread)
 
 
 def check_device(device: str) -> None:
@@ -650,7 +764,8 @@ def fit(
     last pass over every row: ``nepochs`` below 1, or a ``max_points_per_centroid`` subset smaller than
     ``n``, raises ``ValueError``.
     ``init="auto"`` seeds with k-means++ for small problems (``n * k <= KMEANS_PP_MAX_WORK``) and
-    otherwise with e-means' own seeded sample of ``k`` rows. ``nepochs=None`` means 20 epochs for
+    otherwise with e-means' own seeded sample of ``k`` rows; see ``kmeans_plusplus`` for its pools from
+    ``n * k = KMEANS_PP_POOL_MIN_WORK``. ``nepochs=None`` means 20 epochs for
     those small problems (e-means' batch laws pick very small batches there) and e-means' 5 otherwise.
     It can be fractional: the partial pass comes before the last one, which covers every training row
     (2.5: full, half, full); below 1, the only pass is partial.
@@ -692,8 +807,13 @@ def fit(
     if not 1 <= k <= n:
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
-    if not _checked:
-        check_rows(x, d, what="x")
+    if not _checked:  # before any GPU probe, so bad rows always raise this ValueError first
+        # On one thread before a CPU fit, as far as is known without probing the GPU.
+        if backend is not None:
+            cpu = backend.assignment_backend is None
+        else:
+            cpu = device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold)
+        check_rows(x, d, what="x", one_thread=cpu)
     threshold = resolve_unused_threshold(unused_threshold, d)
     if not 0.0 < float(gpu_memory_fraction) <= 1.0:
         msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
@@ -990,7 +1110,8 @@ def _fit_gpu(
         )
         precision = "fp32"
     centered = precision == "bf16-centered"
-    if precision == "fp16" and x.size and float(np.abs(x).max()) > float(np.finfo(np.float16).max):
+    # max and -min instead of abs: no temporary copy of x (4 GB at 1,000,000 x 1,024)
+    if precision == "fp16" and x.size and max(float(x.max()), -float(x.min())) > float(np.finfo(np.float16).max):
         warn_once("fp16-range", "embeddings exceed the fp16 range; training in fp32")
         precision = "fp32"
     common: dict[str, Any] = {
@@ -1456,7 +1577,7 @@ def nearest_centroids(
     with np.errstate(over="ignore"):
         x_np = np.ascontiguousarray(x, dtype=np.float32)
     if check:  # on the converted matrix: a sequence of rows is converted once
-        check_rows(x_np, c_np.shape[1], what="x")
+        check_rows(x_np, c_np.shape[1], what="x", one_thread=True)
     _, idx = faiss.knn(
         x_np,
         c_np,

@@ -332,7 +332,8 @@ def dedup(
             similarities, computed again in float64 near ``threshold``.
         nepochs: e-means passes over the data, can be fractional; ``None``: 20 when ``n * k <= 1e7``, else 5.
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
-            (k-means++ when ``n * k <= 1e7``). k-means++ runs on the CPU, also when e-means trains on a GPU.
+            (k-means++ when ``n * k <= 1e7``; its candidates by pools from ``n * k = 5e5``). k-means++
+            runs on the CPU, also when e-means trains on a GPU.
         seed: e-means seed.
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
         gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
@@ -887,7 +888,7 @@ def find_probes(
     given_labels, space = _check_blocking((labels, centroids), raw.shape)
     if len(raw) == 0:
         return np.zeros((0, max(0, min(neighbor_clusters, len(space) - 1)) + 1), dtype=np.int64)
-    bad = _backend.nonfinite_rows(raw)
+    bad = _backend.nonfinite_rows(raw, one_thread=not gpu)
     if bad.size:
         msg = f"embeddings contain NaN or infinite values at {where(bad, None)}"
         raise ValueError(msg)

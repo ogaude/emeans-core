@@ -45,41 +45,47 @@ METHODOLOGY = """\
 
 
 PROVENANCE = """\
-## Where these results come from
+Every table shows the latest run of its workload. All but the GPU selection table were re-run on 2026-12-15 with
+faiss-cpu 1.16.1, emeans-rocm 0.2.16 and the code that follows emeans-core 0.2.8 with k-means++ by pools (commit
+`3c0f9a1`; the k-means++ by pools table `4736058`; the two fp16 cells below: `b125833`; their fits are the same),
+with the same parameters as the earlier runs, which stay in `benchmarks/results/` (emeans-langchain's, whose code
+emeans-core 0.1.0 holds unchanged, those of emeans-core 0.1.0, 0.2.0 and 0.2.6, and those of 2026-12-14, before
+the pools). CPU timings come from CPU-only runs, GPU timings from GPU runs (except the columns of the backend
+section marked as GPU runs); the CPU-only runs do not import torch.
 
-Every table shows the latest run of its workload. All were re-run on 2026-12-11 with emeans-core
-0.2.6 (commit `10ab4ac`) and emeans-rocm 0.2.16, with the same parameters as the earlier runs, which
-stay in `benchmarks/results/` (emeans-langchain's, whose code emeans-core 0.1.0 holds unchanged, and
-those of emeans-core 0.1.0 and 0.2.0). CPU timings come from CPU-only runs, GPU timings from GPU runs.
-Torch was installed for the CPU-only runs but not imported: checked at the end of each run's main
-process, and for the fresh processes of the first-fit table in one separate run of their script.
+**The GPU selection table was not re-run**: it dates from 2026-12-11, with emeans-core 0.2.6 and faiss-cpu 1.16.0.
 
-**All tables were recorded with faiss-cpu 1.16.0.** emeans-core now needs 1.16.1, which makes most CPU fits
-faster: the CPU times of clustering and the GPU's speed-ups over the CPU are lower with it. Not measured again yet.
+The backend and dedup-modes workloads were run three times, in fresh processes, CPU and GPU runs alternated.
+**Their tables show the last of the three runs**, not the median: from 17% below to 19% above it in the fits of
+the backend table, from 11% below to 7% above in the dedup modes, and from 22% below to 26% above in the threads
+table. README.md gives medians, with ranges for the dedup modes; all runs are in the files. The k-means++ by pools
+table and the CPU synthetic dedup were run once. The small-input defaults table ran in the CPU-only and in the GPU
+process, with the same figures; it shows the GPU process's. The GPU synthetic dedup cells of fp32 with one
+neighbour ran twice (the recall run repeats them), and the table shows the second run; two other GPU cells ran
+three times (a table's platform line names the commit of its last record, `b125833` for the GPU synthetic dedup,
+whose other cells ran at `3c0f9a1`):
 
-The backend, dedup-modes and selection workloads were run three times, in fresh processes, CPU and
-GPU runs alternated. **Their tables show the last of the three runs**, not the median, and it was the
-slowest in many cells: up to 13% above the median of the three in the CPU fits of the backend table and
-in the dedup modes, up to 39% in its GPU fits (10,000 x 1024), and up to about twice it in the threads
-table (OpenMP, 100 rows). The cause was not found. README.md gives medians, with ranges for the dedup modes; all
-runs are in the files. The synthetic dedup workloads and the seeding table were run once, except the
-GPU fp32 cells with 1 neighbour, run twice (the second run is shown).
+**fp16 at 1,000,000 x 768 and 1,000,000 x 1024 were slow** (10.6 and 18.7 s, then 8.8 and 18.8 s run again alone):
+the range check of fp16 fits copied all the rows (4 GB at 1,024 dimensions) on a machine short of memory. With the
+fix (commit `b125833`) they took 5.2 and 6.4 s, with the same drops, precision and recall; the tables show these
+runs. The check dates from 2026-12-04, so the earlier runs of these cells paid it too.
 
-Against the earlier tables (2026-12-05 to 2026-12-07, emeans-core 0.2.0 code):
+Against the tables of 2026-12-14 (same libraries, before the pools and the one-thread row check of `fit`),
+medians of the three runs for the backend and dedup-modes workloads, the run each table showed otherwise:
 
-- Blocked GPU dedup on synthetic vectors takes 0.79 to 1.00 times as long (neighbour sweep included; the
-  exact rule 0.99 to 1.04 times), with less peak VRAM at 100,000 rows, except fp16 at
-  1,000,000 x 1024: 9.1 s against 7.9 s, slower than in the earlier run. That cell was not repeated
-  and the cause is unknown; training took about the same time.
-  CPU times are within 4%.
-- Exact components take 0.43 to 0.64 times as long on the CPU and 0.68 to 0.98 times on the GPU. The
-  other dedup modes take 0.97 to 1.11 times as long on the CPU (0.97 to 1.06 for the medians of the three
-  runs) and 0.77 to 1.07 times on the GPU.
-- The CPU fits of the GPU run are no longer slowed by torch: the platform manifest now imports faiss
-  before torch. Larger fits are slower than in the earlier run: 1.07 to 1.29 times as long from 10,000
-  rows on, and 1.11 times at 5,000 x 1024.
-- Drops, precision, recall and share of exact drops are unchanged (one drop less in one bf16 run of
-  1,000,000 rows), and so is the seeding table.
+- Fits from `n * k = 5e5` to `1e7`, which now seed by pools: GPU fits take 0.41 to 0.78 times as long (20,000 rows
+  into 141 clusters: 0.41 and 0.54 times), CPU fits 0.85 to 1.07 times (CPU-only runs). Seeding runs on the CPU,
+  so it weighs most in GPU fits. Above `1e7`, seeded by a sample as before: 0.99 to 1.02 times on the GPU, 0.93 to
+  1.10 on the CPU.
+- Fits below `5e5`, whose seeds did not change: 1.01 to 1.16 times as long on the CPU (CPU-only runs), 1.07 to 1.36
+  on the GPU.
+- The threads table: 0.81 to 2.29 times as long, as between earlier runs of it (0.87 to 1.03 in its 10,000 and
+  20,000 rows, which seed by pools).
+- Blocked dedup modes, whose fits of 20,000 rows seed by pools, take 0.49 to 1.03 times as long on the GPU and
+  0.85 to 1.08 times on the CPU; the exact modes 0.96 to 1.08 times.
+- Synthetic dedup takes 0.94 to 1.07 times as long, apart from the fp16 cells above (0.75 and 0.50 times).
+- Drops, precision, recall and share of exact drops are unchanged in the synthetic dedup and the dedup modes, and
+  so is the small-input defaults table (its fits are all below `n * k = 5e5`).
 """
 
 
@@ -538,6 +544,39 @@ def selection(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+def seeding(records: list[dict[str, Any]]) -> list[str]:
+    runs = [r for r in records if r.get("workload") == "seeding" and r.get("status") == "ok"]
+    out = [
+        "## k-means++ by pools",
+        "",
+        "From `n * k = 5e5`, k-means++ draws its candidates by pools (up to 64 rows at once, kept at later "
+        "steps by rejection) instead of one small draw per step. Final inertia (sum of `1 - cosine` to the "
+        "assigned centroid) of a 20-epoch CPU fit, FP32, spherical, after each seeding with the same seeds; "
+        "*change* is the pools' mean against the greedy seeding of 0.2.8, with its standard error. Synthetic "
+        "groups: random unit centres in 384 dimensions, noise 0.05 per dimension, `k` half, equal to and "
+        "twice their number. Text embeddings: the first rows of two embedding sets. Seeding time is the median "
+        "over the seeds.",
+        "",
+    ]
+    out += (_platforms(runs) or ["- no results yet"]) + [""]
+    out += [
+        "| data | n | d | k | seeds | inertia, greedy | change with pools | seeding, greedy | seeding, pools |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    cases = list(dict.fromkeys((r["params"]["data"], r["params"]["n"], r["params"]["k"]) for r in runs))
+    for data, n, k in cases:
+        record = _latest(runs, data=data, n=n, k=k)
+        if record is None:
+            continue
+        q, prm = record["quality"], record["params"]
+        out.append(
+            f"| {data} | {n:,} | {prm['d']} | {k} | {prm['seeds']} | {q['inertia_greedy_mean']:,.1f} | "
+            f"{100 * q['inertia_rel_change']:+.3f}% (se {100 * q['inertia_rel_se']:.3f}%) | "
+            f"{q['seeding_ms_greedy_median']:.0f} ms | {q['seeding_ms_pools_median']:.0f} ms |"
+        )
+    return out
+
+
 def render(records: list[dict[str, Any]]) -> str:
     files = sorted({r["_file"] for r in records})
     lines = [
@@ -550,7 +589,7 @@ def render(records: list[dict[str, Any]]) -> str:
         PROVENANCE,
         METHODOLOGY,
     ]
-    for section in (dedup_synth, dedup_tradeoff, dedup_modes, backend, selection, init_quality):
+    for section in (dedup_synth, dedup_tradeoff, dedup_modes, backend, selection, init_quality, seeding):
         lines += [*section(records), ""]
     lines += [
         "## Reproduce",
@@ -565,6 +604,8 @@ def render(records: list[dict[str, Any]]) -> str:
         "python benchmarks/run.py --alias <alias> --device cpu dedup-modes  # then --device cuda on a GPU machine",
         "git worktree add /tmp/core-0.1.1 v0.1.1  # selection: compare with an older tree",
         "python benchmarks/run.py --alias <alias> --device cuda --baseline-src /tmp/core-0.1.1/src selection",
+        "# k-means++ by pools (synthetic groups; add text embeddings with --embeddings name=file.npy):",
+        "python benchmarks/run.py --alias <alias> --device cpu seeding",
         "python benchmarks/report.py",
         "```",
         "",

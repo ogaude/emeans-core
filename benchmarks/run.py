@@ -21,12 +21,14 @@ BENCHMARKS.md.
 from __future__ import annotations
 
 import argparse
+import functools
 import gc
 import inspect
 import sys
 import time
 import traceback
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,8 @@ from emeans_core import _backend, dedup
 from emeans_core.env import collect_env
 
 WORKLOADS = ("dedup-synth", "backend", "init", "selection", "dedup-modes")
+EXTRA_WORKLOADS = ("seeding",)
+"""Run only when named (not by ``all``): long, and best with real embeddings (``--embeddings``)."""
 DEDUP_DEFAULTS = {
     name: p.default
     for name, p in inspect.signature(dedup).parameters.items()
@@ -549,13 +553,92 @@ def run_init(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
                 _record(args, manifest, "init", params=params, quality=quality, status="ok")
 
 
+def _groups(n: int, d: int, groups: int) -> np.ndarray:
+    """``n`` unit rows around ``groups`` random unit centres, noise 0.05 per dimension, random sizes."""
+    rng = np.random.default_rng(0)
+    centres = rng.normal(size=(groups, d))
+    centres /= np.linalg.norm(centres, axis=1, keepdims=True)
+    x = (centres[rng.integers(groups, size=n)] + 0.05 * rng.normal(size=(n, d))).astype(np.float32)
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def _embeddings(spec: str, n: int) -> np.ndarray:
+    """The first ``n`` rows of an embeddings file, normalised: ``path.npy``, or ``path.f32:d`` (raw float32)."""
+    from emeans_core import l2_normalize
+
+    try:
+        if spec.endswith(".npy"):
+            rows = np.load(spec, mmap_mode="r")[:n].copy()
+        else:
+            path, d = spec.rsplit(":", 1)
+            rows = np.array(np.memmap(path, dtype=np.float32, mode="r")[: n * int(d)]).reshape(-1, int(d))
+    except Exception as error:  # the recorded error must not hold the local path
+        msg = f"could not read the embeddings file ({type(error).__name__})"
+        raise RuntimeError(msg) from None
+    return l2_normalize(rows)
+
+
+def _pool_seeds(x: np.ndarray, k: int, seed: int, *, pool: int) -> np.ndarray:
+    return _backend._kmeans_plusplus_pools(x, k, seed, pool)
+
+
+def run_seeding(args: argparse.Namespace, manifest: dict[str, Any]) -> None:
+    """k-means++ by pools (from ``n * k = 5e5``) against the greedy seeding of 0.2.8: final inertia of
+    a 20-epoch CPU fit and seeding time, the same seeds for both. Synthetic groups (k half, equal to and
+    twice their number; 600 seeds where equal), and the embeddings of ``--embeddings`` (150 seeds)."""
+    import statistics
+
+    cases: list[tuple[str, int, int, int, Callable[[int], np.ndarray]]] = [
+        ("groups:100", 20000, 50, 150, functools.partial(_groups, d=384, groups=100)),
+        ("groups:100", 20000, 100, 600, functools.partial(_groups, d=384, groups=100)),
+        ("groups:100", 20000, 200, 150, functools.partial(_groups, d=384, groups=100)),
+    ]
+    for item in filter(None, (args.embeddings or "").split(",")):
+        name, spec = item.split("=", 1)
+        cases += [
+            (name, 10000, 100, 150, functools.partial(_embeddings, spec)),
+            (name, 20000, 100 if "openai" in name else 250, 150, functools.partial(_embeddings, spec)),
+        ]
+    for name, n, k, seeds, make in cases:
+        x = make(n)
+        pool = _backend._pool_size(n, _backend._kmeans_plusplus_trials(k))
+        seeders: dict[str, Callable[[int], np.ndarray]] = {
+            "greedy": functools.partial(_backend._kmeans_plusplus_greedy, x, k),
+            "pools": functools.partial(_pool_seeds, x, k, pool=pool),
+        }
+        inertia: dict[str, list[float]] = {m: [] for m in seeders}
+        seed_ms: dict[str, list[float]] = {m: [] for m in seeders}
+        for seed in range(seeds):
+            for method, seeder in seeders.items():
+                start = time.perf_counter()
+                init = seeder(seed)
+                seed_ms[method].append((time.perf_counter() - start) * 1e3)
+                out = _backend.fit(
+                    x, k, spherical=True, seed=seed, device="cpu", init="k-means++", _init_centroids=init
+                )
+                assert out.scores is not None  # labels="fp32", the default
+                inertia[method].append(float((1.0 - out.scores.astype(np.float64)).sum()))
+        g, q = np.array(inertia["greedy"]), np.array(inertia["pools"])
+        se = float(np.sqrt(g.var(ddof=1) / len(g) + q.var(ddof=1) / len(q)) / g.mean())
+        params = {"data": name, "n": n, "d": int(x.shape[1]), "k": k, "seeds": seeds, "pool": pool, "device": "cpu"}
+        quality = {
+            "inertia_greedy_mean": float(g.mean()),
+            "inertia_pools_mean": float(q.mean()),
+            "inertia_rel_change": float(q.mean() / g.mean() - 1.0),
+            "inertia_rel_se": se,
+            "seeding_ms_greedy_median": statistics.median(seed_ms["greedy"]),
+            "seeding_ms_pools_median": statistics.median(seed_ms["pools"]),
+        }
+        _record(args, manifest, "seeding", params=params, quality=quality, status="ok")
+
+
 def _err(error: BaseException) -> dict[str, str]:
     return {"type": type(error).__name__, "message": str(error)[:500], "trace": traceback.format_exc()[-1500:]}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("workloads", nargs="+", choices=(*WORKLOADS, "all"))
+    parser.add_argument("workloads", nargs="+", choices=(*WORKLOADS, *EXTRA_WORKLOADS, "all"))
     parser.add_argument("--alias", required=True, help="host alias recorded instead of the hostname")
     # "cuda" is the label of GPU runs (any GPU) in every recorded result, kept so runs line up; the
     # library's deprecation of device="cuda" on AMD GPUs does not concern these runs.
@@ -578,6 +661,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--no-precision-metrics", dest="precision_metrics", action="store_false")
+    parser.add_argument(
+        "--embeddings",
+        default="",
+        help="seeding: name=path.npy or name=path.f32:dim, comma list (only the name is recorded)",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     if args.repeats < 5:
@@ -602,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
         "init": run_init,
         "selection": run_selection,
         "dedup-modes": run_dedup_modes,
+        "seeding": run_seeding,
     }
     failed = 0
     for workload in workloads:
