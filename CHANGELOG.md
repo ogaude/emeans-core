@@ -40,6 +40,10 @@ the minor version.
   seeding's, and within 1.5 standard errors of it (BENCHMARKS.md, k-means++ by pools). Below `n × k = 5e5` the seeds are unchanged,
   and with them the results of emeans-langchain 0.1.1. A pool holds up to 256 MiB of distances, fewer candidates
   beyond that.
+- GPU fits with `precision="fp16"` check that the rows fit float16's range without a temporary copy of them
+  (4 GB at 1,000,000 x 1,024). `dedup` of 1,000,000 synthetic rows of 1,024 dimensions with fp16 peaked 1.4 GB
+  lower and took 8.9 to 16.2 s instead of 15.3 to 29.8 s (nine calls each, old and new code alternated in fresh
+  processes, on a machine short of memory). Results are the same.
 - The check for NaN and infinite values looks at suspect rows in blocks of about 16 MB, instead of copying them
   all at once when most rows are suspect.
 

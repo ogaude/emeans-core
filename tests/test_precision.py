@@ -221,3 +221,19 @@ def test_real_fp16_nearest_scores_large_norms_in_fp32(caplog: pytest.LogCaptureF
     apart = sims[:, 0] - sims[:, 1] > 1.0  # nearest centroid clearly apart at FP32 (TF32) resolution
     assert apart.mean() > 0.9
     assert np.array_equal(half[apart, 0], nearest_centroids(x, c, 2)[apart, 0])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_real_fp16_fit_beyond_the_range_trains_in_fp32(sign: float, caplog: pytest.LogCaptureFixture) -> None:
+    """The range check reads ``max`` and ``-min`` (no copy of the rows): a value beyond float16's largest finite
+    value on either side trains in FP32."""
+    x = np.random.default_rng(0).standard_normal((2000, 16)).astype(np.float32)
+    x[7, 3] = sign * 7e4  # float16 tops out at 65504
+    _backend.reset_backend_cache()
+    with caplog.at_level(logging.WARNING, logger="emeans_core"):
+        out = _backend.fit(x, 8, spherical=False, device="gpu", precision="fp16", seed=0)
+    assert "exceed the fp16 range" in caplog.text
+    assert out.precision == "fp32"
+    inside = np.clip(x, -6e4, 6e4)
+    assert _backend.fit(inside, 8, spherical=False, device="gpu", precision="fp16", seed=0).precision == "fp16"
