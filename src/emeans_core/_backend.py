@@ -592,11 +592,11 @@ def nonfinite_rows(x: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
     finite are then checked value by value, so a finite row whose sum overflows is not reported.
     About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary.
 
-    ``one_thread``: sum on the calling thread, for a multi-threaded faiss call right after (see
-    ``faiss_threaded``). The check is slower by itself, but numpy's BLAS threads stay busy for about
-    0.1 s after a product and compete with faiss's for the cores: a lookup of 1,000 rows of 768
-    dimensions among 100 centroids took 35 ms after it instead of 0.7, and a CPU fit of 4,000 such rows
-    into 100 clusters 190 ms instead of 100. Rows of at most ``_COLUMN_SUM_MAX_DIM`` values are summed
+    ``one_thread``: sum on the calling thread, before any CPU faiss call. The check is slower by
+    itself, but numpy's BLAS threads stay busy for about 0.1 s after a product and compete with
+    faiss's for the cores, in that call and the next ones: a lookup of 1,000 rows of 768 dimensions
+    among 100 centroids took 35 ms after it instead of 0.7, and a CPU fit of 4,000 such rows into 100
+    clusters 190 ms instead of 100. Rows of at most ``_COLUMN_SUM_MAX_DIM`` values are summed
     column by column, faster there than ``einsum``.
 
     Suspect rows are checked value by value in blocks of about 16 MB, so a matrix of mostly bad rows
@@ -622,13 +622,6 @@ def nonfinite_rows(x: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
         for rows in (suspect[begin : begin + block] for begin in range(0, suspect.size, block))
     ]
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
-
-
-def faiss_threaded(work: float) -> bool:
-    """Whether a CPU faiss call of ``work`` (rows x centroids x dimension) runs on several threads:
-    ``cpu_threads_for`` runs it on one at most ``SINGLE_THREAD_MAX_WORK``. A row check before a
-    single-threaded call keeps numpy's BLAS sum, faster and without the contention."""
-    return work > SINGLE_THREAD_MAX_WORK
 
 
 def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536, one_thread: bool = False) -> None:
@@ -728,12 +721,12 @@ def fit(
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
     if not _checked:  # before any GPU probe, so bad rows always raise this ValueError first
-        # On one thread before a multi-threaded CPU fit, as far as is known without probing the GPU.
+        # On one thread before a CPU fit, as far as is known without probing the GPU.
         if backend is not None:
             cpu = backend.assignment_backend is None
         else:
             cpu = device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold)
-        check_rows(x, d, what="x", one_thread=cpu and faiss_threaded(float(n) * k * d))
+        check_rows(x, d, what="x", one_thread=cpu)
     threshold = resolve_unused_threshold(unused_threshold, d)
     if not 0.0 < float(gpu_memory_fraction) <= 1.0:
         msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
