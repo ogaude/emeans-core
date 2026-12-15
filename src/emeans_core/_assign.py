@@ -142,8 +142,9 @@ class _CpuAssigner:
     def assign(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         with np.errstate(over="ignore"):  # float64 beyond the float32 range: inf, reported below
             x = np.ascontiguousarray(x, dtype=np.float32)
-        _backend.check_rows(x, self._em.centroids.shape[1], what="x", one_thread=True)
-        with _backend.cpu_threads_for(float(x.size) * len(self._em.centroids)):
+        work = float(x.size) * len(self._em.centroids)
+        _backend.check_rows(x, self._em.centroids.shape[1], what="x", one_thread=_backend.faiss_threaded(work))
+        with _backend.cpu_threads_for(work):
             score, labels = self._em.assign(x)
         return np.asarray(score, dtype=np.float32), np.asarray(labels, dtype=np.int64)
 

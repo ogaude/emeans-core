@@ -66,6 +66,10 @@ _LABEL_FIXED_BYTES = {"triton": 64 << 20}
 _LABEL_FIXED_BYTES_OTHER = 128 << 20
 # Rows per upload when looking up the nearest centroids.
 _LOOKUP_CHUNK = 16384
+# nonfinite_rows: one-thread row sums column by column up to this dimension; suspect rows checked
+# value by value in blocks of this size.
+_COLUMN_SUM_MAX_DIM = 4
+_SUSPECT_BLOCK_BYTES = 16 << 20
 
 KMEANS_PP_MAX_WORK = 1e7
 """With ``init="auto"``, k-means++ seeding is used when ``n * k`` is at most this value."""
@@ -588,17 +592,43 @@ def nonfinite_rows(x: np.ndarray, *, one_thread: bool = False) -> np.ndarray:
     finite are then checked value by value, so a finite row whose sum overflows is not reported.
     About 4 to 5 times faster than ``np.isfinite`` on every value, without its full-size temporary.
 
-    ``one_thread``: sum on the calling thread, for a faiss lookup right after. The check is slower by
-    itself, but numpy's BLAS threads stay busy for a while after a product and compete with faiss's
-    for the cores: a lookup of 1,000 rows among 100 centroids took 37 ms after it instead of 0.7."""
+    ``one_thread``: sum on the calling thread, for a multi-threaded faiss call right after (see
+    ``faiss_threaded``). The check is slower by itself, but numpy's BLAS threads stay busy for about
+    0.1 s after a product and compete with faiss's for the cores: a lookup of 1,000 rows of 768
+    dimensions among 100 centroids took 35 ms after it instead of 0.7, and a CPU fit of 4,000 such rows
+    into 100 clusters 190 ms instead of 100. Rows of at most ``_COLUMN_SUM_MAX_DIM`` values are summed
+    column by column, faster there than ``einsum``.
+
+    Suspect rows are checked value by value in blocks of about 16 MB, so a matrix of mostly bad rows
+    is not copied whole."""
     if x.size == 0:
         return np.zeros(0, dtype=np.int64)
+    d = x.shape[1]
     with np.errstate(invalid="ignore", over="ignore"):
-        sums = np.einsum("ij->i", x) if one_thread else x @ np.ones(x.shape[1], dtype=x.dtype)
+        if not one_thread:
+            sums = x @ np.ones(d, dtype=x.dtype)
+        elif d <= _COLUMN_SUM_MAX_DIM:
+            sums = x[:, 0].copy()
+            for column in range(1, d):
+                sums += x[:, column]
+        else:
+            sums = np.einsum("ij->i", x)
     suspect = np.flatnonzero(~np.isfinite(sums))
     if suspect.size == 0:
         return suspect
-    return suspect[~np.isfinite(x[suspect]).all(axis=1)]
+    block = max(1, _SUSPECT_BLOCK_BYTES // (x.itemsize * d))
+    parts = [
+        rows[~np.isfinite(x[rows]).all(axis=1)]
+        for rows in (suspect[begin : begin + block] for begin in range(0, suspect.size, block))
+    ]
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+
+def faiss_threaded(work: float) -> bool:
+    """Whether a CPU faiss call of ``work`` (rows x centroids x dimension) runs on several threads:
+    ``cpu_threads_for`` runs it on one at most ``SINGLE_THREAD_MAX_WORK``. A row check before a
+    single-threaded call keeps numpy's BLAS sum, faster and without the contention."""
+    return work > SINGLE_THREAD_MAX_WORK
 
 
 def check_rows(x: Any, d: int | None, *, what: str, chunk: int = 65536, one_thread: bool = False) -> None:
@@ -697,8 +727,6 @@ def fit(
     if not 1 <= k <= n:
         msg = f"k must be in [1, n]: got k={k} for n={n}"
         raise ValueError(msg)
-    if not _checked:
-        check_rows(x, d, what="x")
     threshold = resolve_unused_threshold(unused_threshold, d)
     if not 0.0 < float(gpu_memory_fraction) <= 1.0:
         msg = f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}"
@@ -750,6 +778,8 @@ def fit(
     if backend.fallback_code is not None:
         fallback = (backend.fallback_code, backend.fallback_reason or "")
     chosen = "gpu" if backend.assignment_backend is not None else "cpu"
+    if not _checked:  # once the backend is known: a multi-threaded CPU fit wants the check on one thread
+        check_rows(x, d, what="x", one_thread=chosen == "cpu" and faiss_threaded(float(n) * k * d))
     if chosen == "cpu":
         _log_once("active:cpu", logging.INFO, "emeans-core backend: CPU e-means (faiss-cpu NumpyEmeans)")
     else:
