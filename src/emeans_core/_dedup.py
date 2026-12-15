@@ -332,7 +332,8 @@ def dedup(
             similarities, computed again in float64 near ``threshold``.
         nepochs: e-means passes over the data, can be fractional; ``None``: 20 when ``n * k <= 1e7``, else 5.
         init: Seeding: ``"k-means++"``, ``"sample"`` (e-means' sampled rows), or ``"auto"``
-            (k-means++ when ``n * k <= 1e7``). k-means++ runs on the CPU, also when e-means trains on a GPU.
+            (k-means++ when ``n * k <= 1e7``; its candidates by pools from ``n * k = 5e5``). k-means++
+            runs on the CPU, also when e-means trains on a GPU.
         seed: e-means seed.
         deterministic: On a GPU, request PyTorch deterministic algorithms while training.
         gpu_threshold: With ``device="auto"``, use a GPU only when the work reaches this value:
