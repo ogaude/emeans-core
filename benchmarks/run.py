@@ -566,11 +566,16 @@ def _embeddings(spec: str, n: int) -> np.ndarray:
     """The first ``n`` rows of an embeddings file, normalised: ``path.npy``, or ``path.f32:d`` (raw float32)."""
     from emeans_core import l2_normalize
 
-    if spec.endswith(".npy"):
-        return l2_normalize(np.load(spec, mmap_mode="r")[:n].copy())
-    path, d = spec.rsplit(":", 1)
-    raw = np.memmap(path, dtype=np.float32, mode="r")
-    return l2_normalize(np.array(raw[: n * int(d)]).reshape(-1, int(d)))
+    try:
+        if spec.endswith(".npy"):
+            rows = np.load(spec, mmap_mode="r")[:n].copy()
+        else:
+            path, d = spec.rsplit(":", 1)
+            rows = np.array(np.memmap(path, dtype=np.float32, mode="r")[: n * int(d)]).reshape(-1, int(d))
+    except Exception as error:  # the recorded error must not hold the local path
+        msg = f"could not read the embeddings file ({type(error).__name__})"
+        raise RuntimeError(msg) from None
+    return l2_normalize(rows)
 
 
 def _pool_seeds(x: np.ndarray, k: int, seed: int, *, pool: int) -> np.ndarray:
