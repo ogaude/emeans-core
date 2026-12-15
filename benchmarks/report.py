@@ -62,7 +62,8 @@ table. README.md gives medians, with ranges for the dedup modes; all runs are in
 table and the CPU synthetic dedup were run once. The small-input defaults table ran in the CPU-only and in the GPU
 process, with the same figures; it shows the GPU process's. The GPU synthetic dedup cells of fp32 with one
 neighbour ran twice (the recall run repeats them), and the table shows the second run; two other GPU cells ran
-three times:
+three times (a table's platform line names the commit of its last record, `b125833` for the GPU synthetic dedup,
+whose other cells ran at `3c0f9a1`):
 
 **fp16 at 1,000,000 x 768 and 1,000,000 x 1024 were slow** (10.6 and 18.7 s, then 8.8 and 18.8 s run again alone):
 the range check of fp16 fits copied all the rows (4 GB at 1,024 dimensions) on a machine short of memory. With the
@@ -77,11 +78,12 @@ medians of the three runs for the backend and dedup-modes workloads, the run eac
   so it weighs most in GPU fits. Above `1e7`, seeded by a sample as before: 0.99 to 1.02 times on the GPU, 0.93 to
   1.10 on the CPU.
 - Fits below `5e5`, whose seeds did not change: 1.01 to 1.16 times as long on the CPU (CPU-only runs), 1.07 to 1.36
-  on the GPU; the threads table 0.81 to 2.29 times,
-  as between earlier runs of it.
+  on the GPU.
+- The threads table: 0.81 to 2.29 times as long, as between earlier runs of it (0.87 to 1.03 in its 10,000 and
+  20,000 rows, which seed by pools).
 - Blocked dedup modes, whose fits of 20,000 rows seed by pools, take 0.49 to 1.03 times as long on the GPU and
   0.85 to 1.08 times on the CPU; the exact modes 0.96 to 1.08 times.
-- Synthetic dedup takes 0.94 to 1.07 times as long, apart from the fp16 cells above (0.50 and 0.75 times).
+- Synthetic dedup takes 0.94 to 1.07 times as long, apart from the fp16 cells above (0.75 and 0.50 times).
 - Drops, precision, recall and share of exact drops are unchanged in the synthetic dedup and the dedup modes, and
   so is the small-input defaults table (its fits are all below `n * k = 5e5`).
 """

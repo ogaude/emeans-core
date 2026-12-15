@@ -244,7 +244,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.5` | `l2_normalize(method="direct")` |
 | `>=0.2.6` | `unit_rows`, `find_probes` |
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
-| `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU |
+| `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -271,8 +271,9 @@ Within 0.2, these releases can change the results of an unchanged call:
   the clustering run that tried, and after a GPU run checks the rows on the GPU instead of the CPU: the same
   rows drop, but scores can differ in their last bits.
 
-**0.2.8** changes no result, but a report: on a machine without a usable GPU, large exact or blocked checks with
-`device="auto"` now have `info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem can
+**0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
+(`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
+`info["check_fallback_code"] = "no_gpu"`. Code that takes any value of it as a problem can
 ignore this one with `device="auto"` on machines meant to have no GPU. Elsewhere it can mean a GPU that is hidden or
 does not start: `info["check_fallback_reason"]` says which.
 
@@ -553,7 +554,7 @@ Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 `rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. Later fits in the process cost the same as
-before, and the memory check takes about 0.25 ms (medians of three runs; BENCHMARKS.md shows
+before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects following

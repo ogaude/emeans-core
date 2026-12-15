@@ -57,7 +57,8 @@ uv run --no-sync python benchmarks/report.py      # regenerates BENCHMARKS.md
 result carries, so the benchmarks keep it (and silence the library's warning about `"cuda"` on
 an AMD GPU).
 
-The `dedup-modes` workload times `dedup`'s exact and components modes at 20,000 and 50,000 rows;
+The `dedup-modes` workload times `dedup`'s four modes (blocked or `exact=True`, leader or `grouping="components"`)
+at 20,000 and 50,000 rows;
 run it once with `--device cpu`, in a process that does not import torch (it may be installed; importing
 it before faiss slows CPU work), and once with `--device cuda`.
 

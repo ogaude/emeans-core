@@ -61,6 +61,12 @@ the minor version.
 - README: "Several processes" says to start worker processes with `spawn` or `forkserver`. With `fork`, large CPU
   calls can hang, and the GPU cannot be used once the parent process has used it. No change of behaviour.
 - API.md: a CPU assigner from `make_assigner` can be pickled (now tested), a GPU assigner cannot.
+- README.md, API.md, CONTRIBUTING.md and BENCHMARKS.md checked against the code and the benchmark records, and
+  corrected where they were inexact. API.md: `block_size` applies to the leader check only (at least 4096 rows on a
+  GPU), `num_clusters` above `n` warns once per process, `types` raises only with a non-empty `reference` without
+  types, `l2_normalize` returns any input without rows empty, `grouping="components"` keeps the earliest row in keep
+  order, an empty input to `connected_pairs` or `find_probes` does not check a GPU `device`. README.md: the 0.2.5 entry under *Versioning* concerns large inputs only, `connected_pairs` lists pairs only
+  with `list_pairs_up_to`. No change of behaviour.
 
 ## [0.2.8] - 2026-12-13
 

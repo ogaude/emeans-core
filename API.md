@@ -283,7 +283,7 @@ of the full comparison.
 
 Raises `ValueError` for values out of range, unknown names, a matrix that is not 2-D, NaN or infinite
 values, all-zero rows (unless kept), rows off unit norm with `unit_rows=True`, `ids` or `types` of the wrong length and a
-malformed `blocking`; `RuntimeError`, `GpuMemoryError` and `MemoryError` as `dedup`'s check does. An empty `(0, d)` `x` gives an empty result.
+malformed `blocking`; `RuntimeError`, `GpuMemoryError` and `MemoryError` as `dedup`'s check does. An empty `(0, d)` `x` gives an empty result (a GPU `device` is not checked then).
 
 ### `PairGroups`
 
@@ -330,7 +330,7 @@ Unlike `nearest_centroids`, a GPU lookup that fails runs on the CPU, as it does 
 one warning per process for each kind of failure, and a record at INFO level in the `emeans_core` log each time.
 Near-tied clusters can then differ from those of a GPU lookup. A lookup whose memory estimate exceeds the free GPU memory is still tried on
 the GPU, as `connected_pairs` does with a GPU `device` and the default `cpu_fallback`. GPU memory is released afterwards.
-An empty `(0, d)` `x` gives a `(0, m + 1)` result.
+An empty `(0, d)` `x` gives a `(0, m + 1)` result (a GPU `device` is not checked then).
 
 Raises `ValueError` for an unknown `device`, `precision` or `zero_rows`, `"fp16"` without a GPU device, a
 negative `neighbor_clusters`, a matrix that is not 2-D, NaN or infinite values, all-zero rows (unless kept),
