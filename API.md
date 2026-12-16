@@ -460,13 +460,16 @@ lookup with `"ip"` of `n × k × d >= 9e8` and at least 12,000 rows (or `n × k 
 threads started for the call (one per core the process may use, at most faiss's thread count in the calling thread and
 `OMP_THREAD_LIMIT`; see the README's notes on threads), with the same result. The lookups of `dedup`, `find_probes`
 and `connected_pairs` do not: no gain was measured on whole calls.
-`precision="fp16"` (a GPU device and `"ip"` only) scores in float16, faster where its own kernel runs (below the
-certified path described next, or with `m` above 4), but rows whose nearest centroids are near-ties can get them in
-another order, or another one; meant for blocking, where pairs are checked again in FP32. On an RX 9060 XT it took a
-third to two thirds of the time of the FP32 lookup with `m = 3` (9 to 13 ms instead of 19 to 24 for 20,000 x 384 rows
-and 141 centroids), with 0.2 to 0.6% of rows getting other clusters, and a twelfth to a third with `m` of 8 to 16
-(55 ms instead of 230 to 645 for 100,000 x 768 rows and 316 centroids), with 2 to 11% of rows; where the certified
-path runs, both precisions take it and cost the same. Since 0.2.5, on ROCm with Triton (shipped with
+`precision="fp16"` (a GPU device and `"ip"` only) scores in float16 where its own kernel runs (below the certified
+path described next, or with `m` above 4), but rows whose nearest centroids are near-ties can get them in another
+order, or another one; meant for blocking, where pairs are checked again in FP32. On an RX 9060 XT it paid off with
+many neighbours: for 100,000 x 768 rows and 316 centroids, with `m` of 8 to 16, it took a quarter to a tenth of the
+time of the FP32 lookup (52 to 69 ms instead of 196 to 637), with 3 to 11% of rows getting other clusters; for 20,000
+x 384 rows with `m = 8`, a third to a half. With `m = 3` it depended on the dimension: at 768 it took 0.4 to 0.9 of
+the time (9 to 19 ms instead of 12 to 30 for 20,000 to 30,000 rows), at 384 (10,000 to 50,000 rows) about as long or
+longer (the FP32 lookup took 24% less to 6% more), with 0.2 to 0.6% of rows getting other clusters. Where the
+certified path runs, both precisions take it and cost the same.
+Since 0.2.5, on ROCm with Triton (shipped with
 torch's ROCm builds), for `m` up to 4, more than 8 centroids and at least 3e9 multiply-adds (`n × k × d`; 5e11 for `m = 1`; before 0.2.10, 2^27 row-centroid pairs), both precisions take a certified path instead:
 a fused kernel keeps each row's 8 best centroids from float16 products summed in FP32, they are scored again in
 float64, and a bound on the float16 error proves no other centroid can enter; rows it cannot prove (none to a

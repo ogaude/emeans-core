@@ -34,12 +34,12 @@ def nearest_centroids(
     ``metric="l2"``: smallest Euclidean distance. A GPU ``device`` (``"gpu"``, ``"rocm"``, or
     ``"cuda"``, deprecated on an AMD GPU) runs ``"ip"`` on the GPU through torch (``RuntimeError``
     when no GPU of that kind is usable); ``"l2"`` always runs on the CPU (faiss).
-    ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: faster where its own kernel runs
-    (smaller inputs, or ``m`` above 4: large ones with ``m`` up to 4 take the exact certified path in both
-    precisions on ROCm with Triton), but rows whose nearest centroids are near-ties can get them in another order
-    or get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
-    centroids must be finite and of the same dimension (``ValueError`` otherwise). Without rows, the result is
-    empty.
+    ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16 where its own kernel runs (smaller
+    inputs, or ``m`` above 4: large ones with ``m`` up to 4 take the exact certified path in both precisions on
+    ROCm with Triton); it is faster mainly with many neighbours (see API.md), but rows whose nearest centroids are
+    near-ties can get them in another order or get another one. Meant for blocking, where the pairs are checked
+    again in FP32. Rows and centroids must be finite and of the same dimension (``ValueError`` otherwise). Without
+    rows, the result is empty.
 
     From 0.2.10, FP32 ``"ip"`` ranks centroids alike on every device, path and batch (near-ties are ranked again by
     float64 products, equal ones by lowest id), and a large CPU ``"ip"`` lookup shares its rows over threads with the
