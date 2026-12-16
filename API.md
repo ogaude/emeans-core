@@ -453,7 +453,8 @@ lookups of `dedup` and `connected_pairs` use `neighbor_clusters + 1`, so 3 by de
 and 316 centroids took 60 ms instead of 32 on an RX 9060 XT (273 instead of 199 on the CPU). With many neighbours, as
 when routing search queries to clusters, it costs more: for 20,000 x 384 rows and 500 centroids, 0.09 s at `m = 20`,
 0.34 s at `m = 100` and 1.9 s at `m = 499`, where the FP32 lookup alone took 0.04, 0.07 and 0.10 s. From 0.2.10 a CPU
-lookup with `"ip"` of `n × k × d >= 9e8` and at least 12,000 rows (or `n × k × d >= 1e10`) runs in chunks over
+lookup with `"ip"` of `n × k × d >= 9e8` and at least 12,000 rows (or `n × k × d >= 1e10`), with at least as many
+512-row chunks as threads, runs in chunks over
 threads started for the call (one per core the process may use, at most faiss's thread count in the calling thread and
 `OMP_THREAD_LIMIT`; see the README's notes on threads), with the same result. The lookups of `dedup`, `find_probes`
 and `connected_pairs` do not: no gain was measured on whole calls.
@@ -520,8 +521,9 @@ The [`Backend`](#backend) for a run of `n` rows into `k` clusters, to pass to `f
 considers a GPU only when `n * k >= gpu_threshold`; a GPU device (`"gpu"`, `"rocm"`, `"cuda"`)
 always does. The GPU is chosen
 through the first usable rung of `rungs` (default: `default_rungs()`), each checked once per
-process by a small cached probe fit in both spherical modes (from 0.2.10, a clustering call such as `fit` probes only
-in the mode of its run, and a later run in the other mode probes that mode then).
+process by a small cached probe fit. Called directly, `select_backend` probes in both spherical modes; from 0.2.10 a
+clustering call such as `fit` probes only in the mode of its run, and a later run in the other mode probes that mode
+then.
 
 With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
 running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing

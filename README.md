@@ -436,7 +436,8 @@ list.
   (from 0.2.7, running out of GPU memory no longer hides the warning of another error), and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
-  same way; nearly tied neighbour clusters can then differ.
+  same way. From 0.2.10 FP32 lookups rank nearly tied clusters alike on both; with
+  `neighbor_precision="fp16"`, nearly tied neighbour clusters can then differ.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
@@ -527,9 +528,9 @@ list.
   × 768 rows and 316 centroids, and 1.6 s instead of 2.3 for 500,000 × 768 rows and 707. The lookups of `dedup`,
   `find_probes` and `connected_pairs` keep one faiss call: in a CPU `dedup` of 100,000 × 768 rows sharing made them
   take 155 to 187 ms instead of 241 to 261, within the variation of the whole call (2.7 to 4.7 s), so no gain was
-  measured. Limited to its 6 performance cores the lookups took 10 to 38% less, to its 4 efficiency cores about as
-  long (-6 to +3%). The results are the same: near-ties are ranked again in float64. Setting faiss to one thread in
-  the calling thread (`faiss.omp_set_num_threads(1)`) turns this off; more threads than faiss's setting or
+  measured. For lookups under this rule, limited to its 6 performance cores they took 9 to 26% less, to its 4
+  efficiency cores 0 to 6% less. The results are the same: near-ties are ranked again in float64. Setting faiss to one
+  thread in the calling thread (`faiss.omp_set_num_threads(1)`) turns this off; more threads than faiss's setting or
   `OMP_THREAD_LIMIT` are not used. An error in one chunk, or an interrupt, stops the other threads after their current
   chunk. L2 lookups and training keep faiss's own threads.
 - **Import faiss before torch** if your application uses both: torch and faiss each load their own OpenMP
@@ -582,11 +583,11 @@ first usable rung (`nvidia-auto`, or `native` on ROCm) runs the kernels 0.1 pick
 changes no FP32 result there.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
-[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
+[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): in 0.2.6, the probe of the
+`rocm-triton` rung in both modes took about 0.94 s on its own in a fresh process, but the first GPU fit paid only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
 does start-up work that the fit would otherwise do. From 0.2.10, probing only the fit's mode saves about
-0.22 s more on that first fit (1.80 s against 2.03 s for 10,000 × 384 rows into 100 clusters, medians of four fresh
+0.22 s more on that first fit (1,804 ms against 2,028 for 10,000 × 384 rows into 100 clusters, medians of four fresh
 processes). Later fits in the process cost the same as
 before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
@@ -599,7 +600,7 @@ the last one). Other GPUs and engines were not measured.
   0.8 s, paid inside the GPU probe, including Triton hashing its own 977 MB library once per process).
 - The GPU lookups and checks (`nearest_centroids`, `connected_pairs`, `dedup`'s pair check) also pay torch's first
   GPU matrix product: about 1.1 s in FP32, and about 0.5 s more for the first one in FP16. A first `dedup` with
-  clustering took about 3.1 s, the next ones 0.12 to 0.18 s.
+  clustering took about 3 s, the next ones 0.12 to 0.18 s.
 - A first fit of a much larger shape adds 0.1 to 0.2 s once, in any process (torch loads its sort kernels for that
   size), for example 100,000 × 1,024 rows into 1,000 clusters.
 - **An empty Triton cache** (the first run after installing or upgrading Triton or emeans-rocm, or a container or CI
