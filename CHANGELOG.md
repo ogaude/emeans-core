@@ -7,6 +7,26 @@ the minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- `dedup(blocking=...)` looks up neighbour clusters on the GPU when its duplicate check runs there, as
+  `connected_pairs` does; before, this lookup always ran on the CPU. A lookup over the GPU memory budget
+  (`gpu_memory_fraction`) or failing on the GPU runs on the CPU, as before, and the check keeps its device: unlike
+  `connected_pairs`, it does not move the check nor raise `GpuMemoryError`. The new `info["neighbor_device"]` says
+  where the lookup ran, `info["neighbor_fallback_reason"]` why it used the CPU. With synthetic 768-dimension rows and the default 2
+  neighbour clusters on an RX 9060 XT, a call took 449 ms instead of 584 ms for 100,000 rows and 2.1 s instead of 3.7 s for
+  500,000 (1,024 dimensions: 0.96 s instead of 1.5 s for 200,000); calls on 1,000 to 10,000 rows were as fast or a little
+  faster, and the first call of a process was not slower. In those runs the same rows dropped; the clusters compared
+  differed for at most 1 row in 200,000. A row whose nearest clusters are within rounding of each other can get
+  another of them, which can change which rows drop. `find_probes(..., device=info["neighbor_device"])` gives the clusters it compares.
+- `dedup(reference=...)`: reference rows are placed in their cluster on the GPU when the rows' clusters came from it
+  (clustering on the GPU, or a given `blocking` looked up there), instead of always on the CPU; if that lookup is over
+  the GPU memory budget or fails, the CPU places them (`info["neighbor_fallback_reason"]`). A reference row whose
+  nearest clusters are within FP32 rounding of each other can go to another of them, which can change which rows drop.
+  Such ties stay a limit on every device: the rows' lookup and the reference lookup cover different rows and can rank
+  them differently, so with `neighbor_clusters=1` a reference copy of a row can land in the other cluster of a nearly
+  tied pair and be missed (with 2, both clusters of a pair are compared).
+
 ## [0.2.9] - 2026-12-15
 
 ### Changed

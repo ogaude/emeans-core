@@ -3,13 +3,25 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from typing import Any, Literal
 
 import numpy as np
 import pytest
 
-from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit, match_external
+from emeans_core import (
+    PairGroups,
+    ReferenceVectors,
+    _backend,
+    _dedup,
+    _pairs,
+    connected_pairs,
+    dedup,
+    find_probes,
+    fit,
+    match_external,
+)
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
 from tests.conftest import blobs, near_duplicates
 
@@ -972,8 +984,10 @@ def test_recipe_clamps_to_the_number_of_other_clusters(neighbor_clusters: int) -
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monkeypatch: pytest.MonkeyPatch) -> None:
-    """API.md: the clusters ``dedup(blocking=)`` compares are ``find_probes``'s on the CPU, wherever the check runs."""
+def test_dedup_blocking_probes_follow_the_check_device(
+    device: Literal["cpu", "gpu"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """API.md: the clusters ``dedup(blocking=)`` compares are ``find_probes``'s on the device of the check."""
     rng = np.random.default_rng(0)
     half = rng.standard_normal((16, 32))
     centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)  # near-tied
@@ -981,15 +995,135 @@ def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monke
     used: list[np.ndarray] = []
     probes = _dedup._probes
 
-    def spy(*args: Any, **kwargs: Any) -> np.ndarray:
-        used.append(probes(*args, **kwargs).copy())
-        return used[-1]
+    def spy(*args: Any, **kwargs: Any) -> tuple[np.ndarray, bool]:
+        got, on_gpu = probes(*args, **kwargs)
+        used.append(got.copy())
+        return got, on_gpu
 
     monkeypatch.setattr(_dedup, "_probes", spy)
     report = _dedup.dedup(x, blocking=(labels, centroids), device=device)
     assert report.info["check_device"] == device
+    assert "check_fallback_code" not in report.info
     assert len(used) == 1
-    assert np.array_equal(used[0], find_probes(x, labels, centroids))
+    assert np.array_equal(used[0], find_probes(x, labels, centroids, device=device))
+
+
+def _lookups(monkeypatch: pytest.MonkeyPatch, gpu_error: Exception | None = None) -> list[str | None]:
+    """Record the backend of every neighbour-cluster lookup; a GPU one raises ``gpu_error`` when given."""
+    seen: list[str | None] = []
+    real = _backend.nearest_centroids
+
+    def lookup(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("backend"))
+        if kwargs.get("backend") == "gpu":
+            if gpu_error is not None:
+                raise gpu_error
+            kwargs.pop("backend")
+            kwargs.pop("precision", None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "nearest_centroids", lookup)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    return seen
+
+
+def test_dedup_blocking_looks_up_on_the_gpu_of_its_check(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    want = dedup(x, blocking=blocking, device="cpu")
+    assert want.info["neighbor_device"] == "cpu"
+    seen = _lookups(monkeypatch)
+    budgets: list[Any] = []
+
+    def refuse_lookup(step: str, need: Any, budget: Any, op: str = "dedup") -> str | None:
+        if "neighbour" in step:
+            budgets.append(budget)
+            return "over budget; used the CPU"
+        return None
+
+    monkeypatch.setattr(_backend, "check_memory_refusal", refuse_lookup)
+    # strict and no CPU fallback: the lookup still goes to the CPU instead of raising, as before 0.2.10
+    over = dedup(x, blocking=blocking, device="gpu", gpu_memory_strict=True, cpu_fallback=False)
+    assert seen == [None]
+    assert [(b.allow_cpu, b.strict) for b in budgets] == [(True, False)]
+    assert over.info["neighbor_device"] == "cpu"
+    assert over.info["neighbor_fallback_reason"] == "over budget; used the CPU"
+    assert [(d.index, d.kept_index) for d in over.drops] == [(d.index, d.kept_index) for d in want.drops]
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen.clear()
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)  # the check may fall back without a GPU
+    assert seen == ["gpu"]
+    assert got.info["neighbor_device"] == "gpu"
+    assert "neighbor_fallback_reason" not in got.info
+    seen.clear()
+    assert dedup(x, blocking=blocking, device="cpu").info["neighbor_device"] == "cpu"
+    assert seen == [None]
+
+
+def test_dedup_blocking_gpu_lookup_failure_uses_the_cpu(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    want = dedup(x, blocking=blocking, device="cpu")
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)
+    assert seen == ["gpu", None]
+    assert got.info["neighbor_device"] == "cpu"
+    assert "invalid device function" in got.info["neighbor_fallback_reason"]
+    assert [(d.index, d.kept_index) for d in got.drops] == [(d.index, d.kept_index) for d in want.drops]
+
+
+def test_dedup_blocking_reference_rows_use_the_lookup_device(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    reference = ReferenceVectors(x[:5].copy(), [f"r{i}" for i in range(5)])
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch)
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", "gpu"]  # the rows' neighbour clusters, then the reference rows' clusters
+    assert set(range(5)) <= {d.index for d in got.drops if d.reference_id}  # blobs rows are near-copies too
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", None, None]  # the rows' lookup fell back: the references follow it to the CPU
+    assert got.info["neighbor_device"] == "cpu"
+
+
+def test_dedup_clustered_on_the_gpu_files_reference_rows_there(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    reference = ReferenceVectors(x[:5].copy(), [f"r{i}" for i in range(5)])
+    real_fit = _dedup._fit
+
+    def gpu_fit(s: Any, data: np.ndarray, k: int, seed: int, warned: Any = ()) -> Any:
+        return dataclasses.replace(real_fit(dataclasses.replace(s, device="cpu"), data, k, seed, warned), backend="gpu")
+
+    monkeypatch.setattr(_dedup, "_fit", gpu_fit)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch)
+    dedup(x, num_clusters=3, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", "gpu"]  # the rows' neighbour clusters, then the reference rows'
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, num_clusters=3, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", None, None]  # the rows' lookup fell back: the references follow it to the CPU
+    assert got.info["check_device"] == "cpu"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("path", ["given", "clustered"])
+def test_dedup_finds_reference_copies_when_both_near_tied_clusters_are_compared(path: str) -> None:
+    """Pairs of centroids within FP32 rounding of each other: with 2 neighbour clusters, both of a pair are compared,
+    so every row meets its own reference copy, whichever of the pair each lookup ranks first. (With 1 neighbour
+    cluster, lookups of different shapes rank such pairs differently, on any device: copies can be missed.)"""
+    rng = np.random.default_rng(3)
+    half = rng.standard_normal((16, 32))
+    centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)
+    x = (centroids[rng.integers(0, 16, 4000)] + 0.05 * rng.standard_normal((4000, 32))).astype(np.float32)
+    copies = np.arange(0, 4000, 7)  # fewer reference rows than rows: another lookup shape
+    reference = ReferenceVectors(x[copies].copy(), [str(i) for i in copies])
+    given = {"blocking": (rng.integers(0, 32, 4000), centroids)} if path == "given" else {"num_clusters": 32}
+    got = dedup(x, device="gpu", reference=reference, neighbor_clusters=2, threshold=0.9999, **given)
+    assert got.info["check_device"] == "gpu"
+    own = {d.index for d in got.drops if d.reference_id == str(d.index)}  # rows absorbed by their own copy
+    assert own == set(copies.tolist())
 
 
 # --- centroids of extreme norms ---

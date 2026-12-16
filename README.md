@@ -277,6 +277,10 @@ Within 0.2, these releases can change the results of an unchanged call:
   the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
   the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
   rows is `partner`.
+- **0.2.10** (not released yet): `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
+  there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
+  the rows' clusters came from it, so a row or reference row whose nearest clusters are within rounding of each
+  other can get another of them, which can change which rows drop.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
@@ -319,7 +323,9 @@ list.
   - `cluster_size` asks for clusters of about that many rows (`num_clusters = round(n / cluster_size)`).
   - `blocking=(labels, centroids)` uses a blocking computed by the caller as it is: no e-means, no
     re-splitting, centroids in the space clustering would use, neighbour clusters chosen from them. The
-    check's device follows the rule of `exact=True`, with `n × k` as the work.
+    check's device follows the rule of `exact=True`, with `n × k` as the work; from 0.2.10 the neighbour
+    clusters are looked up on that device too, or on the CPU when that is over the GPU memory budget or fails
+    (before, always on the CPU; `info["neighbor_device"]` says where).
 - **Exact or blocked?** Clustering costs more than it saves on smaller inputs, on the GPU above all. Measured on one machine
   (RX 9060 XT; synthetic rows, d=384, threshold 0.92; medians of three runs with their range, where
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only):
