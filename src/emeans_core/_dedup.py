@@ -372,7 +372,8 @@ def dedup(
         blocking: Precomputed ``(labels, centroids)``: each row's cluster id in ``[0, k)`` and the
             ``(k, d)`` centroids, in the space clustering would use (normalised rows unless
             ``normalize=False``). e-means and re-splitting are skipped; neighbour clusters come
-            from these centroids. The check device follows the ``exact`` rule with ``n * k``.
+            from these centroids. The check device follows the ``exact`` rule with ``n * k``; from 0.2.10 the
+            neighbour clusters are looked up on that device too (before, always on the CPU).
         grouping: ``"leader"`` (default): a row drops when a kept earlier row is similar enough.
             ``"components"``: every pair at or above ``threshold`` (within the blocking) joins one
             group, which keeps its earliest row (a reference row first); see the README.
@@ -767,7 +768,9 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
-    return _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+    # A given blocking has no clustering backend: its lookup runs where the check runs, as in connected_pairs.
+    gpu = backend == "gpu" or (info.get("blocking") == "given" and info.get("check_device") == "gpu")
+    return _find_probes(unit, labels, centroids, s.neighbor_clusters, gpu, _memory_budget(s), info)
 
 
 def unit_centroids(space: np.ndarray) -> np.ndarray:

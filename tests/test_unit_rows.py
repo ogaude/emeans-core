@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, find_probes, fit, match_external
+from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, dedup, find_probes, fit, match_external
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
 from tests.conftest import blobs, near_duplicates
 
@@ -972,8 +972,10 @@ def test_recipe_clamps_to_the_number_of_other_clusters(neighbor_clusters: int) -
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monkeypatch: pytest.MonkeyPatch) -> None:
-    """API.md: the clusters ``dedup(blocking=)`` compares are ``find_probes``'s on the CPU, wherever the check runs."""
+def test_dedup_blocking_probes_follow_the_check_device(
+    device: Literal["cpu", "gpu"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """API.md: the clusters ``dedup(blocking=)`` compares are ``find_probes``'s on the device of the check."""
     rng = np.random.default_rng(0)
     half = rng.standard_normal((16, 32))
     centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)  # near-tied
@@ -988,8 +990,61 @@ def test_dedup_blocking_uses_the_cpu_probes(device: Literal["cpu", "gpu"], monke
     monkeypatch.setattr(_dedup, "_probes", spy)
     report = _dedup.dedup(x, blocking=(labels, centroids), device=device)
     assert report.info["check_device"] == device
+    assert "check_fallback_code" not in report.info
     assert len(used) == 1
-    assert np.array_equal(used[0], find_probes(x, labels, centroids))
+    assert np.array_equal(used[0], find_probes(x, labels, centroids, device=device))
+
+
+def _lookups(monkeypatch: pytest.MonkeyPatch, gpu_error: Exception | None = None) -> list[str | None]:
+    """Record the backend of every neighbour-cluster lookup; a GPU one raises ``gpu_error`` when given."""
+    seen: list[str | None] = []
+    real = _backend.nearest_centroids
+
+    def lookup(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("backend"))
+        if kwargs.get("backend") == "gpu":
+            if gpu_error is not None:
+                raise gpu_error
+            kwargs.pop("backend")
+            kwargs.pop("precision", None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_backend, "nearest_centroids", lookup)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    return seen
+
+
+def test_dedup_blocking_looks_up_on_the_gpu_of_its_check(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    want = dedup(x, blocking=blocking, device="cpu")
+    seen = _lookups(monkeypatch)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: "over budget")
+    over = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)
+    assert seen == [None]  # refused: the CPU looks up and checks
+    assert (over.info["check_device"], over.info["check_fallback_code"]) == ("cpu", "gpu_memory")
+    assert [d.index for d in over.drops] == [d.index for d in want.drops]
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen.clear()
+    dedup(x, blocking=blocking, device="gpu")  # the check itself may fall back without a real GPU
+    assert seen == ["gpu"]
+    seen.clear()
+    assert dedup(x, blocking=blocking, device="cpu").info["check_device"] == "cpu"
+    assert seen == [None]
+
+
+def test_dedup_blocking_gpu_lookup_failure_uses_the_cpu(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    want = dedup(x, blocking=blocking, device="cpu")
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, blocking=blocking, device="gpu")
+    assert seen == ["gpu", None]
+    assert got.info["check_device"] == "cpu"
+    assert got.info["check_fallback_code"] == "gpu_error"
+    assert "invalid device function" in got.info["check_fallback_reason"]
+    assert [(d.index, d.kept_index) for d in got.drops] == [(d.index, d.kept_index) for d in want.drops]
 
 
 # --- centroids of extreme norms ---
