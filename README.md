@@ -591,6 +591,28 @@ processes). Later fits in the process cost the same as
 before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
 
+**The first GPU call of a process** costs much more than the next ones. Measured on the same machine (warm caches,
+10,000 × 384 rows, 100 clusters, emeans-rocm 0.2.16, Triton 3.8.0):
+
+- A first `fit` took about 1.8 s, a second one 0.06 to 0.1 s. Most of the first is outside emeans-core: importing
+  torch (about 0.7 s, 2 s with a cold disk cache), starting the GPU runtime (about 0.1 s) and Triton's warm-up (about
+  0.8 s, paid inside the GPU probe, including Triton hashing its own 977 MB library once per process).
+- The GPU lookups and checks (`nearest_centroids`, `connected_pairs`, `dedup`'s pair check) also pay torch's first
+  GPU matrix product: about 1.1 s in FP32, and about 0.5 s more for the first one in FP16. A first `dedup` with
+  clustering took about 3.1 s, the next ones 0.12 to 0.18 s.
+- A first fit of a much larger shape adds 0.1 to 0.2 s once, in any process (torch loads its sort kernels for that
+  size), for example 100,000 × 1,024 rows into 1,000 clusters.
+- **An empty Triton cache** (the first run after installing or upgrading Triton or emeans-rocm, or a container or CI
+  job that starts without one) adds about 1.9 s to the first fit, because Triton compiles its kernels then; it also
+  builds a small launcher with the system C compiler. Keep the cache directory between runs (`~/.triton/cache`, or
+  the directory `TRITON_CACHE_DIR` names) to pay this once.
+- To take these costs at start-up rather than on a first request, run one small call of each kind the service makes,
+  on the GPU, with the real number of dimensions, the same `spherical` mode and the same precision: for example a
+  `fit` of a few thousand rows and a `nearest_centroids` call. The probe alone does not compile the kernels a fit of
+  another dimension needs.
+
+Other GPUs, drivers and engines were not measured; the costs above are those of this machine.
+
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects following
 `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason, and optionally
 `engine` and `applies(env)`); with `device="auto"`, an `applies` or `usable` that raises counts as that

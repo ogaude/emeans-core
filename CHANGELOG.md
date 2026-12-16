@@ -7,6 +7,10 @@ the minor version.
 
 ## [Unreleased]
 
+- **Docs**: README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
+  warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
+  start-up.
+
 - **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
   spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1.80 s instead
   of 2.03 s (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
