@@ -39,6 +39,10 @@ def nearest_centroids(
     get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
     centroids must be finite and of the same dimension (``ValueError`` otherwise). Without rows, the result is
     empty.
+
+    From 0.2.10, FP32 ``"ip"`` ranks centroids alike on every device, path and batch (near-ties are ranked again by
+    float64 products, equal ones by lowest id), and a large CPU ``"ip"`` lookup shares its rows over threads with the
+    same result (see API.md).
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:

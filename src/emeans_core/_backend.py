@@ -1609,7 +1609,7 @@ def knn_inner_product(faiss: Any, x: np.ndarray, centroids: np.ndarray, t: int) 
     thread and threads started for this call take chunks of ``SHARE_CHUNK`` rows in turn, each running faiss on one
     thread: a core that finishes takes the next chunk, where faiss splits its work evenly and waits for the slowest
     core (on an Intel Core Ultra 5 225, 6 performance and 4 efficiency cores, 100,000 x 768 rows and 316 centroids
-    took 158 ms instead of 251). As many threads as the cores this process may use, at most the calling thread's
+    took 169 ms instead of 237). As many threads as the cores this process may use, at most the calling thread's
     faiss threads and ``OMP_THREAD_LIMIT``. The scores can differ in their last bits from one call over all rows, so
     callers rank near-ties again (``rank_near_ties``); training, which does not, keeps faiss's own threads."""
     n, d = x.shape
