@@ -7,6 +7,11 @@ the minor version.
 
 ## [Unreleased]
 
+- **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
+  spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1.80 s instead
+  of 2.03 s (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
+  `select_backend` alone still probes both. Results are unchanged.
+
 ### Changed
 
 - `dedup(blocking=...)` looks up neighbour clusters on the GPU when its duplicate check runs there, as

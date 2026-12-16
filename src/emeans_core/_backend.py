@@ -862,10 +862,12 @@ def fit(
             from emeans_core._select import cpu_for_vendor
 
             backend = cpu_for_vendor(device) or select_backend(
-                device="auto", n=n, k=k, gpu_threshold=0.0, _warn_cpu=warn_cpu
+                device="auto", n=n, k=k, gpu_threshold=0.0, _warn_cpu=warn_cpu, _spherical=spherical
             )
         else:
-            backend = select_backend(device=device, n=n, k=k, gpu_threshold=gpu_threshold, _warn_cpu=warn_cpu)
+            backend = select_backend(
+                device=device, n=n, k=k, gpu_threshold=gpu_threshold, _warn_cpu=warn_cpu, _spherical=spherical
+            )
     fallback: tuple[str, str] | None = None
     if backend.fallback_code is not None:
         fallback = (backend.fallback_code, backend.fallback_reason or "")

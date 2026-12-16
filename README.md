@@ -571,8 +571,10 @@ When a run may use a GPU, `select_backend` (called by `fit` and `dedup` unless y
 
 "Default" is emeans-rocm when it is installed in the supported range, otherwise stock faiss
 e-means. A rung is accepted once a probe succeeds on it: a one-epoch fit of 1024 random rows of
-dimension 64 into 16 clusters, in both spherical modes, run once per process for each rung (and
-precision), its result cached. A probe failure that mentions running out of memory or a busy
+dimension 64 into 16 clusters, run once per process for each rung (and
+precision), its result cached. From 0.2.10, `fit` (and so `dedup` and the other clustering calls) probes only in the
+spherical mode of its run, and a later run in the other mode probes that mode then; `select_backend` alone probes both
+modes. A probe failure that mentions running out of memory or a busy
 device is not cached. With `"auto"`, a probe running out of GPU memory counts as that rung
 failing. The probe covers neither every shape nor every mode, so a rung that passes it can still
 fail on real data; that goes through `cpu_fallback` like any GPU error. Without emeans-rocm, the
@@ -583,7 +585,9 @@ Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
 [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
 `rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
-does start-up work that the fit would otherwise do. Later fits in the process cost the same as
+does start-up work that the fit would otherwise do. From 0.2.10, probing only the fit's mode saves about
+0.22 s more on that first fit (1.80 s against 2.03 s for 10,000 × 384 rows into 100 clusters, medians of four fresh
+processes). Later fits in the process cost the same as
 before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
 

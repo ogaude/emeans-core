@@ -520,7 +520,8 @@ The [`Backend`](#backend) for a run of `n` rows into `k` clusters, to pass to `f
 considers a GPU only when `n * k >= gpu_threshold`; a GPU device (`"gpu"`, `"rocm"`, `"cuda"`)
 always does. The GPU is chosen
 through the first usable rung of `rungs` (default: `default_rungs()`), each checked once per
-process by a small cached probe fit.
+process by a small cached probe fit in both spherical modes (from 0.2.10, a clustering call such as `fit` probes only
+in the mode of its run, and a later run in the other mode probes that mode then).
 
 With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
 running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing
