@@ -1107,12 +1107,15 @@ def test_dedup_clustered_on_the_gpu_files_reference_rows_there(monkeypatch: pyte
     assert got.info["check_device"] == "cpu"
 
 
-@pytest.mark.gpu
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("probes", [1, 2])
 @pytest.mark.parametrize("path", ["given", "clustered"])
-def test_dedup_finds_reference_copies_when_both_near_tied_clusters_are_compared(path: str) -> None:
-    """Pairs of centroids within FP32 rounding of each other: with 2 neighbour clusters, both of a pair are compared,
-    so every row meets its own reference copy, whichever of the pair each lookup ranks first. (With 1 neighbour
-    cluster, lookups of different shapes rank such pairs differently, on any device: copies can be missed.)"""
+def test_dedup_finds_reference_copies_of_rows_in_near_tied_clusters(
+    path: str, probes: int, device: Literal["cpu", "gpu"]
+) -> None:
+    """Pairs of centroids within FP32 rounding of each other: every row meets its own reference copy. From 0.2.10
+    lookups of any shape rank such pairs alike (float64 products), so this holds with 1 neighbour cluster too; with
+    2, both clusters of a pair are compared anyway."""
     rng = np.random.default_rng(3)
     half = rng.standard_normal((16, 32))
     centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)
@@ -1120,8 +1123,8 @@ def test_dedup_finds_reference_copies_when_both_near_tied_clusters_are_compared(
     copies = np.arange(0, 4000, 7)  # fewer reference rows than rows: another lookup shape
     reference = ReferenceVectors(x[copies].copy(), [str(i) for i in copies])
     given = {"blocking": (rng.integers(0, 32, 4000), centroids)} if path == "given" else {"num_clusters": 32}
-    got = dedup(x, device="gpu", reference=reference, neighbor_clusters=2, threshold=0.9999, **given)
-    assert got.info["check_device"] == "gpu"
+    got = dedup(x, device=device, reference=reference, neighbor_clusters=probes, threshold=0.9999, **given)
+    assert got.info["check_device"] == device
     own = {d.index for d in got.drops if d.reference_id == str(d.index)}  # rows absorbed by their own copy
     assert own == set(copies.tolist())
 
