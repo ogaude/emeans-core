@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from emeans_core import _backend, _dedup
 from emeans_core import _dedup_core as core
 from tests.conftest import near_duplicates
 
@@ -437,3 +438,39 @@ def test_gpu_reduced_precision_products_lose_no_drop(bias: int, mask: int, monke
     got = _run(core._by_row, x, order, probes, threshold, device="gpu")
     assert (want[0] != core.KEPT).sum() > 300
     assert np.array_equal(got[0], want[0])
+
+
+def test_reference_rows_follow_the_rows_lookup_after_an_earlier_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fallback reported before the rows' lookup must not hide that lookup's own: the reference rows then go to
+    the CPU with it."""
+    rng = np.random.default_rng(0)
+    centroids = rng.standard_normal((12, 8)).astype(np.float32)
+    centroids /= np.linalg.norm(centroids, axis=1, keepdims=True)
+    unit = rng.standard_normal((300, 8)).astype(np.float32)
+    unit /= np.linalg.norm(unit, axis=1, keepdims=True)
+    labels = rng.integers(0, 12, len(unit)).astype(np.int64)
+    settings = _dedup._Settings(
+        threshold=0.92, keep="first", num_clusters=None, max_cluster_size=4096, neighbor_clusters=2, reference=None,
+        normalize=True, device="auto", precision="fp32", nepochs=None, init="auto", seed=1234, deterministic=False,
+        gpu_threshold=1e6, block_size=1024,
+    )  # fmt: skip
+    real = _backend.nearest_centroids
+
+    def lookup(x, c, m, *, backend="cpu", **kw):  # type: ignore[no-untyped-def]
+        if backend == "gpu":
+            raise RuntimeError("invalid device function")
+        return real(x, c, m, **kw)
+
+    monkeypatch.setattr(_backend, "nearest_centroids", lookup)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(_backend, "release_gpu_memory", lambda: None)
+    for before in ({}, {"check_fallback_code": "gpu_memory", "check_fallback_reason": "an earlier step"}):
+        info = dict(before)
+        probes, rows_on_gpu = _dedup._probes(settings, unit, labels, centroids, "gpu", info)
+        assert not rows_on_gpu
+        assert info["check_device"] == "cpu" and "neighbour-cluster lookup failed" in info["check_fallback_reason"]
+        assert np.array_equal(probes, _dedup._probes(settings, unit, labels, centroids, "cpu", {})[0])
+    info = {"check_fallback_code": "gpu_memory", "check_fallback_reason": "an earlier step"}
+    monkeypatch.setattr(_backend, "nearest_centroids", lambda x, c, m, **kw: real(x, c, m))  # the GPU lookup works
+    assert _dedup._probes(settings, unit, labels, centroids, "gpu", info)[1]
+    assert info["check_fallback_reason"] == "an earlier step"

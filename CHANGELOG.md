@@ -7,6 +7,19 @@ the minor version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `dedup` with clustering: when the rows' neighbour-cluster lookup fell back to the CPU after an earlier step had
+  already reported a fallback, the reference rows were still looked up on the GPU. They now follow the rows' lookup.
+  Results are the same (both devices rank alike since 0.2.10).
+
+### Documentation
+
+- API.md's figures for `nearest_centroids(precision="fp16")` were measured with CPU lookups running between the GPU
+  calls, which slowed them. Measured again without: FP16 pays off with many neighbours (a quarter to a tenth of the
+  time with `m` of 8 to 16); with `m = 3` it took 0.4 to 0.9 of the time at 768 dimensions, and about as long or
+  longer at 384.
+
 ## [0.2.10] - 2026-12-16
 
 ### Changed
