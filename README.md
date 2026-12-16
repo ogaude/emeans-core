@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.9). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.10). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -246,6 +246,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
 | `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
 | `>=0.2.9` | faiss-cpu 1.16.1; faster k-means++ seeding from `n × k = 5e5`, CPU lookups and `connected_pairs` (no new API) |
+| `>=0.2.10` | `info["neighbor_device"]`, `info["neighbor_fallback_reason"]` in `dedup`; the same FP32 neighbour clusters on every device; faster GPU `dedup(blocking=...)`, CPU `nearest_centroids` and first GPU fit |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -277,14 +278,18 @@ Within 0.2, these releases can change the results of an unchanged call:
   the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
   the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
   rows is `partner`.
-- **0.2.10** (not released yet): `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
+- **0.2.10**: `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
   there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
   the rows' clusters came from it. Neighbour-cluster lookups (`nearest_centroids` in FP32, `find_probes`, the lookups
   of `dedup` and `connected_pairs`) now rank clusters within FP32 rounding of each other by float64 products, equal
   ones by lowest cluster id, on every device: a row whose nearest clusters are that close can get another of them,
   which can change which rows drop or which kept row a drop is reported against (in the strict comparison with
   emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters got another kept row and similarity),
-  and from then on gets the same ones on the CPU and the GPU.
+  and from then on gets the same ones on the CPU and the GPU. With `precision="fp16"` (`nearest_centroids`,
+  `find_probes`) and `connected_pairs(neighbor_precision="fp16")`, the certified path on ROCm with Triton now applies
+  from `n × k × d = 3e9` multiply-adds (5e11 for one neighbour) instead of `n × k = 2^27`: lookups that move onto it
+  get the exact ranking, those that leave it (one neighbour, or fewer than 23 dimensions) the float16 kernel's, in
+  which nearly tied clusters can swap.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
@@ -436,8 +441,9 @@ list.
   (from 0.2.7, running out of GPU memory no longer hides the warning of another error), and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
-  same way. From 0.2.10 FP32 lookups rank nearly tied clusters alike on both; with
-  `neighbor_precision="fp16"`, nearly tied neighbour clusters can then differ.
+  same way; from 0.2.10, with the same clusters (FP32 lookups rank near-ties alike on both). From 0.2.10 a given
+  `blocking` and `reference` rows are the exception: their lookup alone goes to the CPU, and
+  `info["neighbor_device"]` and `info["neighbor_fallback_reason"]` say so.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
@@ -462,11 +468,12 @@ list.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
-  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the
-    duplicate check and to the neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when
-    the CPU takes over). Their bounds are computed from the sizes of the tensors, for the worst case (most
-    checks need much less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They
-    are not in `info["memory_estimate_bytes"]`.
+  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the duplicate
+    check and to the neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over;
+    from 0.2.10 the lookup of a given `blocking` or of `reference` rows goes to the CPU alone, reported in
+    `info["neighbor_fallback_reason"]`). Their bounds are computed from the sizes of the tensors, for the worst case
+    (most checks need much less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not
+    in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from the centroid lookups: `nearest_centroids` (below) and
   `find_probes` with `precision="fp16"`, and `connected_pairs` with `neighbor_precision="fp16"`.
   - Labels come from an FP32 assignment (except with `fit(labels="train")`, which returns training's own,

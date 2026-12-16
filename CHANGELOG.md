@@ -7,19 +7,7 @@ the minor version.
 
 ## [Unreleased]
 
-- **Docs**: `nearest_centroids(precision="fp16")` was described as much faster on large inputs; large inputs with `m`
-  up to 4 take the certified path in both precisions on ROCm with Triton, at the same cost. API.md now gives where
-  FP16 is faster, with measured figures, and how many rows got other clusters there. The CPU fallback of an FP16
-  lookup stays FP32, as documented: an exact ranking of FP16 candidates was slower than the FP32 lookup itself.
-
-- **Docs**: README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
-  warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
-  start-up.
-
-- **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
-  spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1,804 ms instead
-  of 2,028 (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
-  `select_backend` alone still probes both. Results are unchanged.
+## [0.2.10] - 2026-12-16
 
 ### Changed
 
@@ -43,16 +31,17 @@ the minor version.
 - Neighbour clusters are ranked the same way on every device, path and batch: `nearest_centroids` with `"ip"` in FP32
   (and so `find_probes` and the lookups of `dedup`, `dedup(reference=...)` and `connected_pairs`) ranks centroids by
   float64 products of the FP32 inputs, equal products by lowest id. Only rows whose FP32 scores are within twice the
-  FP32 rounding bound of each other are ranked again in float64 (0 to 0.1% of rows with 1 neighbour cluster, 5 to 9%
-  with 3, on synthetic data); before, such rows could get their clusters in another order on the CPU and the GPU or in
-  another batch (22 to 55% of the rows near pairs of tied centroids). A reference copy of a row is now always compared
-  with it, also with `neighbor_clusters=1`. The certified GPU path ranks equal products by lowest id too, and its rows
-  not proved now get the same exact ranking. A row whose nearest clusters are within FP32 rounding of each other can
-  get another of them, which can change which rows drop or which kept row a drop is reported against: in the strict
-  comparison with emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters (`dedup/pile-k4`) name
-  another kept row, 5 of them a more similar one. On an RX 9060 XT, a `dedup` call took between 2% less and 6% more
-  time on the GPU (469 ms instead of 442 for 100,000 x 768 rows with given blocking, 2.16 s instead of 2.15 for
-  500,000), with the same drops in every run; a lookup alone took 60 ms instead of 32 for 100,000 x 768 rows and 316
+  FP32 rounding bound of each other are ranked again in float64 (0 to 0.1% of rows with `m = 1`, 5 to 9% with `m = 3`,
+  on synthetic data); before, such rows could get their clusters in another order on the CPU and the GPU or in another
+  batch (22 to 55% of the rows near pairs of tied centroids). A reference copy of a row is now always compared with it
+  (up to the last bits of float64 products, which the certified path sums in another order), also with
+  `neighbor_clusters=1`. The certified GPU path ranks equal products by lowest id too, and its rows not proved now get
+  the same exact ranking. A row whose nearest clusters are within FP32 rounding of each other can get another of them,
+  which can change which rows drop or which kept row a drop is reported against: in the strict comparison with
+  emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters (`dedup/pile-k4`) name another kept row, 5 of
+  them a more similar one. On an RX 9060 XT, a `dedup` call took between 2% less and 6% more time on the GPU (469 ms
+  instead of 442 for 100,000 x 768 rows with given blocking, 2.16 s instead of 2.15 for 500,000), with the same drops
+  in every run; a lookup alone (one faiss call on the CPU) took 60 ms instead of 32 for 100,000 x 768 rows and 316
   centroids with 3 neighbours (273 instead of 199 on the CPU). The cost grows with `m`: `nearest_centroids` with many
   neighbours (20,000 x 384 rows, 500 centroids) took 0.09 s at `m = 20`, 0.34 s at `m = 100` and 1.9 s at `m = 499`,
   against 0.04, 0.07 and 0.10 s for the FP32 lookup alone. All-zero rows take the lowest ids directly.
@@ -60,14 +49,32 @@ the minor version.
   `n × k × d >= 1e10`), when there are at least as many chunks as threads, in chunks of 512 rows by the calling thread
   and threads started for the call, one per core the process may use (at most faiss's thread count in the calling
   thread and `OMP_THREAD_LIMIT`), each running faiss on one thread, with the same results. On an Intel Core Ultra 5
-  225 (6 performance and 4 efficiency cores), `nearest_centroids` took 29 to 31% less from 20,000 rows (169 ms instead
-  of 237 for 100,000 × 768 rows and 316 centroids), and between 12% less and 9% more at 12,000 rows, depending on the
-  run; the lookups of `dedup`, `find_probes` and `connected_pairs` keep one faiss call (in a CPU `dedup` of
-  100,000 × 768 rows, sharing them saved about 80 ms, within the variation of the whole call). For lookups under this
-  rule, on its 6 performance cores alone 9 to 26% less, on its 4 efficiency cores alone 0 to 6% less.
+  225 (6 performance and 4 efficiency cores), `nearest_centroids` (with the exact ranking in both runs) took 29 to 31%
+  less from 20,000 rows (169 ms instead of 237 for 100,000 × 768 rows and 316 centroids), and between 12% less and 9%
+  more at 12,000 rows, depending on the run; the lookups of `dedup`, `find_probes` and `connected_pairs` keep one
+  faiss call (in a CPU `dedup` of 100,000 × 768 rows, sharing them saved about 80 ms, within the variation of the
+  whole call). For lookups under this rule, on its 6 performance cores alone 9 to 26% less, on its 4 efficiency cores
+  alone 0 to 6% less.
 - The certified GPU lookup is used from `n × k × d` of 3e9 multiply-adds (5e11 for one neighbour) instead of `n × k`
   of 2^27: with exact ranking on both paths it was faster from there (13 ms instead of 15 for 20,000 x 768 rows and
-  316 centroids, 70 instead of 126 for 100,000 x 768 and 2,000).
+  316 centroids, 70 instead of 126 for 100,000 x 768 and 2,000). With `precision="fp16"` (and
+  `connected_pairs(neighbor_precision="fp16")`), lookups that move onto it get the exact ranking, and those that leave
+  it (one neighbour, or fewer than 23 dimensions) the float16 kernel's, in which nearly tied clusters can swap.
+
+- **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
+  spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1,804 ms instead
+  of 2,028 (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
+  `select_backend` alone still probes both. Results are unchanged.
+
+### Documentation
+
+- `nearest_centroids(precision="fp16")` was described as much faster on large inputs; large inputs with `m`
+  up to 4 take the certified path in both precisions on ROCm with Triton, at the same cost. API.md now gives where
+  FP16 is faster, with measured figures, and how many rows got other clusters there. The CPU fallback of an FP16
+  lookup stays FP32, as documented: an exact ranking of FP16 candidates was slower than the FP32 lookup itself.
+- README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
+  warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
+  start-up.
 
 ## [0.2.9] - 2026-12-15
 
@@ -678,7 +685,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.9...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.10...HEAD
+[0.2.10]: https://github.com/ogaude/emeans-core/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/ogaude/emeans-core/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/ogaude/emeans-core/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/ogaude/emeans-core/compare/v0.2.6...v0.2.7

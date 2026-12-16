@@ -88,11 +88,11 @@ See the README's "How the duplicate check works" for recall and cost.
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
 | `block_size` | `1024` | Rows compared per matrix product in the leader check (at least 4096 on a GPU; `grouping="components"` sizes its batches itself and ignores it); bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
-| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
+| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`). The lookup of a given `blocking` and of `reference` rows is the exception (from 0.2.10): over the budget or failing on the GPU, it runs on the CPU alone, whatever `cpu_fallback` and `gpu_memory_strict` say, and is reported in `neighbor_device` and `neighbor_fallback_reason` only |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
-| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`) |
-| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU, except a check during which the host ran out of memory (`MemoryError`) |
+| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`); not the lookup of a given `blocking` or of `reference` rows (see `cpu_fallback`) |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU, except a check during which the host ran out of memory (`MemoryError`). The lookup of a given `blocking` or of `reference` rows never raises here (see `cpu_fallback`) |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
@@ -117,7 +117,7 @@ reported, since the check was going to run on the CPU anyway (in 0.1 the device 
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started, or whose neighbour-cluster lookup fails, is done on the CPU (after a failed check the same rows drop, but scores can
 differ in their last bits, and with them which of two equally similar kept rows is reported; after a failed lookup, nearly
-tied neighbour clusters can differ too; from 0.2.4, the host running
+tied neighbour clusters could differ before 0.2.10; from 0.2.4, the host running
 out of memory during the check raises `MemoryError` instead, once the GPU memory is released), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
 reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
@@ -142,7 +142,8 @@ a GPU device when no GPU of that kind is usable, or, when clustering runs, no GP
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
 `GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate, or that of the duplicate
-check or its lookup, is over budget. `MemoryError` when the host runs out of memory during a GPU check.
+check or its lookup (with clustering), is over budget. `MemoryError` when the host runs out of memory during a GPU
+check.
 
 An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
 types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
@@ -172,10 +173,10 @@ What a check keeps and drops (a dataclass).
 | `exact` | the input was compared as one block (`exact=True`, or a small input) | `True`; there is then no clustering report |
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
-| `neighbor_device` | `blocking=` | New in 0.2.10. `"cpu"` or `"gpu"`: where the neighbour clusters were looked up. The check's device, unless that GPU lookup was over the memory budget or failed: then the CPU looked them up, without moving the check (`check_device` keeps the check's own device) |
+| `neighbor_device` | `blocking=` | New in 0.2.10. `"cpu"` or `"gpu"`: where the neighbour clusters were looked up (where they would be, when no lookup is needed: a single cluster or `neighbor_clusters=0`). The check's device, unless that GPU lookup was over the memory budget or failed: then the CPU looked them up, without moving the check (`check_device` keeps the check's own device) |
 | `neighbor_fallback_reason` | a GPU lookup of the neighbour clusters (`blocking=`) or of the `reference` rows ran on the CPU | New in 0.2.10. A sentence explaining it |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind; from 0.2.8 also `device="auto"` with `exact=True`, `blocking=` or `connected_pairs`, when the work reaches `gpu_threshold` and no GPU is usable), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
+| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind; from 0.2.8 also `device="auto"` with `exact=True`, `blocking=` or `connected_pairs`, when the work reaches `gpu_threshold` and no GPU is usable), `"gpu_memory"` (the GPU check or, with clustering, its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
 | `check_fallback_reason` | with `check_fallback_code` | A sentence explaining it |
 
 ### `DuplicateDrop`
@@ -262,7 +263,7 @@ near-identical rows, is reduced where it lies instead of being read pair by pair
 pairs compared: a large pile of near-identical rows costs every pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
 of two equally similar rows is `partner`. Which of the compared pairs reach the threshold does not depend on the device. With `blocking`, the
 neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
-compare different pairs.
+compare different pairs, with `neighbor_precision="fp16"` (from 0.2.10 FP32 lookups pick the same ones on both).
 
 From 0.2.9, on the CPU, a call without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions first compares the
 rows on 192 leading directions of the data plus the norm of the rest. This gives an upper bound of each similarity, and only pairs whose
@@ -329,7 +330,8 @@ stay zero), so the same arguments give the probes `connected_pairs` uses, bit fo
 
 Unlike `nearest_centroids`, a GPU lookup that fails runs on the CPU, as it does in `connected_pairs`: with
 one warning per process for each kind of failure, and a record at INFO level in the `emeans_core` log each time.
-Near-tied clusters can then differ from those of a GPU lookup. A lookup whose memory estimate exceeds the free GPU memory is still tried on
+With `precision="fp16"`, near-tied clusters can then differ from those of the GPU lookup (from 0.2.10 FP32 lookups
+give the same ones on both). A lookup whose memory estimate exceeds the free GPU memory is still tried on
 the GPU, as `connected_pairs` does with a GPU `device` and the default `cpu_fallback`. GPU memory is released afterwards.
 An empty `(0, d)` `x` gives a `(0, m + 1)` result (a GPU `device` is not checked then).
 
@@ -773,7 +775,7 @@ remembered GPU probe outcomes (for tests, or after a driver change).
 
 ### `__version__`
 
-The installed emeans-core version, e.g. `"0.2.9"`.
+The installed emeans-core version, e.g. `"0.2.10"`.
 
 ### `emeans_core.env`
 
