@@ -7,6 +7,7 @@ imported only when it is installed and a GPU is considered.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import importlib
 import os
@@ -378,6 +379,12 @@ def _is_out_of_memory(error: BaseException) -> bool:
 
 
 BOTH_MODES = (True, False)
+_probe_modes: contextvars.ContextVar[tuple[bool, ...]] = contextvars.ContextVar(
+    "emeans_probe_modes", default=BOTH_MODES
+)
+"""Spherical modes a probe checks when its caller names none: ``select_backend(_spherical=...)`` narrows it to the
+one mode of the run it selects for (``fit`` passes its own), so a first fit trains no probe in a mode it never
+uses (about 0.2 s of its first GPU fit)."""
 
 
 def _run_probe(
@@ -444,16 +451,19 @@ def probe(
     assignment_backend: str,
     precision: str,
     engine: str | None = None,
-    modes: tuple[bool, ...] = BOTH_MODES,
+    modes: tuple[bool, ...] | None = None,
 ) -> ProbeResult:
     """Run the probe once per process for each (rung, engine, assignment backend, precision,
-    spherical modes); remember it.
+    spherical modes); remember it. ``modes``: both by default, or the one mode of the run being selected for
+    (``select_backend(_spherical=...)``).
 
     Probes of one key run one at a time; different keys don't wait for each other. A failure that
     mentions running out of memory or a busy device is not remembered, and torch's
     ``OutOfMemoryError`` propagates (never remembered). A remembered pass in both modes answers
-    a question about one mode without probing again.
+    a question about one mode without probing again, and passes in each mode answer a question about both.
     """
+    if modes is None:
+        modes = _probe_modes.get()
     key = (rung_name, engine, assignment_backend, precision, modes)
     both = (rung_name, engine, assignment_backend, precision, BOTH_MODES)
     with _probe_lock:
@@ -461,6 +471,10 @@ def probe(
         if cached is None and set(modes) <= set(BOTH_MODES):
             passed = _probe_cache.get(both)
             cached = passed if passed is not None and passed.ok else None
+        if cached is None and modes == BOTH_MODES:
+            each = [_probe_cache.get((rung_name, engine, assignment_backend, precision, (m,))) for m in BOTH_MODES]
+            if all(r is not None and r.ok for r in each):
+                cached = each[0]
         if cached is not None:
             return cached
         key_lock = _probe_key_locks.setdefault(key, threading.Lock())
@@ -576,6 +590,7 @@ def select_backend(
     rungs: Sequence[GpuRung] | None = None,
     warn: bool = True,
     _warn_cpu: bool = True,
+    _spherical: bool | None = None,
 ) -> Backend:
     """Pick the backend for a run of ``n`` rows into ``k`` clusters.
 
@@ -591,7 +606,8 @@ def select_backend(
     a GPU of another kind than ``"rocm"`` asks for (errors
     from ``usable``, out-of-memory included, propagate). ``warn=False`` silences the selection
     warnings, for a caller that already logged them in the same run. ``_warn_cpu=False`` (private) silences
-    only those of a CPU choice, which ``fit`` gives to its ``on_cpu_fallback``.
+    only those of a CPU choice, which ``fit`` gives to its ``on_cpu_fallback``. ``_spherical`` (private): the
+    run's spherical mode, the only one the default rungs' probes then train in (``fit`` passes it).
     """
     _backend.check_device(device)
     if device == "cpu" or (device == "auto" and float(n) * float(k) < gpu_threshold):
@@ -611,6 +627,17 @@ def select_backend(
         if warn and _warn_cpu:
             warn_unusable_gpu(env)
         return Backend("cpu", "cpu", fallback_code="no_gpu", fallback_reason=f"{detail}; used the CPU")
+    token = _probe_modes.set((_spherical,)) if _spherical is not None else None
+    try:
+        return _first_usable_rung(device, env, gpu, rungs, warn, _warn_cpu)
+    finally:
+        if token is not None:
+            _probe_modes.reset(token)
+
+
+def _first_usable_rung(
+    device: str, env: EnvInfo, gpu: bool, rungs: Sequence[GpuRung] | None, warn: bool, _warn_cpu: bool
+) -> Backend:
     reasons: list[str] = []
     failed: dict[str, str] = {}
     oom: list[str] = []

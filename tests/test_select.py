@@ -241,6 +241,69 @@ def test_a_pass_in_both_modes_answers_one_mode(counted_probe: list[tuple[str, st
     assert counted_probe.count(("broken", "fp32")) == 2
 
 
+def test_passes_in_each_mode_answer_both(counted_probe: list[tuple[str, str]]) -> None:
+    assert _select.probe("r1", "ok", "fp32", None, (True,)).ok
+    assert _select.probe("r1", "ok", "fp32", None, (False,)).ok
+    assert _select.probe("r1", "ok", "fp32").ok  # both modes: answered by the two passes
+    assert counted_probe.count(("ok", "fp32")) == 2
+
+
+def _modes_probed(monkeypatch: pytest.MonkeyPatch, fail_in: bool | None = None) -> list[tuple[str, tuple[bool, ...]]]:
+    seen: list[tuple[str, tuple[bool, ...]]] = []
+
+    def run(assignment: str, precision: str, engine: str | None, modes: tuple[bool, ...]) -> _select.ProbeResult:
+        seen.append((assignment, modes))
+        if fail_in is not None and fail_in in modes:
+            return _select.ProbeResult(False, None, "RuntimeError: invalid device function")
+        return _select.ProbeResult(True, assignment, None)
+
+    monkeypatch.setattr(_backend, "gpu_available", lambda: True)
+    monkeypatch.setattr(_select, "detect_environment", lambda: FAKE_ENV)
+    monkeypatch.setattr(_select, "_run_probe", run)
+    _select.clear_probe_cache()
+    return seen
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+def test_selection_for_one_mode_probes_only_that_mode(monkeypatch: pytest.MonkeyPatch, spherical: bool) -> None:
+    seen = _modes_probed(monkeypatch)
+    try:
+        backend = _select.select_backend(device="gpu", n=10_000, k=100, _spherical=spherical)
+        assert backend.name == "nvidia-auto"
+        assert seen == [("auto", (spherical,))]
+        _select.select_backend(device="gpu", n=10_000, k=100)  # no mode: both, the other one probed now
+        assert seen == [("auto", (spherical,)), ("auto", _select.BOTH_MODES)]
+        assert _select._probe_modes.get() == _select.BOTH_MODES  # put back after selection
+    finally:
+        _select.clear_probe_cache()
+
+
+def test_a_rung_broken_in_the_other_mode_still_serves_this_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _modes_probed(monkeypatch, fail_in=False)  # every rung fails non-spherical fits only
+    try:
+        assert _select.select_backend(device="gpu", n=10_000, k=100, _spherical=True).name == "nvidia-auto"
+        cpu = _select.select_backend(device="auto", n=10_000, k=100, gpu_threshold=0.0, _spherical=False, warn=False)
+        assert cpu.fallback_code == "no_gpu_backend"
+        assert seen[0] == ("auto", (True,)) and all(modes == (False,) for _, modes in seen[1:])
+    finally:
+        _select.clear_probe_cache()
+
+
+def test_fit_selects_with_its_own_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    got: list[bool | None] = []
+    real = _select.select_backend
+
+    def spy(**kw):  # type: ignore[no-untyped-def]
+        got.append(kw.get("_spherical"))
+        return real(**kw)
+
+    monkeypatch.setattr(_select, "select_backend", spy)
+    x = np.random.default_rng(0).standard_normal((200, 8)).astype(np.float32)
+    _backend.fit(x, 4, spherical=False, device="cpu")
+    _backend.fit(x / np.linalg.norm(x, axis=1, keepdims=True), 4, spherical=True, device="cpu")
+    assert got == [False, True]
+
+
 def test_resetting_the_backend_cache_forgets_probes(counted_probe: list[tuple[str, str]]) -> None:
     _select.probe("r1", "ok", "fp32")
     _backend.reset_backend_cache()

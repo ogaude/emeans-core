@@ -40,14 +40,18 @@ def test_the_bound_follows_the_norms() -> None:
 def test_only_rocm_with_enough_work_takes_it() -> None:
     hip = types.SimpleNamespace(version=types.SimpleNamespace(hip="7.0"))
     cuda = types.SimpleNamespace(version=types.SimpleNamespace(hip=None))
-    big = _certified.MIN_CELLS
-    assert _certified.usable(hip, big, 50_000, 3) or not _has_triton()
-    assert not _certified.usable(cuda, big, 50_000, 3)
-    assert not _certified.usable(types.SimpleNamespace(), big, 50_000, 3)
-    assert not _certified.usable(hip, 1000, 50_000, 3)  # too little work
-    assert _certified.usable(hip, big, 50_000, _certified.MAX_M) or not _has_triton()
-    assert not _certified.usable(hip, big, 50_000, _certified.MAX_M + 1)  # too few spare slots
-    assert not _certified.usable(hip, big, _certified.SLOTS, 3)  # every centroid is a candidate
+    big = int(_certified.MIN_WORK)
+    assert _certified.usable(hip, big, 50_000, 3, 1) or not _has_triton()
+    assert not _certified.usable(cuda, big, 50_000, 3, 1)
+    assert not _certified.usable(types.SimpleNamespace(), big, 50_000, 3, 1)
+    assert _certified.usable(hip, 100_000, 50_000, 3, 1) or not _has_triton()  # 5e9
+    assert not _certified.usable(hip, 100_000, 50_000, 1, 1)  # one neighbour: 5e11 needed
+    assert _certified.usable(hip, 100_000, 10_000, 1, 768) or not _has_triton()  # 7.7e11
+    assert not _certified.usable(hip, 20_000, 141, 3, 384)  # 1.1e9: the plain path was faster
+    assert not _certified.usable(hip, 1000, 50_000, 3, 1)  # too little work
+    assert _certified.usable(hip, big, 50_000, _certified.MAX_M, 1) or not _has_triton()
+    assert not _certified.usable(hip, big, 50_000, _certified.MAX_M + 1, 1)  # too few spare slots
+    assert not _certified.usable(hip, big, _certified.SLOTS, 3, 1)  # every centroid is a candidate
 
 
 def _has_triton() -> bool:
@@ -68,7 +72,8 @@ def rocm() -> Any:
 
 @pytest.fixture
 def always(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_certified, "MIN_CELLS", 0)
+    monkeypatch.setattr(_certified, "MIN_WORK", 0)
+    monkeypatch.setattr(_certified, "MIN_WORK_ONE", 0)
 
 
 def _run(x: np.ndarray, c: np.ndarray, m: int, monkeypatch: pytest.MonkeyPatch) -> tuple[np.ndarray, float]:

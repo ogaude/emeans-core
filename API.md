@@ -77,7 +77,7 @@ See the README's "How the duplicate check works" for recall and cost.
 | `num_clusters` | `None` | Blocking clusters (>= 1; values above `n` are cut to `n`, with a warning once per process). `None`: `round(sqrt(n))`, or no clustering when `n <= max_cluster_size` |
 | `max_cluster_size` | `4096` | Clusters larger than this are split again with e-means (up to 4 rounds); also the size up to which no clustering runs |
 | `neighbor_clusters` | `2` | Extra nearest clusters searched for each row (0: own cluster only): the nearest ones other than its own, which counts even when another centroid is nearer. Clamped to `k - 1` without an error (`info["neighbor_clusters"]` gives the value used) |
-| `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it |
+| `reference` | `None` | [`ReferenceVectors`](#referencevectors) already indexed: rows similar to one drop against it. Each reference row is placed in its nearest cluster (by cosine, or by L2 with `normalize=False`) and compared with the rows that probe that cluster; from 0.2.10 on the GPU when the rows' clusters came from it (else, and with `normalize=False`, on the CPU). From 0.2.10 a reference row and an identical row get the same clusters, on any device, by cosine (see `nearest_centroids`): before, a reference copy of a row whose nearest clusters were within FP32 rounding of each other could land in a cluster the row was not compared in |
 | `external` | `None` | [`ExternalMatches`](#externalmatches) (from `match_external`): those rows drop first and are not compared with the batch |
 | `normalize` | `True` | Cluster L2-normalised rows (`False`: raw rows, Euclidean). Duplicate scores use normalised FP32 copies (the rows themselves with `unit_rows=True`), so all-zero rows raise either way (unlike `prepare(normalize=False)`). With `normalize=False`, `reference` rows get their own cluster by L2 distance between their raw vectors and the centroids |
 | `device` | `"auto"` | Where clustering trains: `"cpu"`, `"auto"` (a GPU when `n * k >= gpu_threshold` and one is usable) or a [GPU device](#device-names) |
@@ -88,16 +88,16 @@ See the README's "How the duplicate check works" for recall and cost.
 | `deterministic` | `False` | On a GPU, request PyTorch deterministic algorithms while training |
 | `gpu_threshold` | `1e6` | With `device="auto"`, a GPU is considered only when the work (`n * k`; `n * n` with `exact=True`) reaches it |
 | `block_size` | `1024` | Rows compared per matrix product in the leader check (at least 4096 on a GPU; `grouping="components"` sizes its batches itself and ignores it); bounds peak memory, not which rows drop; scores can differ in their last bits, and with them which of two equally similar kept rows is reported (leader grouping only) |
-| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`) |
+| `cpu_fallback` | `None` | Whether clustering may run on the CPU when the GPU is missing or fails; `None`: only with `device="auto"`. With `exact=True` or `blocking=`, whether a GPU device may run the check on the CPU when no GPU of that kind is usable. Always: whether a duplicate check or neighbour-cluster lookup over the memory budget goes to the CPU (see `gpu_memory_fraction`). The lookup of a given `blocking` and of `reference` rows is the exception (from 0.2.10): over the budget or failing on the GPU, it runs on the CPU alone, whatever `cpu_fallback` and `gpu_memory_strict` say, and is reported in `neighbor_device` and `neighbor_fallback_reason` only |
 | `unused_threshold` | `None` | e-means' revival threshold in `[0, 1)`; `None`: 0.1, or 0 when `d <= 2` |
 | `backend` | `None` | A [`Backend`](#backend) from `select_backend` for every clustering run; `None`: chosen per run |
-| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`) |
-| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU, except a check during which the host ran out of memory (`MemoryError`) |
+| `gpu_memory_fraction` | `1.0` | Share of the free GPU memory a clustering run (see `fit`) may need, in `(0, 1]`. From 0.2.2 it also applies to the duplicate check and its neighbour-cluster lookup, with any engine: a step that needs more goes to the CPU if `cpu_fallback` allows it, otherwise runs on the GPU anyway (or raises, see `gpu_memory_strict`); not the lookup of a given `blocking` or of `reference` rows (see `cpu_fallback`) |
+| `gpu_memory_strict` | `False` | New in 0.2.1. `True`: a clustering run (a re-split included) or, from 0.2.2, a duplicate check or neighbour-cluster lookup that needs more than that and may not use the CPU raises [`GpuMemoryError`](#gpumemoryerror) instead of running anyway. The check comes after clustering, so it can raise once clustering is done. A check or lookup that fails once started still falls back to the CPU, except a check during which the host ran out of memory (`MemoryError`). The lookup of a given `blocking` or of `reference` rows never raises here (see `cpu_fallback`) |
 | `tie_break` | `"probe"` | Which kept row a duplicate is reported against when several are exactly as similar: `"probe"` the one in the row's nearest probed cluster, then the earliest; `"index"` the earliest in keep order, reference rows first. Which rows drop never changes (leader grouping only) |
 | `ids` | `None` | One id per row; errors then name ids instead of row indexes |
 | `exact` | `False` | Compare every pair, whatever the size (no clustering; `n * n` similarities in blocks) |
 | `cluster_size` | `None` | Target rows per blocking cluster: `num_clusters = round(n / cluster_size)`, at least 1 |
-| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`. To get these clusters, use [`find_probes`](#find_probes)`(x, labels, centroids, neighbor_clusters, unit_rows=unit_rows)` on the CPU (its default): `dedup` looks these clusters up there, even when the check runs on a GPU. With `nearest_centroids`, which takes centroids as given: convert the centroids with `np.ascontiguousarray(centroids, dtype=np.float32)` first, divide them by `np.where(norms > 0, norms, 1)`, with `norms = np.linalg.norm(centroids, axis=1, keepdims=True)` of the float32 centroids (from 0.2.7, those whose norm overflows or is at most 1e-12 are instead normalised with `l2_normalize(centroids, zero_rows="keep")`), normalise the rows as `l2_normalize(np.ascontiguousarray(x, dtype=np.float32))` (with `unit_rows=True`, take them as given), ask for `m + 1` clusters, with `m = min(neighbor_clusters, k - 1)`, and keep the row's own label first, then only the first `m` of the others, in order (the row's own cluster is not always among the nearest) |
+| `blocking` | `None` | Precomputed `(labels, centroids)`: each row's cluster id in `[0, k)` and the `(k, d)` centroids, in the space clustering would use (normalised rows unless `normalize=False`). e-means and re-splitting are skipped. Neighbour clusters are found by cosine: the normalised rows (or, with `unit_rows=True`, the given rows) against the centroids divided by their norms here (all-zero ones stay zero), even with `normalize=False`. To get these clusters, use [`find_probes`](#find_probes)`(x, labels, centroids, neighbor_clusters, unit_rows=unit_rows)`, with `device="gpu"` when `info["neighbor_device"]` is `"gpu"`: from 0.2.10, `dedup` looks these clusters up on the device of its check, or on the CPU when that GPU lookup is over the memory budget or fails (before, always on the CPU). `reference` rows are then placed in their cluster on the same device. From 0.2.10 this lookup ranks clusters alike on every device and path (see `nearest_centroids`), so `find_probes` on either device gives the clusters compared, and a reference copy of a row lands in a cluster the row is compared in. With `nearest_centroids`, which takes centroids as given: convert the centroids with `np.ascontiguousarray(centroids, dtype=np.float32)` first, divide them by `np.where(norms > 0, norms, 1)`, with `norms = np.linalg.norm(centroids, axis=1, keepdims=True)` of the float32 centroids (from 0.2.7, those whose norm overflows or is at most 1e-12 are instead normalised with `l2_normalize(centroids, zero_rows="keep")`), normalise the rows as `l2_normalize(np.ascontiguousarray(x, dtype=np.float32))` (with `unit_rows=True`, take them as given), ask for `m + 1` clusters, with `m = min(neighbor_clusters, k - 1)`, on the device of `info["neighbor_device"]`, and keep the row's own label first, then only the first `m` of the others, in order (the row's own cluster is not always among the nearest) |
 | `grouping` | `"leader"` | `"leader"`: the rule above. `"components"`: every pair at or above `threshold` within the blocking joins one group, which keeps its earliest row in keep order (a reference row first); groups are transitive |
 | `types` | `None` | One type per row (compared as strings): rows are only compared with rows and references of the same type. Clustering still uses every row; with `reference`, the references need `types` too |
 | `unit_rows` | `False` | New in 0.2.6. `True`: the rows (and `reference` vectors) are already of unit norm: checked (float64 norms within 1e-6 of 1, else `ValueError` naming the rows, before clustering) and used as given, bits unchanged. Independent of `normalize`, which only chooses what the clustering sees. Similarities are then inner products of the given rows, which can differ from cosines by about 2e-6: between candidates that close, the one of larger norm can be reported, even over an exact copy. Exact copies match at any `threshold` (see `threshold`), and score down to about 1 - 2e-6. Rows from `l2_normalize` with its default `method` and `dtype` give the default's results bit for bit, with `normalize=True`. Rows read back from float16 or bfloat16 stores may be rejected: leave `False` for them |
@@ -117,7 +117,7 @@ reported, since the check was going to run on the CPU anyway (in 0.1 the device 
 larger than `max_cluster_size` is re-split by e-means, which follows `device`. A GPU check that fails once
 started, or whose neighbour-cluster lookup fails, is done on the CPU (after a failed check the same rows drop, but scores can
 differ in their last bits, and with them which of two equally similar kept rows is reported; after a failed lookup, nearly
-tied neighbour clusters can differ too; from 0.2.4, the host running
+tied neighbour clusters could differ before 0.2.10; from 0.2.4, the host running
 out of memory during the check raises `MemoryError` instead, once the GPU memory is released), reported in
 `info["check_fallback_code"]` and `info["check_fallback_reason"]`, as is one over the memory budget. The memory the check
 reserved on the GPU is returned to the driver when it ends, except the workspace torch keeps for matrix products (80 MiB
@@ -142,7 +142,8 @@ a GPU device when no GPU of that kind is usable, or, when clustering runs, no GP
 GPU torch reports but cannot start, or an NVIDIA GPU with `device="rocm"`). A GPU clustering run
 that fails when the CPU is not allowed (see `cpu_fallback`) raises its own error, as in `fit`, and
 `GpuMemoryError` with `gpu_memory_strict=True` when its memory estimate, or that of the duplicate
-check or its lookup, is over budget. `MemoryError` when the host runs out of memory during a GPU check.
+check or its lookup (with clustering), is over budget. `MemoryError` when the host runs out of memory during a GPU
+check.
 
 An empty `(0, d)` `x` returns an empty report. Only the checks of the scalar ranges and names, the
 types of `reference` and `external`, the alternatives rule and the length of `ids` run before that:
@@ -172,8 +173,10 @@ What a check keeps and drops (a dataclass).
 | `exact` | the input was compared as one block (`exact=True`, or a small input) | `True`; there is then no clustering report |
 | `resplits` | the input was split into clusters (a single cluster included), or `blocking=` | Clusters split again because they were larger than `max_cluster_size` (0 for a given blocking) |
 | `blocking` | `blocking=` | `"given"` |
+| `neighbor_device` | `blocking=` | New in 0.2.10. `"cpu"` or `"gpu"`: where the neighbour clusters were looked up (where they would be, when no lookup is needed: a single cluster or `neighbor_clusters=0`). The check's device, unless that GPU lookup was over the memory budget or failed: then the CPU looked them up, without moving the check (`check_device` keeps the check's own device) |
+| `neighbor_fallback_reason` | a GPU lookup of the neighbour clusters (`blocking=`) or of the `reference` rows ran on the CPU | New in 0.2.10. A sentence explaining it |
 | `types` | `types=` | Number of distinct types |
-| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind; from 0.2.8 also `device="auto"` with `exact=True`, `blocking=` or `connected_pairs`, when the work reaches `gpu_threshold` and no GPU is usable), `"gpu_memory"` (the GPU check or its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
+| `check_fallback_code` | the CPU ran a check meant for the GPU | New in 0.2.2. `"no_gpu"` (a GPU device with `cpu_fallback=True` found no usable GPU of that kind; from 0.2.8 also `device="auto"` with `exact=True`, `blocking=` or `connected_pairs`, when the work reaches `gpu_threshold` and no GPU is usable), `"gpu_memory"` (the GPU check or, with clustering, its neighbour-cluster lookup was over the memory budget, or ran out of memory), `"host_memory"` (new in 0.2.4: the host ran out of memory during the lookup, which the CPU did with less), `"gpu_error"` (it raised another error) |
 | `check_fallback_reason` | with `check_fallback_code` | A sentence explaining it |
 
 ### `DuplicateDrop`
@@ -260,7 +263,7 @@ near-identical rows, is reduced where it lies instead of being read pair by pair
 pairs compared: a large pile of near-identical rows costs every pair of its rows. Pairs that near the threshold take longer, unless their rows are identical. Similarities can differ in the last bits between the CPU and the GPU, and with them which
 of two equally similar rows is `partner`. Which of the compared pairs reach the threshold does not depend on the device. With `blocking`, the
 neighbouring clusters can: when two clusters are equally near to a row, up to rounding, the CPU and the GPU can pick different ones, and
-compare different pairs.
+compare different pairs, with `neighbor_precision="fp16"` (from 0.2.10 FP32 lookups pick the same ones on both).
 
 From 0.2.9, on the CPU, a call without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions first compares the
 rows on 192 leading directions of the data plus the norm of the rest. This gives an upper bound of each similarity, and only pairs whose
@@ -327,7 +330,8 @@ stay zero), so the same arguments give the probes `connected_pairs` uses, bit fo
 
 Unlike `nearest_centroids`, a GPU lookup that fails runs on the CPU, as it does in `connected_pairs`: with
 one warning per process for each kind of failure, and a record at INFO level in the `emeans_core` log each time.
-Near-tied clusters can then differ from those of a GPU lookup. A lookup whose memory estimate exceeds the free GPU memory is still tried on
+With `precision="fp16"`, near-tied clusters can then differ from those of the GPU lookup (from 0.2.10 FP32 lookups
+give the same ones on both). A lookup whose memory estimate exceeds the free GPU memory is still tried on
 the GPU, as `connected_pairs` does with a GPU `device` and the default `cpu_fallback`. GPU memory is released afterwards.
 An empty `(0, d)` `x` gives a `(0, m + 1)` result (a GPU `device` is not checked then).
 
@@ -439,22 +443,43 @@ nearest_centroids(x, centroids, m=1, *, metric="ip", device="cpu", precision="fp
 The `m` nearest centroids of every row, nearest first, as an int64 `(n, m')` array with `m'` =
 `m` clamped to `[1, len(centroids)]`. `metric="ip"`: largest inner product (cosine for unit
 rows); `"l2"`: smallest Euclidean distance. A GPU device (`"gpu"`, `"rocm"`, `"cuda"`) runs `"ip"` on the GPU; `"l2"`
-always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32).
-`precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
-inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
-one; meant for blocking, where pairs are checked again in FP32. Since 0.2.5, on ROCm with Triton (shipped with
-torch's ROCm builds), for `m` up to 4, more than 8 centroids and at least 2^27 row-centroid pairs, both precisions take a certified path instead:
+always runs on the CPU (faiss). Ranking is FP32 (exact even when the host enables TF32); from 0.2.10, with `"ip"` in
+FP32 it is the ranking by float64 products of the FP32 inputs, equal products by lowest centroid id, on the CPU and the
+GPU alike and whatever the batch of rows: a row whose FP32 scores are within twice the FP32 rounding bound
+(`2.02 × (d × 2^-24 × |x| × |c|max + d × 2^-126)`) of each other is ranked again by float64 products (a few
+percent of rows: 0 to 0.1% with `m = 1`, 5 to 9% with `m = 3` on synthetic data). Before, two centroids within FP32
+rounding could come in either order depending on the device, the path and the batch (on near-tied centroids, 22 to 55%
+of the rows tied that way got another order on another path). The cost grows with `m`: more of a row's candidates
+fall within the rounding bound of a neighbour, and each takes a float64 product on the CPU. With `m` of 1 to 4 (the
+lookups of `dedup` and `connected_pairs` use `neighbor_clusters + 1`, so 3 by default) a lookup of 100,000 x 768 rows
+and 316 centroids took 60 ms instead of 32 on an RX 9060 XT (273 instead of 199 on the CPU). With many neighbours, as
+when routing search queries to clusters, it costs more: for 20,000 x 384 rows and 500 centroids, 0.09 s at `m = 20`,
+0.34 s at `m = 100` and 1.9 s at `m = 499`, where the FP32 lookup alone took 0.04, 0.07 and 0.10 s. From 0.2.10 a CPU
+lookup with `"ip"` of `n × k × d >= 9e8` and at least 12,000 rows (or `n × k × d >= 1e10`), with at least as many
+512-row chunks as threads, runs in chunks over
+threads started for the call (one per core the process may use, at most faiss's thread count in the calling thread and
+`OMP_THREAD_LIMIT`; see the README's notes on threads), with the same result. The lookups of `dedup`, `find_probes`
+and `connected_pairs` do not: no gain was measured on whole calls.
+`precision="fp16"` (a GPU device and `"ip"` only) scores in float16, faster where its own kernel runs (below the
+certified path described next, or with `m` above 4), but rows whose nearest centroids are near-ties can get them in
+another order, or another one; meant for blocking, where pairs are checked again in FP32. On an RX 9060 XT it took a
+third to two thirds of the time of the FP32 lookup with `m = 3` (9 to 13 ms instead of 19 to 24 for 20,000 x 384 rows
+and 141 centroids), with 0.2 to 0.6% of rows getting other clusters, and a twelfth to a third with `m` of 8 to 16
+(55 ms instead of 230 to 645 for 100,000 x 768 rows and 316 centroids), with 2 to 11% of rows; where the certified
+path runs, both precisions take it and cost the same. Since 0.2.5, on ROCm with Triton (shipped with
+torch's ROCm builds), for `m` up to 4, more than 8 centroids and at least 3e9 multiply-adds (`n × k × d`; 5e11 for `m = 1`; before 0.2.10, 2^27 row-centroid pairs), both precisions take a certified path instead:
 a fused kernel keeps each row's 8 best centroids from float16 products summed in FP32, they are scored again in
 float64, and a bound on the float16 error proves no other centroid can enter; rows it cannot prove (none to a
 few per hundred, more with `m = 4` and on spread-out data) take their 8 best by FP32 products, ranked again in
-float64. Its result is the ranking by float64 products of the FP32 inputs (for the rows not proved, unless FP32
-rounding put one of the `m` nearest below the 8th place), at about the cost of `"fp16"` (1.3 s for 500,000 x 768 rows and 50,000
-centroids on an RX 9060 XT, 1.7 s for the first call of a process, against 6.9 to 7.1 s in FP32), and it can differ from the FP32 ranking where two products
-are within FP32 rounding. It falls back to the
+float64. Its result is the ranking by float64 products of the FP32 inputs (from 0.2.10 also for the rows not
+proved; before, unless FP32 rounding put one of the `m` nearest below the 8th place), at about the cost of `"fp16"` (1.3 s for 500,000 x 768 rows and 50,000
+centroids on an RX 9060 XT, 1.7 s for the first call of a process, against 6.9 to 7.1 s in FP32), and before 0.2.10 it could differ from the FP32 ranking where two products
+were within FP32 rounding (since 0.2.10 both rank them alike, except where two float64 products differ only in their
+last bits, about 1e-15 apart, which the certified path, computing them on the GPU, can order differently). It falls back to the
 paths above when it fails (one warning per process) or when the rows or the centroids could exceed the float16
-range. Exactly equal scores have no fixed order: it depends on the device, `metric`, `m` and the path taken, which
-can change which clusters a row gets when the tie falls
-at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
+range. Exactly equal scores go to the lowest centroid id from 0.2.10 with `"ip"` in FP32 and on the certified path.
+With `"l2"` and with `precision="fp16"` off the certified path, they still have no fixed order: it depends on the
+device, `m` and the path taken, which can change which clusters a row gets when the tie falls at the `m`-th place. A chunk of rows (sized for about 1 GB on the GPU
 in float16, about 2 GB when scored in FP32) is scored in FP32 when its rows or the centroids could exceed the
 float16 range (judged from their norms), with one warning per process. `x` may be any sequence of rows.
 Raises `ValueError` for an unknown `device`, `metric` or `precision`, `"fp16"` without
@@ -502,7 +527,9 @@ The [`Backend`](#backend) for a run of `n` rows into `k` clusters, to pass to `f
 considers a GPU only when `n * k >= gpu_threshold`; a GPU device (`"gpu"`, `"rocm"`, `"cuda"`)
 always does. The GPU is chosen
 through the first usable rung of `rungs` (default: `default_rungs()`), each checked once per
-process by a small cached probe fit.
+process by a small cached probe fit. Called directly, `select_backend` probes in both spherical modes; from 0.2.10 a
+clustering call such as `fit` probes only in the mode of its run, and a later run in the other mode probes that mode
+then.
 
 With `"auto"`, no usable GPU gives the CPU with `fallback_code` and `fallback_reason`; a probe
 running out of GPU memory, or a rung's `applies` or `usable` raising, counts as that rung failing
@@ -748,7 +775,7 @@ remembered GPU probe outcomes (for tests, or after a driver change).
 
 ### `__version__`
 
-The installed emeans-core version, e.g. `"0.2.9"`.
+The installed emeans-core version, e.g. `"0.2.10"`.
 
 ### `emeans_core.env`
 

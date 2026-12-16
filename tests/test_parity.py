@@ -7,6 +7,9 @@ only under the same versions on a machine with the same fingerprint, and skips e
 ``EMEANS_PARITY_BASELINE`` names a baseline recorded from emeans-langchain 0.1.1 on this machine
 (``python tests/parity/baseline.py record <path>`` in an environment with it installed): the
 comparison is then strict, and any difference fails. CI does this on every run.
+
+Cases in ``CHANGED`` differ on purpose since a release: they are compared without the fields that
+release changed, and the rest must still match bit for bit.
 """
 
 from __future__ import annotations
@@ -48,10 +51,40 @@ def engine_results() -> dict[str, np.ndarray]:
     return results
 
 
+CHANGED = {
+    # 0.2.10: neighbour clusters within FP32 rounding of each other are ranked by float64 products, equal ones by
+    # lowest id, so this tight pile (4 clusters of nearly one point) compares a row in another of its tied clusters:
+    # the same rows drop, in the same order, some against another kept row (6 of 5,998 on the baseline's machine).
+    "dedup/pile-k4": "0.2.10",
+}
+
+
+def _same_but_kept_rows(expected: np.ndarray, result: np.ndarray) -> bool:
+    """A ``dedup`` case equal but for which kept row (and similarity) some drops are reported against."""
+    a, b = baseline.load_json(expected), baseline.load_json(result)
+    if {k: v for k, v in a.items() if k != "drops"} != {k: v for k, v in b.items() if k != "drops"}:
+        return False
+    if [d[0] for d in a["drops"]] != [d[0] for d in b["drops"]]:
+        return False
+    kept = set(b["kept"])
+    return all(da == db or (db[2] in kept and db[3] == da[3]) for da, db in zip(a["drops"], b["drops"], strict=True))
+
+
 def _differ(expected: dict[str, np.ndarray], results: dict[str, np.ndarray]) -> list[str]:
     engine_keys = {k for k in expected if not k.startswith("docs/")}
     assert engine_keys == set(results)
-    return [k for k in sorted(engine_keys) if expected[k].tobytes() != results[k].tobytes()]
+    return [
+        k
+        for k in sorted(engine_keys)
+        if expected[k].tobytes() != results[k].tobytes()
+        and not (k in CHANGED and _same_but_kept_rows(expected[k], results[k]))
+    ]
+
+
+def test_changed_cases_exist() -> None:
+    if baseline is None or not STORED.exists():
+        pytest.skip("parity baseline not present (sdist)")
+    assert set(CHANGED) <= set(_load(STORED)[1])
 
 
 def test_engine_outputs_match_langchain_0_1_1(engine_results: dict[str, np.ndarray]) -> None:

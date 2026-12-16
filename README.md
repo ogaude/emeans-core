@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.9). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.10). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -246,6 +246,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
 | `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
 | `>=0.2.9` | faiss-cpu 1.16.1; faster k-means++ seeding from `n × k = 5e5`, CPU lookups and `connected_pairs` (no new API) |
+| `>=0.2.10` | `info["neighbor_device"]`, `info["neighbor_fallback_reason"]` in `dedup`; the same FP32 neighbour clusters on every device; faster GPU `dedup(blocking=...)`, CPU `nearest_centroids` and first GPU fit |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -277,6 +278,18 @@ Within 0.2, these releases can change the results of an unchanged call:
   the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
   the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
   rows is `partner`.
+- **0.2.10**: `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
+  there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
+  the rows' clusters came from it. Neighbour-cluster lookups (`nearest_centroids` in FP32, `find_probes`, the lookups
+  of `dedup` and `connected_pairs`) now rank clusters within FP32 rounding of each other by float64 products, equal
+  ones by lowest cluster id, on every device: a row whose nearest clusters are that close can get another of them,
+  which can change which rows drop or which kept row a drop is reported against (in the strict comparison with
+  emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters got another kept row and similarity),
+  and from then on gets the same ones on the CPU and the GPU. With `precision="fp16"` (`nearest_centroids`,
+  `find_probes`) and `connected_pairs(neighbor_precision="fp16")`, the certified path on ROCm with Triton now applies
+  from `n × k × d = 3e9` multiply-adds (5e11 for one neighbour) instead of `n × k = 2^27`: lookups that move onto it
+  get the exact ranking, those that leave it (one neighbour, or fewer than 23 dimensions) the float16 kernel's, in
+  which nearly tied clusters can swap.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have
@@ -319,7 +332,9 @@ list.
   - `cluster_size` asks for clusters of about that many rows (`num_clusters = round(n / cluster_size)`).
   - `blocking=(labels, centroids)` uses a blocking computed by the caller as it is: no e-means, no
     re-splitting, centroids in the space clustering would use, neighbour clusters chosen from them. The
-    check's device follows the rule of `exact=True`, with `n × k` as the work.
+    check's device follows the rule of `exact=True`, with `n × k` as the work; from 0.2.10 the neighbour
+    clusters are looked up on that device too, or on the CPU when that is over the GPU memory budget or fails
+    (before, always on the CPU; `info["neighbor_device"]` says where).
 - **Exact or blocked?** Clustering costs more than it saves on smaller inputs, on the GPU above all. Measured on one machine
   (RX 9060 XT; synthetic rows, d=384, threshold 0.92; medians of three runs with their range, where
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only):
@@ -426,7 +441,9 @@ list.
   (from 0.2.7, running out of GPU memory no longer hides the warning of another error), and
   `info["check_fallback_code"]` (new in 0.2.2) and `info["check_fallback_reason"]` say why. If the lookup
   of neighbouring clusters before it fails on the GPU, the CPU does the lookup and the check, reported the
-  same way; nearly tied neighbour clusters can then differ.
+  same way; from 0.2.10, with the same clusters (FP32 lookups rank near-ties alike on both). From 0.2.10 a given
+  `blocking` and `reference` rows are the exception: their lookup alone goes to the CPU, and
+  `info["neighbor_device"]` and `info["neighbor_fallback_reason"]` say so.
 - **GPU memory check.** Before a GPU run uploads the data, emeans-core estimates the GPU memory the
   run needs: the largest of training (emeans-rocm's `memory_estimate`), fitting the `bf16-centered`
   mean and labelling the rows (a step that `labels="train"` skips). The estimate is in
@@ -451,11 +468,12 @@ list.
   - There is no check with stock faiss, which has no estimate. A missing or failing estimate never
     stops a run, strict or not: `info["memory_estimate_bytes"]` is then `None`.
   - The bounds for the mean and for labelling were measured on one AMD GPU (RX 9060 XT).
-  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the
-    duplicate check and to the neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when
-    the CPU takes over). Their bounds are computed from the sizes of the tensors, for the worst case (most
-    checks need much less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They
-    are not in `info["memory_estimate_bytes"]`.
+  - From 0.2.2, `dedup`, and from 0.2.4 `connected_pairs`, apply the same budget, with any engine, to the duplicate
+    check and to the neighbour-cluster lookup before it (`check_fallback_code="gpu_memory"` when the CPU takes over;
+    from 0.2.10 the lookup of a given `blocking` or of `reference` rows goes to the CPU alone, reported in
+    `info["neighbor_fallback_reason"]`). Their bounds are computed from the sizes of the tensors, for the worst case
+    (most checks need much less), and were checked against the measured peak on one AMD GPU (RX 9060 XT). They are not
+    in `info["memory_estimate_bytes"]`.
 - `precision` affects GPU training only, apart from the centroid lookups: `nearest_centroids` (below) and
   `find_probes` with `precision="fp16"`, and `connected_pairs` with `neighbor_precision="fp16"`.
   - Labels come from an FP32 assignment (except with `fit(labels="train")`, which returns training's own,
@@ -509,6 +527,19 @@ list.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
+- From 0.2.10, `nearest_centroids` on the CPU with `"ip"` runs lookups of `n × k × d >= 9e8` with at least 12,000 rows
+  (or `n × k × d >= 1e10`) in chunks of 512 rows (when there are at least as many chunks as threads) by the calling
+  thread and threads started for the call, one per core the process may use, each running faiss on one thread: a core
+  that finishes takes the next chunk, where faiss splits the work evenly and waits for the slowest core. On an Intel
+  Core Ultra 5 225 (6 performance and 4 efficiency cores), `nearest_centroids` took 169 ms instead of 237 for 100,000
+  × 768 rows and 316 centroids, and 1.6 s instead of 2.3 for 500,000 × 768 rows and 707. The lookups of `dedup`,
+  `find_probes` and `connected_pairs` keep one faiss call: in a CPU `dedup` of 100,000 × 768 rows sharing made them
+  take 155 to 187 ms instead of 241 to 261, within the variation of the whole call (2.7 to 4.7 s), so no gain was
+  measured. For lookups under this rule, limited to its 6 performance cores they took 9 to 26% less, to its 4
+  efficiency cores 0 to 6% less. The results are the same: near-ties are ranked again in float64. Setting faiss to one
+  thread in the calling thread (`faiss.omp_set_num_threads(1)`) turns this off; more threads than faiss's setting or
+  `OMP_THREAD_LIMIT` are not used. An error in one chunk, or an interrupt, stops the other threads after their current
+  chunk. L2 lookups and training keep faiss's own threads.
 - **Import faiss before torch** if your application uses both: torch and faiss each load their own OpenMP
   runtime, and `import faiss` before `import torch` avoided the slowdown below.
   - Speed: when torch was imported first, CPU fits of 500 to 5,000 rows after the first one took 1.25 to
@@ -548,8 +579,10 @@ When a run may use a GPU, `select_backend` (called by `fit` and `dedup` unless y
 
 "Default" is emeans-rocm when it is installed in the supported range, otherwise stock faiss
 e-means. A rung is accepted once a probe succeeds on it: a one-epoch fit of 1024 random rows of
-dimension 64 into 16 clusters, in both spherical modes, run once per process for each rung (and
-precision), its result cached. A probe failure that mentions running out of memory or a busy
+dimension 64 into 16 clusters, run once per process for each rung (and
+precision), its result cached. From 0.2.10, `fit` (and so `dedup` and the other clustering calls) probes only in the
+spherical mode of its run, and a later run in the other mode probes that mode then; `select_backend` alone probes both
+modes. A probe failure that mentions running out of memory or a busy
 device is not cached. With `"auto"`, a probe running out of GPU memory counts as that rung
 failing. The probe covers neither every shape nor every mode, so a rung that passes it can still
 fail on real data; that goes through `cpu_fallback` like any GPU error. Without emeans-rocm, the
@@ -557,12 +590,36 @@ first usable rung (`nvidia-auto`, or `native` on ROCm) runs the kernels 0.1 pick
 changes no FP32 result there.
 
 Cost, measured on one machine (RX 9060 XT, ROCm, emeans-rocm; see
-[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): the probe of the
-`rocm-triton` rung takes about 0.94 s on its own in a fresh process, but the first GPU fit pays only
+[BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md)): in 0.2.6, the probe of the
+`rocm-triton` rung in both modes took about 0.94 s on its own in a fresh process, but the first GPU fit paid only
 about 0.26 s more than with 0.1.1 (1.87 s against 1.61 s for 1,000 rows), because the probe also
-does start-up work that the fit would otherwise do. Later fits in the process cost the same as
+does start-up work that the fit would otherwise do. From 0.2.10, probing only the fit's mode saves about
+0.22 s more on that first fit (1,804 ms against 2,028 for 10,000 × 384 rows into 100 clusters, medians of four fresh
+processes). Later fits in the process cost the same as
 before, and the memory check takes about 0.23 to 0.27 ms (medians of three runs; BENCHMARKS.md shows
 the last one). Other GPUs and engines were not measured.
+
+**The first GPU call of a process** costs much more than the next ones. Measured on the same machine (warm caches,
+10,000 × 384 rows, 100 clusters, emeans-rocm 0.2.16, Triton 3.8.0):
+
+- A first `fit` took about 1.8 s, a second one 0.06 to 0.1 s. Most of the first is outside emeans-core: importing
+  torch (about 0.7 s, 2 s with a cold disk cache), starting the GPU runtime (about 0.1 s) and Triton's warm-up (about
+  0.8 s, paid inside the GPU probe, including Triton hashing its own 977 MB library once per process).
+- The GPU lookups and checks (`nearest_centroids`, `connected_pairs`, `dedup`'s pair check) also pay torch's first
+  GPU matrix product: about 1.1 s in FP32, and about 0.5 s more for the first one in FP16. A first `dedup` with
+  clustering took about 3 s, the next ones 0.12 to 0.18 s.
+- A first fit of a much larger shape adds 0.1 to 0.2 s once, in any process (torch loads its sort kernels for that
+  size), for example 100,000 × 1,024 rows into 1,000 clusters.
+- **An empty Triton cache** (the first run after installing or upgrading Triton or emeans-rocm, or a container or CI
+  job that starts without one) adds about 1.9 s to the first fit, because Triton compiles its kernels then; it also
+  builds a small launcher with the system C compiler. Keep the cache directory between runs (`~/.triton/cache`, or
+  the directory `TRITON_CACHE_DIR` names) to pay this once.
+- To take these costs at start-up rather than on a first request, run one small call of each kind the service makes,
+  on the GPU, with the real number of dimensions, the same `spherical` mode and the same precision: for example a
+  `fit` of a few thousand rows and a `nearest_centroids` call. The probe alone does not compile the kernels a fit of
+  another dimension needs.
+
+Other GPUs, drivers and engines were not measured; the costs above are those of this machine.
 
 `select_backend(rungs=...)` takes a filtered or reordered `default_rungs()`, or your own objects following
 `GpuRung` (`name`, `assignment_backend`, `usable(env)` returning `None` or a reason, and optionally
