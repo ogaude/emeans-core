@@ -786,7 +786,8 @@ def _probes(
 
 def _reference_labels(s: _Settings, ref_x: np.ndarray, centroids: np.ndarray, info: dict[str, Any]) -> np.ndarray:
     """Each reference row's nearest centroid by cosine, on the device of the rows' neighbour-cluster lookup with a
-    given blocking (so near-tied clusters are ranked alike), else on the CPU."""
+    given blocking, else on the CPU. Not the same call as the rows' lookup: it covers other rows and can take another
+    GPU path (certified or FP32 products), so a tie within FP32 rounding can still be ranked differently."""
     if info.get("neighbor_device") == "gpu" and len(ref_x):
         n, d = ref_x.shape
         refused = _backend.check_memory_refusal(
