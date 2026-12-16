@@ -64,7 +64,7 @@ def nearest_centroids(
     if _is_empty(x):  # whatever its dimension: ``as_matrix([])`` has shape (0, 0)
         return np.empty((0, max(1, min(m, len(centroids)))), dtype=np.int64)
     return _backend.nearest_centroids(
-        x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision, check=True
+        x, centroids, m, backend="gpu" if gpu else "cpu", metric=metric, precision=precision, check=True, share=True
     )
 
 

@@ -1553,11 +1553,14 @@ def nearest_centroids(
     metric: Literal["ip", "l2"] = "ip",
     precision: Literal["fp32", "fp16"] = "fp32",
     check: bool = False,
+    share: bool = False,
 ) -> np.ndarray:
     """Return the ``m`` nearest centroids of every row, FP32: largest inner product (unit-norm rows)
     or, with ``metric="l2"``, smallest Euclidean distance. ``precision="fp16"`` (GPU, ``"ip"``
     only) scores in float16, for blocking where near-ties may swap. ``check``: reject rows that are
-    not finite or not of the centroids' dimension, while converting them (public calls)."""
+    not finite or not of the centroids' dimension, while converting them (public calls). ``share``: a large CPU
+    lookup by inner product shares its rows over threads (``knn_inner_product``); the public ``nearest_centroids``
+    does, ``dedup``'s lookups do not (no gain measured on whole calls)."""
     m = max(1, min(m, len(centroids)))
     if (precision == "fp16" or backend == "gpu") and metric == "ip":
         found = _nearest_certified(x, centroids, m, chunk=chunk, check=check)
@@ -1588,8 +1591,117 @@ def nearest_centroids(
     if metric != "ip":
         _, idx = faiss.knn(x_np, c_np, m, metric=faiss.METRIC_L2)
         return np.asarray(idx, dtype=np.int64)
-    scores, idx = faiss.knn(x_np, c_np, min(len(c_np), m + _TIE_EXTRA), metric=faiss.METRIC_INNER_PRODUCT)
-    return rank_near_ties(x_np, c_np, np.asarray(idx, dtype=np.int64), scores, m)
+    t = min(len(c_np), m + _TIE_EXTRA)
+    if share:
+        scores, idx = knn_inner_product(faiss, x_np, c_np, t)
+    else:
+        scores, raw = faiss.knn(x_np, c_np, t, metric=faiss.METRIC_INNER_PRODUCT)
+        idx = np.asarray(raw, dtype=np.int64)
+    return rank_near_ties(x_np, c_np, idx, scores, m)
+
+
+def knn_inner_product(faiss: Any, x: np.ndarray, centroids: np.ndarray, t: int) -> tuple[np.ndarray, np.ndarray]:
+    """``faiss.knn`` by inner product: FP32 scores and int64 ids of each row's ``t`` best centroids.
+
+    From ``SHARE_MIN_WORK`` multiply-adds and ``SHARE_MIN_ROWS`` rows (or ``SHARE_ANY_ROWS_WORK``), the calling
+    thread and threads started for this call take chunks of ``SHARE_CHUNK`` rows in turn, each running faiss on one
+    thread: a core that finishes takes the next chunk, where faiss splits its work evenly and waits for the slowest
+    core (on an Intel Core Ultra 5 225, 6 performance and 4 efficiency cores, 100,000 x 768 rows and 316 centroids
+    took 158 ms instead of 251). As many threads as the cores this process may use, at most the calling thread's
+    faiss threads and ``OMP_THREAD_LIMIT``. The scores can differ in their last bits from one call over all rows, so
+    callers rank near-ties again (``rank_near_ties``); training, which does not, keeps faiss's own threads."""
+    n, d = x.shape
+    workers = _share_workers(faiss)
+    work = n * len(centroids) * d
+    n_chunks = -(-n // SHARE_CHUNK)
+    # Fewer chunks than threads would leave cores to faiss's own threads unused (one chunk: a single thread).
+    small = work < SHARE_MIN_WORK or (n < SHARE_MIN_ROWS and work < SHARE_ANY_ROWS_WORK)
+    if small or workers < 2 or n_chunks < workers:
+        scores, ids = faiss.knn(x, centroids, t, metric=faiss.METRIC_INNER_PRODUCT)
+        return scores, np.asarray(ids, dtype=np.int64)
+    scores = np.empty((n, t), dtype=np.float32)
+    ids = np.empty((n, t), dtype=np.int64)
+    starts = iter(range(0, n, SHARE_CHUNK))
+    lock = threading.Lock()
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def chunks() -> None:
+        while not stop.is_set():
+            with lock:
+                a = next(starts, None)
+            if a is None:
+                return
+            s, i = faiss.knn(x[a : a + SHARE_CHUNK], centroids, t, metric=faiss.METRIC_INNER_PRODUCT)
+            scores[a : a + len(s)] = s
+            ids[a : a + len(i)] = i
+
+    def helper() -> None:
+        # This thread's own setting, put back after: under green threads (gevent, eventlet) a helper runs on the
+        # caller's system thread, whose faiss threads must not stay at one.
+        before = faiss.omp_get_max_threads()
+        faiss.omp_set_num_threads(1)
+        try:
+            chunks()
+        except BaseException as exc:  # handed to the caller
+            errors.append(exc)
+            stop.set()
+        finally:
+            faiss.omp_set_num_threads(before)
+
+    previous = faiss.omp_get_max_threads()  # before any helper runs
+    threads: list[threading.Thread] = []
+    try:
+        for _ in range(workers - 1):
+            thread = threading.Thread(target=helper, name="emeans-lookup", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # no new thread (interpreter shutting down, thread limit): fewer helpers
+                break
+            threads.append(thread)
+        faiss.omp_set_num_threads(1)
+        try:
+            chunks()
+        finally:
+            faiss.omp_set_num_threads(previous)
+    except BaseException:
+        stop.set()  # the helpers end after their current chunk
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
+    if errors:
+        raise errors[0]
+    return scores, ids
+
+
+def _share_workers(faiss: Any) -> int:
+    """Threads for a shared lookup: the cores this process may use, at most the calling thread's faiss threads and
+    ``OMP_THREAD_LIMIT`` (which faiss's ``omp_get_max_threads`` does not reflect)."""
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:  # not on Linux
+        cores = os.cpu_count() or 1
+    workers = min(cores, int(faiss.omp_get_max_threads()))
+    limit = os.environ.get("OMP_THREAD_LIMIT", "").strip()
+    if limit.isdigit() and int(limit) > 0:
+        workers = min(workers, int(limit))
+    return workers
+
+
+SHARE_MIN_ROWS = 12_000
+"""Fewest rows a CPU lookup shares over threads (``knn_inner_product``), below ``SHARE_ANY_ROWS_WORK``: starting the
+threads and handing out chunks costs about a millisecond per call. On an Intel Core Ultra 5 225 (warm calls
+alternating in one process), sharing took 7 to 18% longer at 6,000 to 8,000 rows with 100 and 316 centroids of 768
+dimensions, and 10 to 12% less at 12,000 (25 to 38% less at 20,000)."""
+SHARE_MIN_WORK = 9e8
+"""Fewest ``n * k * d`` a CPU lookup shares: with 32 centroids of 384 dimensions sharing did not gain up to 20,000 rows
+(2.5e8)."""
+SHARE_ANY_ROWS_WORK = 1e10
+"""``n * k * d`` from which a lookup of fewer than ``SHARE_MIN_ROWS`` rows shares: 2,000 centroids of 1,024
+dimensions took 10% less at 6,000 rows (1.2e10) and 16% longer at 4,000 (8.2e9)."""
+SHARE_CHUNK = 512
+"""Rows per shared chunk: 512 was as fast as or faster than 2,048 and 8,192 rows, and than ``n / 40``."""
 
 
 def _nearest_gpu_fp32(torch: Any, part: np.ndarray, c: Any, c_np: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
