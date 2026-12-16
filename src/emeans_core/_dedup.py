@@ -773,10 +773,10 @@ def _probes(
 ) -> tuple[np.ndarray, bool]:
     """The rows' probes, and whether the rows' clusters came from the GPU (the reference rows follow it)."""
     if info.get("blocking") != "given":
-        lookup: dict[str, Any] = {}  # this lookup's own fallback, apart from any reported before it
-        probes = _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), lookup)
-        info.update(lookup)
-        return probes, backend == "gpu" and "check_fallback_code" not in lookup
+        own: dict[str, Any] = {}  # this lookup's own fallback, apart from any reported before it
+        probes = _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), own)
+        info.update(own)
+        return probes, backend == "gpu" and "check_fallback_code" not in own
     # A given blocking has no clustering backend: its lookup runs on the check's device. Unlike connected_pairs, a
     # lookup over the memory budget or failing on the GPU runs on the CPU alone (as it always did before 0.2.10):
     # the check keeps its device, its fallback rules and its own (smaller) memory bound.
