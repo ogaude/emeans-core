@@ -26,6 +26,25 @@ the minor version.
   Such ties stay a limit on every device: the rows' lookup and the reference lookup cover different rows and can rank
   them differently, so with `neighbor_clusters=1` a reference copy of a row can land in the other cluster of a nearly
   tied pair and be missed (with 2, both clusters of a pair are compared).
+- Neighbour clusters are ranked the same way on every device, path and batch: `nearest_centroids` with `"ip"` in
+  FP32 (and so `find_probes` and the lookups of `dedup`, `dedup(reference=...)` and `connected_pairs`) ranks
+  centroids by float64 products of the FP32 inputs, equal products by lowest id. Only rows whose FP32 scores are
+  within twice the FP32 rounding bound of each other are ranked again in float64 (0 to 0.1% of rows with 1 neighbour
+  cluster, 5 to 9% with 3, on synthetic data); before, such rows could get their clusters in another order on the CPU
+  and the GPU or in another batch (22 to 55% of the rows near pairs of tied centroids). A reference copy of a row is
+  now always compared with it, also with `neighbor_clusters=1`. The certified GPU path ranks equal products by lowest
+  id too, and its rows not proved now get the same exact ranking. A row whose nearest clusters are within FP32
+  rounding of each other can get another of them, which can change which rows drop or which kept row a drop is
+  reported against: in the strict comparison with emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4
+  clusters (`dedup/pile-k4`) name another kept row, 5 of them a more similar one. On an RX 9060 XT, a `dedup` call took
+  0 to 6% longer on the GPU (469 ms instead of 442 for 100,000 x 768 rows with given blocking, 2.16 s instead of
+  2.15 for 500,000), with the same drops in every run; a lookup alone took 56 ms instead of 31 for 100,000 x 768 rows
+  and 316 centroids with 3 neighbours (240 instead of 171 on the CPU). The cost grows with `m`: `nearest_centroids`
+  with many neighbours (20,000 x 384 rows, 500 centroids) took 0.09 s at `m = 20`, 0.34 s at `m = 100` and 1.9 s at
+  `m = 499`, against 0.04, 0.07 and 0.10 s for the FP32 lookup alone. All-zero rows take the lowest ids directly.
+- The certified GPU lookup is used from `n × k × d` of 3e9 multiply-adds (5e11 for one neighbour) instead of `n × k`
+  of 2^27: with exact ranking on both paths it was faster from there (13 ms instead of 15 for 20,000 x 768 rows and
+  316 centroids, 70 instead of 126 for 100,000 x 768 and 2,000).
 
 ## [0.2.9] - 2026-12-15
 

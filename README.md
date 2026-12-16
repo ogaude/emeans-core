@@ -279,8 +279,12 @@ Within 0.2, these releases can change the results of an unchanged call:
   rows is `partner`.
 - **0.2.10** (not released yet): `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
   there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
-  the rows' clusters came from it, so a row or reference row whose nearest clusters are within rounding of each
-  other can get another of them, which can change which rows drop.
+  the rows' clusters came from it. Neighbour-cluster lookups (`nearest_centroids` in FP32, `find_probes`, the lookups
+  of `dedup` and `connected_pairs`) now rank clusters within FP32 rounding of each other by float64 products, equal
+  ones by lowest cluster id, on every device: a row whose nearest clusters are that close can get another of them,
+  which can change which rows drop or which kept row a drop is reported against (in the strict comparison with
+  emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters got another kept row and similarity),
+  and from then on gets the same ones on the CPU and the GPU.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have

@@ -66,6 +66,11 @@ _LABEL_FIXED_BYTES = {"triton": 64 << 20}
 _LABEL_FIXED_BYTES_OTHER = 128 << 20
 # Rows per upload when looking up the nearest centroids.
 _LOOKUP_CHUNK = 16384
+# Inner-product lookups fetch this many candidates beyond m, with their FP32 scores, to rank near-ties exactly.
+_TIE_EXTRA = 2
+# Float64 products computed at a time when ranking near-ties (bytes of the gathered centroids).
+_TIE_BYTES = 64 << 20
+_PAIR_BYTES = 3 << 19
 # nonfinite_rows: one-thread row sums column by column up to this dimension; suspect rows checked
 # value by value in blocks of this size.
 _COLUMN_SUM_MAX_DIM = 4
@@ -1397,7 +1402,7 @@ def lookup_bytes(
     from emeans_core import _certified
 
     plain = _plain_lookup_bytes(torch, n, d, k, m, chunk, precision)
-    if not _certified.usable(torch, n, k, m):
+    if not _certified.usable(torch, n, k, m, d):
         return plain
     return max(plain, _certified.gpu_bytes(n, d, k) + _LABEL_FIXED_BYTES_OTHER)
 
@@ -1565,12 +1570,14 @@ def nearest_centroids(
         c_np = np.ascontiguousarray(centroids, dtype=np.float32)
         c = torch.from_numpy(c_np).to("cuda")
         out = np.empty((len(x), m), dtype=np.int64)
+        t = min(len(c_np), m + _TIE_EXTRA)
+        c_norm = _max_norm64(c_np)
         for begin in range(0, len(x), chunk):
             if check:
                 part = checked_rows(x[begin : begin + chunk], c_np.shape[1], what="x", offset=begin)
             else:
                 part = np.ascontiguousarray(x[begin : begin + chunk], dtype=np.float32)
-            out[begin : begin + len(part)] = _nearest_gpu_fp32(torch, part, c, c_np, m)
+            out[begin : begin + len(part)] = _nearest_gpu_ranked(torch, part, c, c_np, c_norm, m, t)
         return out
     faiss = faiss_module()
     c_np = np.ascontiguousarray(centroids, dtype=np.float32)
@@ -1578,24 +1585,220 @@ def nearest_centroids(
         x_np = np.ascontiguousarray(x, dtype=np.float32)
     if check:  # on the converted matrix: a sequence of rows is converted once
         check_rows(x_np, c_np.shape[1], what="x", one_thread=True)
-    _, idx = faiss.knn(
-        x_np,
-        c_np,
-        m,
-        metric=faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2,
-    )
-    return np.asarray(idx, dtype=np.int64)
+    if metric != "ip":
+        _, idx = faiss.knn(x_np, c_np, m, metric=faiss.METRIC_L2)
+        return np.asarray(idx, dtype=np.int64)
+    scores, idx = faiss.knn(x_np, c_np, min(len(c_np), m + _TIE_EXTRA), metric=faiss.METRIC_INNER_PRODUCT)
+    return rank_near_ties(x_np, c_np, np.asarray(idx, dtype=np.int64), scores, m)
 
 
-def _nearest_gpu_fp32(torch: Any, part: np.ndarray, c: Any, c_np: np.ndarray, m: int) -> np.ndarray:
-    """The ``m`` nearest centroids of FP32 rows by FP32 inner products on the GPU."""
+def _nearest_gpu_fp32(torch: Any, part: np.ndarray, c: Any, c_np: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
+    """The ``m`` nearest centroids of FP32 rows by FP32 inner products on the GPU, with their FP32 scores."""
     from emeans_core import _assign
 
     rows = torch.from_numpy(part).to("cuda")
     if fp32_matmul_reduced(torch):  # TF32 and the like: candidates from the product, ranked again in FP32
-        _, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
-        return np.asarray(ids, dtype=np.int64)
-    return np.asarray(torch.topk(rows @ c.T, m, dim=1).indices.cpu().numpy(), dtype=np.int64)
+        scores, ids = _assign.exact_top(torch, rows, c, m, spherical=True, centroids_np=c_np, rows_np=part)
+        return np.asarray(ids, dtype=np.int64), np.asarray(scores, dtype=np.float32)
+    top = torch.topk(rows @ c.T, m, dim=1)
+    return np.asarray(top.indices.cpu().numpy(), dtype=np.int64), top.values.cpu().numpy()
+
+
+def _max_norm64(a: np.ndarray) -> float:
+    return float(np.sqrt(np.einsum("ij,ij->i", a, a, dtype=np.float64).max())) if len(a) else 0.0
+
+
+def _nearest_gpu_ranked(
+    torch: Any, part: np.ndarray, c: Any, c_np: np.ndarray, c_norm: float, m: int, t: int
+) -> np.ndarray:
+    """``rank_near_ties`` of a GPU lookup, with the gaps checked on the GPU: only the rows to rank again (a few
+    percent) come back with their candidates."""
+    if fp32_matmul_reduced(torch) or t == 1:
+        ids, scores = _nearest_gpu_fp32(torch, part, c, c_np, t)
+        return rank_near_ties(part, c_np, ids, scores, m, c_norm)
+    k, d = c_np.shape
+    rows = torch.from_numpy(part).to("cuda")
+    top = torch.topk(rows @ c.T, t, dim=1)
+    s = top.values.double()
+    norms = torch.linalg.vector_norm(rows, dim=1).double() * 1.01  # as in rank_near_ties
+    margin = 2 * fp32_product_bound(d, norms, c_norm)
+    j = min(m, t - 1)
+    close = ((s[:, :j] - s[:, 1 : j + 1]) <= margin[:, None]).any(dim=1)
+    every = (s[:, m - 1] - s[:, t - 1] <= margin) if t < k else torch.zeros_like(close)
+    out: np.ndarray = np.asarray(top.indices[:, :m].cpu().numpy(), dtype=np.int64)
+    flagged = torch.nonzero(close | every).flatten()
+    if flagged.numel():
+        at = flagged.cpu().numpy()
+        _settle(
+            out,
+            part,
+            c_np,
+            top.indices[flagged].cpu().numpy().astype(np.int64),
+            s[flagged].cpu().numpy(),
+            m,
+            at,
+            every[flagged].cpu().numpy(),
+            norms[flagged].cpu().numpy(),
+            c_norm,
+        )
+    return out
+
+
+def fp32_product_bound(d: int, row_norms: np.ndarray, centroid_norm: float) -> np.ndarray:
+    """Bound on ``|FP32 inner product - exact inner product|`` of rows and a centroid, for any order of the FP32
+    sum: ``d`` roundings of 2^-24 of a sum of terms whose magnitudes add up to at most ``|x| |c|``
+    (Cauchy-Schwarz), plus ``d`` subnormal steps; doubled, as a margin for fused or reordered arithmetic."""
+    return 2.02 * (d * 2.0**-24 * row_norms * centroid_norm + d * 2.0**-126)
+
+
+def ranked_products(rows: np.ndarray, centroids: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """Float64 inner products of FP32 ``rows`` with their candidate ``centroids[ids]``, ``(n, t)``."""
+    n, t = ids.shape
+    return pair_products(rows, centroids, np.repeat(np.arange(n), t), ids.reshape(-1)).reshape(n, t)
+
+
+def pair_products(rows: np.ndarray, centroids: np.ndarray, row_of: np.ndarray, centroid_of: np.ndarray) -> np.ndarray:
+    """Float64 inner products of FP32 ``rows[row_of]`` with ``centroids[centroid_of]``, pair by pair: every
+    float64 product of the near-tie ranking comes from here. The same row and centroid give the same bits
+    whatever the batch and position (one contiguous sum over ``d`` per product, in a fixed order: tested). Pairs
+    go in chunks whose gathered float64 rows and centroids stay in cache (``_PAIR_BYTES``): memory does not grow
+    with the number of pairs, and only the centroids of the pairs are converted."""
+    d = rows.shape[1]
+    out = np.empty(len(row_of), dtype=np.float64)
+    step = max(16, _PAIR_BYTES // (16 * d))
+    for a in range(0, len(row_of), step):
+        r = rows[row_of[a : a + step]].astype(np.float64)
+        out[a : a + step] = np.einsum("nd,nd->n", r, centroids[centroid_of[a : a + step]].astype(np.float64))
+    return out
+
+
+def _by_score_then_id(ids: np.ndarray, scores: np.ndarray, m: int) -> np.ndarray:
+    order = np.lexsort((ids, -scores), axis=1)  # highest score first, equal scores by lowest centroid id
+    return np.take_along_axis(ids, order, axis=1)[:, :m]
+
+
+def rank_near_ties(
+    x: np.ndarray, centroids: np.ndarray, ids: np.ndarray, scores: np.ndarray, m: int, c_norm: float | None = None
+) -> np.ndarray:
+    """The ``m`` nearest of FP32 ``centroids`` by inner product, ranked by float64 products of the FP32 inputs,
+    equal products by lowest centroid id, from each row's ``t >= m`` FP32 candidates (``ids``, best first, with
+    their FP32 ``scores``). Where every gap down to the ``(m+1)``-th candidate exceeds twice the FP32 error bound,
+    the FP32 order is that order already. Rows with a closer gap are ranked again in float64; rows whose ``m``-th
+    candidate is that close to the last one (a centroid not fetched could belong) take every centroid. So the
+    result does not depend on the device, the path or the batch that found the candidates."""
+    n, t = ids.shape
+    k, d = centroids.shape
+    out = np.ascontiguousarray(ids[:, :m])
+    if n == 0 or t == 1:
+        return out
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    s = np.asarray(scores, dtype=np.float64)
+    if c_norm is None:
+        c_norm = _max_norm64(centroids)
+    # FP32 squared norms are within d * 2^-24 of the exact ones (relative): 1.01 covers it up to d = 160,000.
+    norms = np.sqrt(np.einsum("ij,ij->i", x, x).astype(np.float64)) * 1.01
+    margin = 2 * fp32_product_bound(d, norms, c_norm)
+    j = min(m, t - 1)
+    close = ((s[:, :j] - s[:, 1 : j + 1]) <= margin[:, None]).any(axis=1)
+    every = (s[:, m - 1] - s[:, t - 1] <= margin) if t < k else np.zeros(n, dtype=bool)
+    at = np.flatnonzero(close | every)
+    if at.size:
+        _settle(out, x, centroids, ids[at], s[at], m, at, every[at], norms[at], c_norm)
+    return out
+
+
+def _settle(
+    out: np.ndarray,
+    x: np.ndarray,
+    centroids: np.ndarray,
+    ids: np.ndarray,
+    scores: np.ndarray,
+    m: int,
+    at: np.ndarray,
+    every: np.ndarray,
+    norms: np.ndarray,
+    c_norm: float,
+) -> None:
+    """Rank rows ``at`` of ``out`` exactly from their FP32 candidates ``ids`` and ``scores``: within each run of
+    candidates closer than the margin (``_rank_runs``), or, where ``every``, among the centroids
+    ``_rank_among_all`` picks. All-zero rows have every product 0: their first ``m`` ids."""
+    zero = ~x[at].any(axis=1)
+    if zero.any():
+        out[at[zero]] = np.arange(m, dtype=np.int64)
+    margin = 2 * fp32_product_bound(centroids.shape[1], norms, c_norm)
+    redo = np.flatnonzero(~every & ~zero)
+    if redo.size:
+        out[at[redo]] = _rank_runs(x, at[redo], centroids, ids[redo], scores[redo], margin[redo], m)
+    brute = np.flatnonzero(every & ~zero)
+    if brute.size:
+        out[at[brute]] = _rank_among_all(x[at[brute]], centroids, m, margin[brute])
+
+
+def _rank_runs(
+    x: np.ndarray,
+    rows: np.ndarray,
+    centroids: np.ndarray,
+    ids: np.ndarray,
+    scores: np.ndarray,
+    margin: np.ndarray,
+    m: int,
+) -> np.ndarray:
+    """The first ``m`` of the candidates of rows ``rows`` of ``x`` (best first by FP32 ``scores``), ranked by
+    float64 products within each run of consecutive candidates whose FP32 gaps are at most ``margin``, equal ones
+    by lowest id. Candidates of different runs are more than twice the FP32 error apart: their FP32 order is exact.
+    Only the candidates of runs that start among the first ``m`` get float64 products."""
+    n, t = ids.shape
+    s = np.asarray(scores, dtype=np.float64)
+    tied = (s[:, :-1] - s[:, 1:]) <= margin[:, None]  # candidate j and j+1 in one run
+    pos = np.arange(t)
+    start = np.maximum.accumulate(np.where(np.hstack([np.ones((n, 1), bool), ~tied]), pos, 0), axis=1)
+    in_run = np.hstack([tied, np.zeros((n, 1), bool)]) | np.hstack([np.zeros((n, 1), bool), tied])
+    need = in_run & (start < m)
+    products = np.zeros((n, t), dtype=np.float64)
+    r, j = np.nonzero(need)
+    if r.size:
+        products[r, j] = pair_products(x, centroids, rows[r], ids[r, j])
+    order = np.lexsort((ids, -products, start), axis=1)
+    return np.take_along_axis(ids, order, axis=1)[:, :m]
+
+
+def _rank_among_all(rows: np.ndarray, centroids: np.ndarray, m: int, margin: np.ndarray) -> np.ndarray:
+    """``rank_near_ties`` for rows whose candidates may miss one: faiss picks ``m + 8`` FP32 candidates (not
+    numpy's BLAS, whose spinning threads slow the next faiss call), ranked by ``_rank_runs``. A row whose ``m``-th
+    candidate is still within the margin of the last (ties wider than ``m + 8`` centroids, as with many copies of
+    one centroid) is ranked by float64 products with every centroid, in blocks."""
+    k = len(centroids)
+    t = min(k, m + 8)
+    faiss = faiss_module()
+    scores, ids = faiss.knn(rows, centroids, t, metric=faiss.METRIC_INNER_PRODUCT)
+    ids = np.asarray(ids, dtype=np.int64)
+    s = scores.astype(np.float64)
+    wide = (s[:, m - 1] - s[:, t - 1] <= margin) if t < k else np.zeros(len(rows), dtype=bool)
+    out = np.empty((len(rows), m), dtype=np.int64)
+    keep = np.flatnonzero(~wide)
+    if keep.size:
+        out[keep] = _rank_runs(rows, keep, centroids, ids[keep], s[keep], margin[keep], m)
+    wide_rows = np.flatnonzero(wide)
+    if wide_rows.size:
+        out[wide_rows] = _rank_every(rows[wide_rows], centroids, m)
+    return out
+
+
+def _rank_every(rows: np.ndarray, centroids: np.ndarray, m: int) -> np.ndarray:
+    """The ``m`` best of every centroid by float64 products, equal ones by lowest id, in blocks of centroids
+    (``ranked_products`` bounds the memory): the best so far are merged with each block."""
+    n, k = len(rows), len(centroids)
+    block = max(m, min(k, _TIE_BYTES // (8 * max(1, n))))
+    best_ids = np.empty((n, 0), dtype=np.int64)
+    best = np.empty((n, 0), dtype=np.float64)
+    for b in range(0, k, block):
+        ids = np.broadcast_to(np.arange(b, min(k, b + block), dtype=np.int64), (n, min(k, b + block) - b))
+        all_ids = np.hstack([best_ids, ids])
+        all_p = np.hstack([best, ranked_products(rows, centroids, np.ascontiguousarray(ids))])
+        order = np.lexsort((all_ids, -all_p), axis=1)[:, :m]
+        best_ids = np.take_along_axis(all_ids, order, axis=1)
+        best = np.take_along_axis(all_p, order, axis=1)
+    return best_ids
 
 
 def _nearest_certified(x: Any, centroids: np.ndarray, m: int, *, chunk: int, check: bool) -> np.ndarray | None:
@@ -1604,7 +1807,7 @@ def _nearest_certified(x: Any, centroids: np.ndarray, m: int, *, chunk: int, che
     from emeans_core import _certified
 
     torch = _torch()
-    if torch is None or not _certified.usable(torch, len(x), len(centroids), m):
+    if torch is None or not _certified.usable(torch, len(x), len(centroids), m, np.shape(centroids)[1]):
         return None
     c_np = np.ascontiguousarray(centroids, dtype=np.float32)
     d = c_np.shape[1]
@@ -1626,7 +1829,8 @@ def _nearest_certified(x: Any, centroids: np.ndarray, m: int, *, chunk: int, che
         nonlocal c
         if c is None:
             c = torch.from_numpy(c_np).to("cuda")
-        return _nearest_gpu_fp32(torch, part, c, c_np, count)
+        ids, scores = _nearest_gpu_fp32(torch, part, c, c_np, min(len(c_np), count + _TIE_EXTRA))
+        return rank_near_ties(part, c_np, ids, scores, count)
 
     try:
         return _certified.nearest(torch, x, c_np, m, rows_of, fallback)
