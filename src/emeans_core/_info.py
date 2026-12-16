@@ -34,9 +34,10 @@ def nearest_centroids(
     ``metric="l2"``: smallest Euclidean distance. A GPU ``device`` (``"gpu"``, ``"rocm"``, or
     ``"cuda"``, deprecated on an AMD GPU) runs ``"ip"`` on the GPU through torch (``RuntimeError``
     when no GPU of that kind is usable); ``"l2"`` always runs on the CPU (faiss).
-    ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: much faster on
-    large inputs, but rows whose nearest centroids are near-ties can get them in another order or
-    get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
+    ``precision="fp16"`` (a GPU ``device`` and ``"ip"`` only) scores in float16: faster where its own kernel runs
+    (smaller inputs, or ``m`` above 4: large ones with ``m`` up to 4 take the exact certified path in both
+    precisions on ROCm with Triton), but rows whose nearest centroids are near-ties can get them in another order
+    or get another one. Meant for blocking, where the pairs are checked again in FP32. Rows and
     centroids must be finite and of the same dimension (``ValueError`` otherwise). Without rows, the result is
     empty.
 

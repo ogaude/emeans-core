@@ -7,6 +7,11 @@ the minor version.
 
 ## [Unreleased]
 
+- **Docs**: `nearest_centroids(precision="fp16")` was described as much faster on large inputs; large inputs with `m`
+  up to 4 take the certified path in both precisions on ROCm with Triton, at the same cost. API.md now gives where
+  FP16 is faster, with measured figures, and how many rows got other clusters there. The CPU fallback of an FP16
+  lookup stays FP32, as documented: an exact ranking of FP16 candidates was slower than the FP32 lookup itself.
+
 - **Docs**: README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
   warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
   start-up.
