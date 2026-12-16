@@ -323,7 +323,8 @@ list.
   - `blocking=(labels, centroids)` uses a blocking computed by the caller as it is: no e-means, no
     re-splitting, centroids in the space clustering would use, neighbour clusters chosen from them. The
     check's device follows the rule of `exact=True`, with `n × k` as the work; from 0.2.10 the neighbour
-    clusters are looked up on that device too (before, always on the CPU).
+    clusters are looked up on that device too, or on the CPU when that is over the GPU memory budget or fails
+    (before, always on the CPU; `info["neighbor_device"]` says where).
 - **Exact or blocked?** Clustering costs more than it saves on smaller inputs, on the GPU above all. Measured on one machine
   (RX 9060 XT; synthetic rows, d=384, threshold 0.92; medians of three runs with their range, where
   [BENCHMARKS.md](https://github.com/ogaude/emeans-core/blob/main/BENCHMARKS.md) shows the last run only):

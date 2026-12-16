@@ -9,7 +9,18 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from emeans_core import PairGroups, _backend, _dedup, _pairs, connected_pairs, dedup, find_probes, fit, match_external
+from emeans_core import (
+    PairGroups,
+    ReferenceVectors,
+    _backend,
+    _dedup,
+    _pairs,
+    connected_pairs,
+    dedup,
+    find_probes,
+    fit,
+    match_external,
+)
 from emeans_core._vectors import UNIT_TOLERANCE, checked_unit, l2_normalize
 from tests.conftest import blobs, near_duplicates
 
@@ -1018,18 +1029,32 @@ def test_dedup_blocking_looks_up_on_the_gpu_of_its_check(monkeypatch: pytest.Mon
     x = blobs(3, 20)
     blocking = (np.repeat([0, 1, 2], 20), x[::20])
     want = dedup(x, blocking=blocking, device="cpu")
+    assert want.info["neighbor_device"] == "cpu"
     seen = _lookups(monkeypatch)
-    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: "over budget")
-    over = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)
-    assert seen == [None]  # refused: the CPU looks up and checks
-    assert (over.info["check_device"], over.info["check_fallback_code"]) == ("cpu", "gpu_memory")
-    assert [d.index for d in over.drops] == [d.index for d in want.drops]
+    budgets: list[Any] = []
+
+    def refuse_lookup(step: str, need: Any, budget: Any, op: str = "dedup") -> str | None:
+        if "neighbour" in step:
+            budgets.append(budget)
+            return "over budget; used the CPU"
+        return None
+
+    monkeypatch.setattr(_backend, "check_memory_refusal", refuse_lookup)
+    # strict and no CPU fallback: the lookup still goes to the CPU instead of raising, as before 0.2.10
+    over = dedup(x, blocking=blocking, device="gpu", gpu_memory_strict=True, cpu_fallback=False)
+    assert seen == [None]
+    assert [(b.allow_cpu, b.strict) for b in budgets] == [(True, False)]
+    assert over.info["neighbor_device"] == "cpu"
+    assert over.info["neighbor_fallback_reason"] == "over budget; used the CPU"
+    assert [(d.index, d.kept_index) for d in over.drops] == [(d.index, d.kept_index) for d in want.drops]
     monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
     seen.clear()
-    dedup(x, blocking=blocking, device="gpu")  # the check itself may fall back without a real GPU
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)  # the check may fall back without a GPU
     assert seen == ["gpu"]
+    assert got.info["neighbor_device"] == "gpu"
+    assert "neighbor_fallback_reason" not in got.info
     seen.clear()
-    assert dedup(x, blocking=blocking, device="cpu").info["check_device"] == "cpu"
+    assert dedup(x, blocking=blocking, device="cpu").info["neighbor_device"] == "cpu"
     assert seen == [None]
 
 
@@ -1039,12 +1064,43 @@ def test_dedup_blocking_gpu_lookup_failure_uses_the_cpu(monkeypatch: pytest.Monk
     want = dedup(x, blocking=blocking, device="cpu")
     monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
     seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
-    got = dedup(x, blocking=blocking, device="gpu")
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True)
     assert seen == ["gpu", None]
-    assert got.info["check_device"] == "cpu"
-    assert got.info["check_fallback_code"] == "gpu_error"
-    assert "invalid device function" in got.info["check_fallback_reason"]
+    assert got.info["neighbor_device"] == "cpu"
+    assert "invalid device function" in got.info["neighbor_fallback_reason"]
     assert [(d.index, d.kept_index) for d in got.drops] == [(d.index, d.kept_index) for d in want.drops]
+
+
+def test_dedup_blocking_reference_rows_use_the_lookup_device(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    blocking = (np.repeat([0, 1, 2], 20), x[::20])
+    reference = ReferenceVectors(x[:5].copy(), [f"r{i}" for i in range(5)])
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch)
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", "gpu"]  # the rows' neighbour clusters, then the reference rows' clusters
+    assert set(range(5)) <= {d.index for d in got.drops if d.reference_id}  # blobs rows are near-copies too
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, blocking=blocking, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", None, None]  # the rows' lookup fell back: the references follow it to the CPU
+    assert got.info["neighbor_device"] == "cpu"
+
+
+@pytest.mark.gpu
+def test_dedup_blocking_finds_reference_copies_among_near_tied_clusters() -> None:
+    """A reference copy of a row is in one of the row's compared clusters: both are looked up on the GPU."""
+    rng = np.random.default_rng(3)
+    half = rng.standard_normal((16, 32))
+    centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)  # near-tied
+    x = (centroids[rng.integers(0, 16, 4000)] + 0.05 * rng.standard_normal((4000, 32))).astype(np.float32)
+    labels = rng.integers(0, 32, 4000)  # given labels need not be the nearest centroid
+    reference = ReferenceVectors(x.copy(), [str(i) for i in range(4000)])
+    for neighbor_clusters in (1, 2):
+        got = dedup(
+            x, blocking=(labels, centroids), device="gpu", reference=reference, neighbor_clusters=neighbor_clusters
+        )
+        assert got.info["neighbor_device"] == "gpu"
+        assert sorted(d.index for d in got.drops if d.reference_id is not None) == list(range(4000))
 
 
 # --- centroids of extreme norms ---

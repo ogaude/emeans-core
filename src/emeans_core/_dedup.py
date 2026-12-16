@@ -373,7 +373,8 @@ def dedup(
             ``(k, d)`` centroids, in the space clustering would use (normalised rows unless
             ``normalize=False``). e-means and re-splitting are skipped; neighbour clusters come
             from these centroids. The check device follows the ``exact`` rule with ``n * k``; from 0.2.10 the
-            neighbour clusters are looked up on that device too (before, always on the CPU).
+            neighbour clusters are looked up on that device too, or on the CPU when that GPU lookup is over the
+            memory budget or fails (``info["neighbor_device"]``; before, always on the CPU).
         grouping: ``"leader"`` (default): a row drops when a kept earlier row is similar enough.
             ``"components"``: every pair at or above ``threshold`` (within the blocking) joins one
             group, which keeps its earliest row (a reference row first); see the README.
@@ -768,9 +769,41 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
 ) -> np.ndarray:
-    # A given blocking has no clustering backend: its lookup runs where the check runs, as in connected_pairs.
-    gpu = backend == "gpu" or (info.get("blocking") == "given" and info.get("check_device") == "gpu")
-    return _find_probes(unit, labels, centroids, s.neighbor_clusters, gpu, _memory_budget(s), info)
+    if info.get("blocking") != "given":
+        return _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+    # A given blocking has no clustering backend: its lookup runs on the check's device. Unlike connected_pairs, a
+    # lookup over the memory budget or failing on the GPU runs on the CPU alone (as it always did before 0.2.10):
+    # the check keeps its device, its fallback rules and its own (smaller) memory bound.
+    gpu = info.get("check_device") == "gpu"
+    lookup: dict[str, Any] = {}
+    budget = _backend.MemoryBudget(float(s.gpu_memory_fraction), True, False)
+    probes = _find_probes(unit, labels, centroids, s.neighbor_clusters, gpu, budget, lookup)
+    info["neighbor_device"] = "gpu" if gpu and "check_fallback_code" not in lookup else "cpu"
+    if "check_fallback_reason" in lookup:
+        info["neighbor_fallback_reason"] = lookup["check_fallback_reason"]
+    return probes
+
+
+def _reference_labels(s: _Settings, ref_x: np.ndarray, centroids: np.ndarray, info: dict[str, Any]) -> np.ndarray:
+    """Each reference row's nearest centroid by cosine, on the device of the rows' neighbour-cluster lookup with a
+    given blocking (so near-tied clusters are ranked alike), else on the CPU."""
+    if info.get("neighbor_device") == "gpu" and len(ref_x):
+        n, d = ref_x.shape
+        refused = _backend.check_memory_refusal(
+            "the reference lookup",
+            lambda torch: _backend.lookup_bytes(torch, n, d, len(centroids), 1),
+            _backend.MemoryBudget(float(s.gpu_memory_fraction), True, False),
+        )
+        if refused is None:
+            try:
+                return _backend.nearest_centroids(ref_x, centroids, 1, backend="gpu")[:, 0]
+            except Exception as error:  # the CPU labels them; near-tied clusters can then differ from the rows'
+                _backend.warn_once(
+                    "gpu-reference-lookup", "GPU lookup of the reference rows failed (%s); using the CPU", error
+                )
+            _backend.release_gpu_memory()
+        info["neighbor_fallback_reason"] = refused or "the GPU lookup of the reference rows failed; used the CPU"
+    return _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
 
 
 def unit_centroids(space: np.ndarray) -> np.ndarray:
@@ -999,7 +1032,7 @@ def _analyse(
     if found is not None and isinstance(s.reference, ReferenceVectors):
         ref_raw, ref_x = found
         if s.normalize:
-            ref_labels = _backend.nearest_centroids(ref_x, centroids, 1)[:, 0]
+            ref_labels = _reference_labels(s, ref_x, centroids, info)
         else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
             ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
         ref_ids = list(s.reference.ids)
