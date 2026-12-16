@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from typing import Any, Literal
 
@@ -994,9 +995,10 @@ def test_dedup_blocking_probes_follow_the_check_device(
     used: list[np.ndarray] = []
     probes = _dedup._probes
 
-    def spy(*args: Any, **kwargs: Any) -> np.ndarray:
-        used.append(probes(*args, **kwargs).copy())
-        return used[-1]
+    def spy(*args: Any, **kwargs: Any) -> tuple[np.ndarray, bool]:
+        got, on_gpu = probes(*args, **kwargs)
+        used.append(got.copy())
+        return got, on_gpu
 
     monkeypatch.setattr(_dedup, "_probes", spy)
     report = _dedup.dedup(x, blocking=(labels, centroids), device=device)
@@ -1086,21 +1088,42 @@ def test_dedup_blocking_reference_rows_use_the_lookup_device(monkeypatch: pytest
     assert got.info["neighbor_device"] == "cpu"
 
 
+def test_dedup_clustered_on_the_gpu_files_reference_rows_there(monkeypatch: pytest.MonkeyPatch, fake_gpu: None) -> None:
+    x = blobs(3, 20)
+    reference = ReferenceVectors(x[:5].copy(), [f"r{i}" for i in range(5)])
+    real_fit = _dedup._fit
+
+    def gpu_fit(s: Any, data: np.ndarray, k: int, seed: int, warned: Any = ()) -> Any:
+        return dataclasses.replace(real_fit(dataclasses.replace(s, device="cpu"), data, k, seed, warned), backend="gpu")
+
+    monkeypatch.setattr(_dedup, "_fit", gpu_fit)
+    monkeypatch.setattr(_backend, "check_memory_refusal", lambda *args: None)
+    seen = _lookups(monkeypatch)
+    dedup(x, num_clusters=3, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", "gpu"]  # the rows' neighbour clusters, then the reference rows'
+    seen = _lookups(monkeypatch, RuntimeError("HIP error: invalid device function"))
+    got = dedup(x, num_clusters=3, device="gpu", cpu_fallback=True, reference=reference)
+    assert seen == ["gpu", None, None]  # the rows' lookup fell back: the references follow it to the CPU
+    assert got.info["check_device"] == "cpu"
+
+
 @pytest.mark.gpu
-def test_dedup_blocking_finds_reference_copies_among_near_tied_clusters() -> None:
-    """A reference copy of a row is in one of the row's compared clusters: both are looked up on the GPU."""
+@pytest.mark.parametrize("path", ["given", "clustered"])
+def test_dedup_finds_reference_copies_when_both_near_tied_clusters_are_compared(path: str) -> None:
+    """Pairs of centroids within FP32 rounding of each other: with 2 neighbour clusters, both of a pair are compared,
+    so every row meets its own reference copy, whichever of the pair each lookup ranks first. (With 1 neighbour
+    cluster, lookups of different shapes rank such pairs differently, on any device: copies can be missed.)"""
     rng = np.random.default_rng(3)
     half = rng.standard_normal((16, 32))
-    centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)  # near-tied
+    centroids = np.vstack([half, half + 1e-7 * rng.standard_normal(half.shape)]).astype(np.float32)
     x = (centroids[rng.integers(0, 16, 4000)] + 0.05 * rng.standard_normal((4000, 32))).astype(np.float32)
-    labels = rng.integers(0, 32, 4000)  # given labels need not be the nearest centroid
-    reference = ReferenceVectors(x.copy(), [str(i) for i in range(4000)])
-    for neighbor_clusters in (1, 2):
-        got = dedup(
-            x, blocking=(labels, centroids), device="gpu", reference=reference, neighbor_clusters=neighbor_clusters
-        )
-        assert got.info["neighbor_device"] == "gpu"
-        assert sorted(d.index for d in got.drops if d.reference_id is not None) == list(range(4000))
+    copies = np.arange(0, 4000, 7)  # fewer reference rows than rows: another lookup shape
+    reference = ReferenceVectors(x[copies].copy(), [str(i) for i in copies])
+    given = {"blocking": (rng.integers(0, 32, 4000), centroids)} if path == "given" else {"num_clusters": 32}
+    got = dedup(x, device="gpu", reference=reference, neighbor_clusters=2, threshold=0.9999, **given)
+    assert got.info["check_device"] == "gpu"
+    own = {d.index for d in got.drops if d.reference_id == str(d.index)}  # rows absorbed by their own copy
+    assert own == set(copies.tolist())
 
 
 # --- centroids of extreme norms ---

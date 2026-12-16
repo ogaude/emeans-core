@@ -278,8 +278,9 @@ Within 0.2, these releases can change the results of an unchanged call:
   the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
   rows is `partner`.
 - **0.2.10** (not released yet): `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
-  there, as `connected_pairs` does, so a row whose nearest clusters are within rounding of each other can get
-  another of them, which can change which rows drop.
+  there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
+  the rows' clusters came from it, so a row or reference row whose nearest clusters are within rounding of each
+  other can get another of them, which can change which rows drop.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have

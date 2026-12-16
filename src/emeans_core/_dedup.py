@@ -768,9 +768,12 @@ def _check_blocking(blocking: tuple[Any, Any], shape: tuple[int, ...]) -> tuple[
 
 def _probes(
     s: _Settings, unit: np.ndarray, labels: np.ndarray, centroids: np.ndarray, backend: str, info: dict[str, Any]
-) -> np.ndarray:
+) -> tuple[np.ndarray, bool]:
+    """The rows' probes, and whether the rows' clusters came from the GPU (the reference rows follow it)."""
     if info.get("blocking") != "given":
-        return _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+        had = "check_fallback_code" in info
+        probes = _find_probes(unit, labels, centroids, s.neighbor_clusters, backend == "gpu", _memory_budget(s), info)
+        return probes, backend == "gpu" and (had or "check_fallback_code" not in info)
     # A given blocking has no clustering backend: its lookup runs on the check's device. Unlike connected_pairs, a
     # lookup over the memory budget or failing on the GPU runs on the CPU alone (as it always did before 0.2.10):
     # the check keeps its device, its fallback rules and its own (smaller) memory bound.
@@ -781,14 +784,16 @@ def _probes(
     info["neighbor_device"] = "gpu" if gpu and "check_fallback_code" not in lookup else "cpu"
     if "check_fallback_reason" in lookup:
         info["neighbor_fallback_reason"] = lookup["check_fallback_reason"]
-    return probes
+    return probes, info["neighbor_device"] == "gpu"
 
 
-def _reference_labels(s: _Settings, ref_x: np.ndarray, centroids: np.ndarray, info: dict[str, Any]) -> np.ndarray:
-    """Each reference row's nearest centroid by cosine, on the device of the rows' neighbour-cluster lookup with a
-    given blocking, else on the CPU. Not the same call as the rows' lookup: it covers other rows and can take another
-    GPU path (certified or FP32 products), so a tie within FP32 rounding can still be ranked differently."""
-    if info.get("neighbor_device") == "gpu" and len(ref_x):
+def _reference_labels(
+    s: _Settings, ref_x: np.ndarray, centroids: np.ndarray, gpu: bool, info: dict[str, Any]
+) -> np.ndarray:
+    """Each reference row's nearest centroid by cosine, on the GPU when the rows' clusters came from it (``gpu``),
+    else on the CPU. Not the same call as the rows' lookup: it covers other rows and can take another GPU path
+    (certified or FP32 products), so a tie within FP32 rounding can still be ranked differently."""
+    if gpu and len(ref_x):
         n, d = ref_x.shape
         refused = _backend.check_memory_refusal(
             "the reference lookup",
@@ -1024,7 +1029,7 @@ def _analyse(
     if s.normalize:
         raw = unit  # the raw copy is no longer needed: free it early on large batches
     labels, centroids, space, backend, info = _block(s, unit, raw)
-    probes = _probes(s, unit, labels, centroids, backend, info)
+    probes, rows_on_gpu = _probes(s, unit, labels, centroids, backend, info)
     ref_x = ref_labels = None
     ref_ids: Sequence[str] = []
     found = (
@@ -1033,7 +1038,7 @@ def _analyse(
     if found is not None and isinstance(s.reference, ReferenceVectors):
         ref_raw, ref_x = found
         if s.normalize:
-            ref_labels = _reference_labels(s, ref_x, centroids, info)
+            ref_labels = _reference_labels(s, ref_x, centroids, rows_on_gpu, info)
         else:  # input rows were labelled by L2 on raw vectors: file reference rows the same way
             ref_labels = _backend.nearest_centroids(ref_raw, space, 1, metric="l2")[:, 0]
         ref_ids = list(s.reference.ids)
