@@ -354,10 +354,12 @@ def dedup(
             per run from ``device`` and ``gpu_threshold``).
         gpu_memory_fraction: Share of the free GPU memory a clustering run (see ``fit``), the duplicate
             check or its neighbour-cluster lookup may need. Over it, the step goes to the CPU when
-            ``cpu_fallback`` allows it.
+            ``cpu_fallback`` allows it (from 0.2.10 the lookup of a given ``blocking`` or of ``reference`` rows
+            always goes to the CPU alone: ``info["neighbor_fallback_reason"]``).
         gpu_memory_strict: Raise ``GpuMemoryError`` when one of them (a re-split included) needs more
-            than that and may not use the CPU, instead of running on the GPU anyway. A check that fails
-            once started is still redone on the CPU (but see ``cpu_fallback`` on host memory).
+            than that and may not use the CPU, instead of running on the GPU anyway (the lookup of a given
+            ``blocking`` or of ``reference`` rows never raises). A check that fails once started is still redone
+            on the CPU (but see ``cpu_fallback`` on host memory).
         tie_break: Which kept row a duplicate is reported against when several are exactly as
             similar: ``"probe"`` (default) the one in the row's nearest probed cluster, then the
             earliest; ``"index"`` the earliest in keep order, reference rows first (with
@@ -791,8 +793,9 @@ def _reference_labels(
     s: _Settings, ref_x: np.ndarray, centroids: np.ndarray, gpu: bool, info: dict[str, Any]
 ) -> np.ndarray:
     """Each reference row's nearest centroid by cosine, on the GPU when the rows' clusters came from it (``gpu``),
-    else on the CPU. Not the same call as the rows' lookup: it covers other rows and can take another GPU path
-    (certified or FP32 products), so a tie within FP32 rounding can still be ranked differently."""
+    else on the CPU. Not the same call as the rows' lookup (it covers other rows and can take another GPU path), but
+    every FP32 path ranks near-ties alike (``_backend.rank_near_ties``), so a reference copy of a row gets its
+    cluster."""
     if gpu and len(ref_x):
         n, d = ref_x.shape
         refused = _backend.check_memory_refusal(
@@ -803,7 +806,7 @@ def _reference_labels(
         if refused is None:
             try:
                 return _backend.nearest_centroids(ref_x, centroids, 1, backend="gpu")[:, 0]
-            except Exception as error:  # the CPU labels them; near-tied clusters can then differ from the rows'
+            except Exception as error:  # the CPU labels them, with the same ranking
                 _backend.warn_once(
                     "gpu-reference-lookup", "GPU lookup of the reference rows failed (%s); using the CPU", error
                 )
@@ -902,9 +905,10 @@ def find_probes(
     (``connected_pairs`` defaults to ``device="auto"``: pass the same device to both). ``types`` are not
     applied: ``connected_pairs`` splits the clusters by type after this lookup. Unlike
     ``nearest_centroids``, a GPU lookup that fails runs on the CPU, as in ``connected_pairs``: with one warning
-    per process for each kind of failure, and a log record at INFO level each time (near-tied clusters can
-    then differ from a GPU lookup's). One whose memory estimate exceeds the free GPU memory is still tried on the GPU,
-    as ``connected_pairs`` does with a GPU ``device``.
+    per process for each kind of failure, and a log record at INFO level each time (with ``precision="fp16"``,
+    near-tied clusters can then differ from a GPU lookup's; FP32 lookups give the same ones). One whose memory
+    estimate exceeds the free GPU memory is still tried on the GPU, as ``connected_pairs`` does with a GPU
+    ``device``.
     """
     gpu = device in _backend.GPU_DEVICES
     if device != "cpu" and not gpu:
