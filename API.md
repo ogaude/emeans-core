@@ -452,7 +452,11 @@ fall within the rounding bound of a neighbour, and each takes a float64 product 
 lookups of `dedup` and `connected_pairs` use `neighbor_clusters + 1`, so 3 by default) a lookup of 100,000 x 768 rows
 and 316 centroids took 60 ms instead of 32 on an RX 9060 XT (273 instead of 199 on the CPU). With many neighbours, as
 when routing search queries to clusters, it costs more: for 20,000 x 384 rows and 500 centroids, 0.09 s at `m = 20`,
-0.34 s at `m = 100` and 1.9 s at `m = 499`, where the FP32 lookup alone took 0.04, 0.07 and 0.10 s.
+0.34 s at `m = 100` and 1.9 s at `m = 499`, where the FP32 lookup alone took 0.04, 0.07 and 0.10 s. From 0.2.10 a CPU
+lookup with `"ip"` of `n × k × d >= 9e8` and at least 12,000 rows (or `n × k × d >= 1e10`) runs in chunks over
+threads started for the call (one per core the process may use, at most faiss's thread count in the calling thread and
+`OMP_THREAD_LIMIT`; see the README's notes on threads), with the same result. The lookups of `dedup`, `find_probes`
+and `connected_pairs` do not: no gain was measured on whole calls.
 `precision="fp16"` (a GPU device and `"ip"` only) scores in float16: much faster on large
 inputs, but rows whose nearest centroids are near-ties can get them in another order, or another
 one; meant for blocking, where pairs are checked again in FP32. Since 0.2.5, on ROCm with Triton (shipped with

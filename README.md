@@ -519,6 +519,19 @@ list.
 - CPU fits with `n × k × d <= 2e8` run faiss single-threaded, scoped to the calling thread: OpenMP
   start-up dominates fits of up to about a thousand rows; for larger fits up to that limit, see the
   threads table of BENCHMARKS.md.
+- From 0.2.10, `nearest_centroids` on the CPU with `"ip"` runs lookups of `n × k × d >= 9e8` with at least 12,000 rows
+  (or `n × k × d >= 1e10`) in chunks of 512 rows (when there are at least as many chunks as threads) by the calling
+  thread and threads started for the call, one per core the process may use, each running faiss on one thread: a core
+  that finishes takes the next chunk, where faiss splits the work evenly and waits for the slowest core. On an Intel
+  Core Ultra 5 225 (6 performance and 4 efficiency cores), `nearest_centroids` took 169 ms instead of 237 for 100,000
+  × 768 rows and 316 centroids, and 1.6 s instead of 2.3 for 500,000 × 768 rows and 707. The lookups of `dedup`,
+  `find_probes` and `connected_pairs` keep one faiss call: in a CPU `dedup` of 100,000 × 768 rows sharing made them
+  take 155 to 187 ms instead of 241 to 261, within the variation of the whole call (2.7 to 4.7 s), so no gain was
+  measured. Limited to its 6 performance cores the lookups took 10 to 38% less, to its 4 efficiency cores about as
+  long (-6 to +3%). The results are the same: near-ties are ranked again in float64. Setting faiss to one thread in
+  the calling thread (`faiss.omp_set_num_threads(1)`) turns this off; more threads than faiss's setting or
+  `OMP_THREAD_LIMIT` are not used. An error in one chunk, or an interrupt, stops the other threads after their current
+  chunk. L2 lookups and training keep faiss's own threads.
 - **Import faiss before torch** if your application uses both: torch and faiss each load their own OpenMP
   runtime, and `import faiss` before `import torch` avoided the slowdown below.
   - Speed: when torch was imported first, CPU fits of 500 to 5,000 rows after the first one took 1.25 to

@@ -42,6 +42,14 @@ the minor version.
   and 316 centroids with 3 neighbours (240 instead of 171 on the CPU). The cost grows with `m`: `nearest_centroids`
   with many neighbours (20,000 x 384 rows, 500 centroids) took 0.09 s at `m = 20`, 0.34 s at `m = 100` and 1.9 s at
   `m = 499`, against 0.04, 0.07 and 0.10 s for the FP32 lookup alone. All-zero rows take the lowest ids directly.
+- `nearest_centroids` on the CPU with `"ip"` runs lookups of `n × k × d >= 9e8` with at least 12,000 rows (or
+  `n × k × d >= 1e10`) in chunks of 512 rows by the calling thread and threads started for the call, one per core the
+  process may use (at most faiss's thread count in the calling thread and `OMP_THREAD_LIMIT`), each running faiss on
+  one thread, with the same results. On an Intel Core Ultra 5 225 (6 performance and 4 efficiency cores),
+  `nearest_centroids` took 29 to 31% less from 20,000 rows (169 ms instead of 237 for 100,000 × 768 rows and 316
+  centroids); the lookups of `dedup`, `find_probes` and `connected_pairs` keep one faiss call (in a CPU `dedup` of
+  100,000 × 768 rows, sharing them saved about 80 ms, within the variation of the whole call). On its 6 performance
+  cores alone 10 to 38% less, on its 4 efficiency cores alone about as long.
 - The certified GPU lookup is used from `n × k × d` of 3e9 multiply-adds (5e11 for one neighbour) instead of `n × k`
   of 2^27: with exact ranking on both paths it was faster from there (13 ms instead of 15 for 20,000 x 768 rows and
   316 centroids, 70 instead of 126 for 100,000 x 768 and 2,000).
