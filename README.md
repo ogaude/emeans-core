@@ -20,7 +20,7 @@ It offers:
 - `fit` and `nearest_centroids`: e-means clustering and nearest-centroid assignment.
 - GPU selection with a fallback to the CPU, and a report of how each run went.
 
-Status: alpha (0.2.9). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
+Status: alpha (0.2.10). While in 0.x, a minor version can break the API (see [Versioning](#versioning)). The
 [CHANGELOG](https://github.com/ogaude/emeans-core/blob/main/CHANGELOG.md) says what each release changes.
 
 ## Install
@@ -246,6 +246,7 @@ Semantic versioning, and while in 0.x a breaking change bumps the minor version.
 | `>=0.2.7` | a warning each time `fit` replaces a failed or over-budget GPU run with a CPU run |
 | `>=0.2.8` | `fit(on_cpu_fallback=...)`, `info["check_fallback_code"]` also for `device="auto"` without a usable GPU (checks without clustering) |
 | `>=0.2.9` | faiss-cpu 1.16.1; faster k-means++ seeding from `n × k = 5e5`, CPU lookups and `connected_pairs` (no new API) |
+| `>=0.2.10` | `info["neighbor_device"]`, `info["neighbor_fallback_reason"]` in `dedup`; the same neighbour clusters on every device; faster GPU `dedup(blocking=...)`, CPU `nearest_centroids` and first GPU fit |
 
 Within 0.2, these releases can change the results of an unchanged call:
 
@@ -277,14 +278,18 @@ Within 0.2, these releases can change the results of an unchanged call:
   the CPU, `connected_pairs` without `blocking` and `types` on at least 10,000 rows of more than 384 dimensions finds
   the same pairs and groups, but similarities can differ in their last bits, and with them which of two nearly tied
   rows is `partner`.
-- **0.2.10** (not released yet): `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
+- **0.2.10**: `dedup(blocking=...)` looks up neighbour clusters on the GPU when its check runs
   there, as `connected_pairs` does, and `dedup(reference=...)` places reference rows in their cluster on the GPU when
   the rows' clusters came from it. Neighbour-cluster lookups (`nearest_centroids` in FP32, `find_probes`, the lookups
   of `dedup` and `connected_pairs`) now rank clusters within FP32 rounding of each other by float64 products, equal
   ones by lowest cluster id, on every device: a row whose nearest clusters are that close can get another of them,
   which can change which rows drop or which kept row a drop is reported against (in the strict comparison with
   emeans-langchain 0.1.1, 6 of 5,998 drops of a tight pile in 4 clusters got another kept row and similarity),
-  and from then on gets the same ones on the CPU and the GPU.
+  and from then on gets the same ones on the CPU and the GPU. With `precision="fp16"` (`nearest_centroids`,
+  `find_probes`) and `connected_pairs(neighbor_precision="fp16")`, the certified path on ROCm with Triton now applies
+  from `n × k × d = 3e9` multiply-adds (5e11 for one neighbour) instead of `n × k = 2^27`: lookups that move onto it
+  get the exact ranking, those that leave it (one neighbour, or fewer than 23 dimensions) the float16 kernel's, in
+  which nearly tied clusters can swap.
 
 **0.2.8** changes no result, but a report: on a machine without a usable GPU, large checks without clustering
 (`dedup(exact=True)`, `dedup(blocking=...)` and `connected_pairs`) with `device="auto"` now have

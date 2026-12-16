@@ -773,7 +773,7 @@ remembered GPU probe outcomes (for tests, or after a driver change).
 
 ### `__version__`
 
-The installed emeans-core version, e.g. `"0.2.9"`.
+The installed emeans-core version, e.g. `"0.2.10"`.
 
 ### `emeans_core.env`
 

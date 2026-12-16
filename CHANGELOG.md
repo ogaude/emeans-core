@@ -7,19 +7,7 @@ the minor version.
 
 ## [Unreleased]
 
-- **Docs**: `nearest_centroids(precision="fp16")` was described as much faster on large inputs; large inputs with `m`
-  up to 4 take the certified path in both precisions on ROCm with Triton, at the same cost. API.md now gives where
-  FP16 is faster, with measured figures, and how many rows got other clusters there. The CPU fallback of an FP16
-  lookup stays FP32, as documented: an exact ranking of FP16 candidates was slower than the FP32 lookup itself.
-
-- **Docs**: README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
-  warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
-  start-up.
-
-- **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
-  spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1,804 ms instead
-  of 2,028 (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
-  `select_backend` alone still probes both. Results are unchanged.
+## [0.2.10] - 2026-12-16
 
 ### Changed
 
@@ -68,6 +56,21 @@ the minor version.
 - The certified GPU lookup is used from `n × k × d` of 3e9 multiply-adds (5e11 for one neighbour) instead of `n × k`
   of 2^27: with exact ranking on both paths it was faster from there (13 ms instead of 15 for 20,000 x 768 rows and
   316 centroids, 70 instead of 126 for 100,000 x 768 and 2,000).
+
+- **First GPU fit 0.22 s faster**: `fit` (and the calls that cluster through it) now probes each GPU rung only in the
+  spherical mode of its run, not in both. A first GPU fit of 10,000 × 384 rows into 100 clusters took 1,804 ms instead
+  of 2,028 (medians of four fresh processes, RX 9060 XT). A later run in the other mode probes that mode then;
+  `select_backend` alone still probes both. Results are unchanged.
+
+### Documentation
+
+- `nearest_centroids(precision="fp16")` was described as much faster on large inputs; large inputs with `m`
+  up to 4 take the certified path in both precisions on ROCm with Triton, at the same cost. API.md now gives where
+  FP16 is faster, with measured figures, and how many rows got other clusters there. The CPU fallback of an FP16
+  lookup stays FP32, as documented: an exact ranking of FP16 candidates was slower than the FP32 lookup itself.
+- README describes the cost of the first GPU call of a process (torch import, GPU runtime start, Triton
+  warm-up and an empty Triton cache, torch's first GPU matrix product), with measured figures and how to pay it at
+  start-up.
 
 ## [0.2.9] - 2026-12-15
 
@@ -678,7 +681,8 @@ First release.
   with emeans-core. The backend table shows CPU fits from a CPU-only process and from the GPU run
   (torch imported first, which slowed its CPU fits of 500 to 5,000 rows) in separate columns.
 
-[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.9...HEAD
+[Unreleased]: https://github.com/ogaude/emeans-core/compare/v0.2.10...HEAD
+[0.2.10]: https://github.com/ogaude/emeans-core/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/ogaude/emeans-core/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/ogaude/emeans-core/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/ogaude/emeans-core/compare/v0.2.6...v0.2.7
